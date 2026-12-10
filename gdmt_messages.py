@@ -145,8 +145,13 @@ class RateOption:
         return any(self.bf[span]) and any(self.bi[span])
 
     def kbps(self, direction):
-        span = slice(0, 7) if direction == "down" else slice(7, 10)
-        return 32 * (sum(self.bf[span]) + sum(self.bi[span]))
+        """Bearer rate; BF/BI(LS0) = 255 is the 16 kbit/s C-channel (7.4.1.2)."""
+        span, ls0 = (range(0, 7), 4) if direction == "down" else (range(7, 10), 7)
+        total = 0
+        for i in span:
+            for count in (self.bf[i], self.bi[i]):
+                total += 16 if i == ls0 and count == 255 else 32 * count
+        return total
 
 
 def _rrsi(latency, extended, b8=0):

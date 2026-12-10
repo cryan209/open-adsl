@@ -306,6 +306,7 @@ class Buffer:
     lex: bool = False
     overhead: bool = True   # Fast byte or sync byte present.
     s: int = 1              # Mux data frames per RS codeword; 0 codes S = 1/2.
+    c16: bool = False       # 16 kbit/s C-channel: LS0 rides in the LEX byte (7.4.1.2.1).
 
     def __post_init__(self):
         if self.s not in (0, 1, 2, 4, 8, 16):
@@ -358,6 +359,20 @@ class Framing:
 
 
 def framing(mode, bf, bi, asx, rsf, rsi, depth, s=1):
+    """See _framing; BF(LS0) or BI(LS0) = 255 selects the 16 kbit/s C-channel."""
+    c16 = {"fast": bf[asx] == 255 if len(bf) > asx else False,
+           "interleaved": bi[asx] == 255 if len(bi) > asx else False}
+    if any(c16.values()) and mode not in (0, 1):
+        raise ValueError("the 16 kbit/s C-channel needs full overhead framing (LEX byte)")
+    bf, bi = list(bf), list(bi)
+    for counts, name in ((bf, "fast"), (bi, "interleaved")):
+        if c16[name]:
+            counts[asx] = 0
+    out = _framing(mode, bf, bi, asx, rsf, rsi, depth, s, c16)
+    return out
+
+
+def _framing(mode, bf, bi, asx, rsf, rsi, depth, s, c16):
     """Buffer layout for per-channel byte counts bf and bi (7.4.1.2, 7.4.3).
 
     The first `asx` channels are ASx channels, which bring the AEX byte in
@@ -371,23 +386,24 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth, s=1):
     """
     if mode not in (0, 1, 2, 3):
         raise ValueError("framing structure must be 0-3")
-    fast_used, interleaved_used = any(bf), any(bi)
+    fast_used = any(bf) or c16["fast"]
+    interleaved_used = any(bi) or c16["interleaved"]
     if not (fast_used or interleaved_used):
         raise ValueError("no bearer channel carries data")
     if mode == 3 and fast_used and interleaved_used:
         raise ValueError("merged fast and sync bytes need single latency (7.4.3.2)")
     full = mode in (0, 1)
 
-    def buffer(counts, used, parity, d, s):
+    def buffer(counts, used, parity, d, s, c16):
         if not used:
             return Buffer(overhead=mode != 3)
         if s == 0 and parity % 2:
             raise ValueError("S = 1/2 needs an even RSI (RSI = 2 x RI)")
         return Buffer(tuple(counts), parity * s if s else parity // 2, d,
-                      aex=full and any(counts[:asx]), lex=full, s=s)
+                      aex=full and any(counts[:asx]), lex=full, s=s, c16=c16)
 
-    return Framing(mode, buffer(bf, fast_used, rsf, 1, 1),
-                   buffer(bi, interleaved_used, rsi, depth, s))
+    return Framing(mode, buffer(bf, fast_used, rsf, 1, 1, c16["fast"]),
+                   buffer(bi, interleaved_used, rsi, depth, s, c16["interleaved"]))
 
 
 def roles(config, name, position):
@@ -415,9 +431,27 @@ def roles(config, name, position):
     return ("sync" if buffer.lex else "aoc"), lex
 
 
+@dataclass
+class StmFrame:
+    """One buffer's mux frame content under synchronization control (7.4.2).
+
+    `bearer` holds the nominal BF/BI bytes of every channel in order (a
+    deleted byte's slot is filler). `sync` is the Table 7-3/7-4 control
+    byte, or None for no action; `aex` and `lex` carry added bytes.
+    """
+    bearer: bytes
+    sync: int = None
+    aex: int = AEX_IDLE
+    lex: int = None
+
+
 class Overhead:
     """Overhead content source for a Framer; this default is all idle."""
     corrupt_crc = False
+
+    def aoc_idle(self):
+        """True between AOC messages, when the LEX byte may carry data (7.4.2.2)."""
+        return True
 
     def indicators(self):
         return INDICATORS_IDLE, INDICATORS_IDLE, INDICATORS_IDLE
@@ -447,7 +481,7 @@ class _Transmit:
         self.message = bytearray()
         self.output = bytearray(max(0, buffer.s - 1) * buffer.n)
 
-    def push(self, position, sync, lex, payload, corrupt):
+    def push(self, position, sync, lex, payload, corrupt, aex=AEX_IDLE):
         b = self.buffer
         if not b.k:
             return b""
@@ -456,7 +490,7 @@ class _Transmit:
             self.crc_bytes = bytearray()
         crc = self.last_crc ^ (0xFF if corrupt else 0)
         head = bytes([crc if position == 0 else sync]) if b.overhead else b""
-        tail = bytes([AEX_IDLE] * b.aex) + (bytes([lex]) if b.lex else b"")
+        tail = bytes([aex] * b.aex) + (bytes([lex]) if b.lex else b"")
         mux = head + bytes(payload) + tail
         self.crc_bytes += mux[len(head):] if position == 0 else mux
         self.message += self.scrambler(mux)
@@ -475,7 +509,11 @@ class _Transmit:
 
 
 class Framer:
-    """Transmit side from bearer bytes to constellation-encoder input frames."""
+    """Transmit side from bearer bytes to constellation-encoder input frames.
+
+    Each buffer's payload is the bearer bytes in order (ATM, or STM without
+    synchronization control), or a StmFrame carrying a sync control action.
+    """
 
     def __init__(self, config, overhead=None):
         self.config = config
@@ -485,23 +523,55 @@ class Framer:
         self.frame = 0
         self._ib = None
         self._eoc_odd = NO_SYNC_ACTION
+        self._sync_pair = False
+
+    def sync_options(self, name):
+        """What synchronization control the next frame allows in buffer `name`.
+
+        None when no action is possible, else a dict: "lex" says whether the
+        LEX byte is free for data (add LEX, or add AEX and LEX).
+        """
+        c = self.config
+        buffer = getattr(c, name)
+        position = self.frame % FRAMES
+        role, _ = roles(c, name, position)
+        if c.mode != 0 or not buffer.k or not buffer.lex:
+            return None
+        if name == "fast":
+            if role == "eoc0" or role == "eoc1" and self._sync_pair:
+                return {"lex": True}
+            return None
+        if role == "sync":
+            return {"lex": self.overhead.aoc_idle()}
+        return None
 
     def push(self, fast=b"", interleaved=b""):
-        """Build data frame `self.frame`; payloads are the bearer bytes in order."""
+        """Build data frame `self.frame`."""
         c = self.config
-        if len(fast) != c.fast.payload or len(interleaved) != c.interleaved.payload:
-            raise ValueError("wrong bearer byte count")
+        frames = {}
+        for name, payload in (("fast", fast), ("interleaved", interleaved)):
+            frame = payload if isinstance(payload, StmFrame) else StmFrame(bytes(payload))
+            if len(frame.bearer) != getattr(c, name).payload:
+                raise ValueError("wrong bearer byte count")
+            frames[name] = frame
         position = self.frame % FRAMES
         line = b""
-        for name, payload in (("fast", fast), ("interleaved", interleaved)):
+        for name in ("fast", "interleaved"):
+            frame = frames[name]
             role, lex_role = roles(c, name, position)
-            line += self.buffers[name].push(position, self._byte(role),
-                                            self._byte(lex_role), payload,
-                                            self.overhead.corrupt_crc)
+            sync = self._byte(role, frame.sync)
+            if role == "sync" and not sync & 1:
+                lex = frame.lex if frame.lex is not None else LEX_IDLE   # sc0 = 0: LEX is data.
+            elif lex_role == "aoc":
+                lex = self.overhead.aoc()
+            else:
+                lex = frame.lex if frame.lex is not None else LEX_IDLE
+            line += self.buffers[name].push(position, sync, lex, frame.bearer,
+                                            self.overhead.corrupt_crc, frame.aex)
         self.frame += 1
         return line
 
-    def _byte(self, role):
+    def _byte(self, role, sync=None):
         if role in (None, "crc", "idle"):
             return LEX_IDLE
         if role.startswith("ib"):
@@ -509,13 +579,24 @@ class Framer:
                 self._ib = self.overhead.indicators()
             return self._ib[int(role[2])]
         if role == "eoc0":
-            pair = self.overhead.eoc() or (NO_SYNC_ACTION, NO_SYNC_ACTION)
+            if sync is not None:
+                self._sync_pair = True
+                return sync & 0xFE
+            pair = self.overhead.eoc()
+            self._sync_pair = pair is None
+            pair = pair or (NO_SYNC_ACTION, NO_SYNC_ACTION)
             self._eoc_odd = pair[1]
             return pair[0]
         if role == "eoc1":
+            if self._sync_pair:
+                return (NO_SYNC_ACTION if sync is None else sync) & 0xFE
+            if sync is not None:
+                raise ValueError("no synchronization control in an EOC frame pair")
             return self._eoc_odd
         if role == "sync":
-            return SYNC_AOC
+            return SYNC_AOC if sync is None else sync
+        if sync is not None:
+            raise ValueError(f"no synchronization control where the byte is {role}")
         return self.overhead.aoc()
 
 
@@ -529,6 +610,7 @@ class FrameReport:
     lex: int = None
     crc_error: bool = None       # Set on frame 0: CRC of the previous superframe.
     uncorrectable: bool = False
+    aex: int = None
 
 
 class _Receive:
@@ -596,7 +678,8 @@ class _Receive:
         self.crc_bytes += mux[head:] if position == 0 else mux
         report = FrameReport(self.name, self.frame, mux[head:head + b.payload],
                              mux[0] if head else None, fixed,
-                             mux[-1] if b.lex else None, crc_error, failed)
+                             mux[-1] if b.lex else None, crc_error, failed,
+                             mux[head + b.payload] if b.aex else None)
         self.frame += 1
         return report
 

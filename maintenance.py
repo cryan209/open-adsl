@@ -24,12 +24,13 @@ SWAP_TRIGGER_DB = 3.0   # Request a bit swap when a tone falls this far below ta
 SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
 SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
 TEST_WINDOW = 58        # Superframes in 1 s, the ATN averaging period (9.5.1).
+NTR_CYCLES = 69 * 544   # 2.208 MHz cycles per superframe (17 ms).
 
 
 class Maintenance(gdmt_data.Overhead):
     def __init__(self, side, *, eoc_script=(), registers=None, target_margin=6.0,
                  gap_db=bitloading.GAP_DB, coded=False, tx_max=15, rx_max=15, swap=True,
-                 attenuation=0.0):
+                 attenuation=0.0, stm=False, ntr_ppm=None, ntr=False):
         self.side = side
         if side == "C":
             self.eoc_endpoint = oam.EocMaster(eoc_script)
@@ -40,6 +41,11 @@ class Maintenance(gdmt_data.Overhead):
         self.tx_max, self.rx_max = tx_max, rx_max     # Nmax of each direction.
         self.swap = swap
         self.trained_attenuation = attenuation    # ATN measured in initialization.
+        self.stm = stm              # STM: no cell delineation, NCD/HEC bits stay 1.
+        self.ntr_ppm = ntr_ppm      # ATU-C: NTR offset from the LTR it transports.
+        self._ntr_phase = 0         # ATU-C: whole 2.208 MHz cycles of NTR phase so far.
+        self.ntr_values = []        # ATU-R: received ntr3-ntr0 values, one per superframe.
+        self.ntr = ntr              # ATU-R: C-MSG1 says ib23-ib20 carry the NTR.
         self.test = {}                            # Near-end ATN and SNR margin (9.5.1).
         self._gain = deque(maxlen=TEST_WINDOW)    # Received / nominal data power.
         self._rx_power = self._nominal_power = 0.0
@@ -117,7 +123,28 @@ class Maintenance(gdmt_data.Overhead):
         return self.corrupt_notified
 
     def indicators(self):
-        return oam.indicator_bytes(self.reported)
+        status = dict(self.reported)
+        if self.stm:
+            for key in ("ncd_i", "ncd_f", "hec_i", "hec_f"):
+                status.pop(key, None)
+        out = list(oam.indicator_bytes(status))
+        if self.side == "C" and self.ntr_ppm is not None:
+            out[2] = out[2] & 0x0F | (self._ntr_value() & 0xF) << 4
+        return tuple(out)
+
+    def _ntr_value(self):
+        """Change of NTR phase offset this superframe in clock cycles (7.3.2).
+
+        Positive when the LTR (sampling clock / 276) is above the NTR. The
+        offset is counted in whole cycles, so the fractions carry forward.
+        """
+        superframes = self.tx_superframe + 1
+        phase = math.floor(-self.ntr_ppm * 1e-6 * NTR_CYCLES * superframes)
+        value, self._ntr_phase = phase - self._ntr_phase, phase
+        return max(-8, min(7, value))
+
+    def aoc_idle(self):
+        return not self.aoc_tx.stream
 
     def eoc(self):
         message = self.eoc_endpoint.next()
@@ -235,7 +262,7 @@ class Maintenance(gdmt_data.Overhead):
         buffer = getattr(self.config, name)
         offset = 0
         state = self._buffers.get(name)
-        for i, count in enumerate(buffer.bearers):
+        for i, count in enumerate(buffer.bearers if not self.stm else ()):
             if count:
                 d = self.cells[name, i]
                 before = d.hec_errors
@@ -261,8 +288,9 @@ class Maintenance(gdmt_data.Overhead):
             if role and role.startswith(("eoc", "ib")):
                 role = None if role != "ib2" else role
         self._overhead(role, report.sync)
-        if lex_role == "aoc":
-            self._aoc(report.lex)
+        if lex_role == "aoc" and not (role == "sync" and report.sync is not None
+                                      and not report.sync & 1):
+            self._aoc(report.lex)       # sc0 = 1: the LEX byte carries AOC (Table 7-4).
 
     # Internals ----------------------------------------------------------------
     @staticmethod
@@ -273,8 +301,9 @@ class Maintenance(gdmt_data.Overhead):
         x = "i" if name == "interleaved" else "f"
         ncd = state["ocd"] or not all(d.state == "SYNC" for (b, _), d in self.cells.items()
                                       if b == name)
-        status = {f"fec_{x}": state["fec"], f"crc_{x}": bool(crc_error),
-                  f"hec_{x}": state["hec"] > 0, f"ncd_{x}": ncd}
+        status = {f"fec_{x}": state["fec"], f"crc_{x}": bool(crc_error)}
+        if not self.stm:                # NCD and HEC are ATM only (Table 7-2).
+            status.update({f"hec_{x}": state["hec"] > 0, f"ncd_{x}": ncd})
         for key, present in status.items():
             if present:
                 self._count(self.near, key)
@@ -301,6 +330,9 @@ class Maintenance(gdmt_data.Overhead):
                 if None not in self._ib and not self._ib_damaged:
                     for name in oam.indicators_from(self._ib):
                         self._count(self.far, name)
+                    if self.side == "R" and self.ntr:
+                        value = self._ib[2] >> 4
+                        self.ntr_values.append(value - 16 if value & 8 else value)
                 self._ib = [None, None, None]
                 self._ib_damaged = False
         elif role == "eoc0":
@@ -414,8 +446,15 @@ class Maintenance(gdmt_data.Overhead):
             return None
         return fields, table
 
+    def ntr_estimate(self):
+        """ATU-R: NTR offset from the received LTR in ppm, from ntr3-ntr0."""
+        if self.side != "R" or not self.ntr_values:
+            return None
+        return -sum(self.ntr_values) / (len(self.ntr_values) * NTR_CYCLES) * 1e6
+
     def report(self):
         out = {"near": dict(self.near), "far": dict(self.far),
+               "ntr": self.ntr_estimate(),
                "defects": dict(self.defects), "swaps": list(self.swaps),
                "test": {k: round(v, 1) for k, v in self.test.items()}}
         if self.side == "C":

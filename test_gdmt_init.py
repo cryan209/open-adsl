@@ -7,7 +7,7 @@ import oam
 from dmt import N, SYMBOL, spectrum, with_prefix
 from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
                        dual, initialize, medley_bins, option, run)
-from gdmt_messages import C_MSG_CARRIERS, Latency
+from gdmt_messages import C_MSG_CARRIERS, Latency, RateOption
 from gdmt_training import (C_BINS, PILOT_BIN, PILOT_LEVEL, c_reverb, c_reverb_bins,
                            c_segue, train)
 from ghs_negotiation import AnnexA
@@ -274,6 +274,43 @@ class HalfSShowtimeTests(unittest.TestCase):
         self.assertTrue(result.showtime)
         self.assertLessEqual(result.rates["down_kbps"], 8160)
         self.assertNotEqual(result.oam["R"]["registers"][8][24], 0)
+
+
+class StmShowtimeTests(unittest.TestCase):
+    """STM transport in framing structure 0 with synchronization control."""
+
+    @classmethod
+    def setUpClass(cls):
+        bf, bi = [0] * 10, [0] * 10
+        bi[0], bf[1], bf[4], bf[7], bi[8] = 48, 24, 255, 255, 4
+        stm_option = RateOption(tuple(bf), tuple(bi), Latency(rsf=4, rsi=8, depth=16),
+                                Latency(rsf=2, rsi=4, depth=4))
+        profile = Profile(c_framing=0, r_framing=0, c_rates1=(stm_option,) * 4,
+                          showtime_superframes=5, ntr_ppm=-23.0,
+                          stm_rates=(("down", 0, 1544), ("down", 1, 768 * (1 - 300e-6)),
+                                     ("up", 1, 128 * (1 + 500e-6))))
+        cls.result = initialize(AnnexA.R_ACK2 | AnnexA.STM, noise=0.005, profile=profile)
+
+    def test_fixed_rates_are_kept(self):
+        self.assertTrue(self.result.showtime)
+        self.assertEqual(self.result.rates["down_kbps"], 48 * 32 + 24 * 32 + 16)
+        self.assertEqual(self.result.rates["up_kbps"], 4 * 32 + 16)
+
+    def test_every_channel_arrives_intact(self):
+        down, up = self.result.downstream, self.result.upstream
+        self.assertEqual(set(down["stm"]), {"AS0", "AS1", "LS0"})
+        self.assertEqual(set(up["stm"]), {"LS0", "LS1"})
+        for counts in (down, up):
+            self.assertEqual(counts["stm_errors"], 0)
+            self.assertEqual(counts["crc_errors"], 0)
+            self.assertGreater(counts["sync_actions"]["add"], 0)
+        self.assertGreater(down["sync_actions"]["delete"], 0)          # The slow AS1.
+        # DS1 needs a quarter byte a frame beyond 48: about one AEX byte every 4 frames.
+        added = down["sync_actions"]["add"] + 2 * down["sync_actions"]["add2"]
+        self.assertGreater(added, down["frames"] / 5)
+
+    def test_ntr_is_reconstructed(self):
+        self.assertAlmostEqual(self.result.oam["R"]["ntr"], -23.0, delta=3.0)
 
 
 class LineFaultTests(unittest.TestCase):

@@ -17,6 +17,7 @@ python3 gdmt_init.py
 python3 gdmt_init.py --r-ack1 --gain=-0.5 --reverse-gain 0.42 --noise 0.005
 python3 gdmt_init.py --framing 1 --dual-latency --no-trellis
 python3 gdmt_init.py --noise 0.001 --half-s
+python3 gdmt_init.py --stm --ntr-ppm 30 --superframes 4
 python3 gdmt_init.py --superframes 20 --eoc-read 6 --eoc-read 7
 python3 gdmt_init.py --superframes 56 --interferer 100
 python3 gdmt_init.py --superframes 16 --power-loss 7
@@ -74,6 +75,10 @@ the constellation encoder. Each receiver demodulates the first superframes and
 reports RS corrections, CRC and HEC errors and lost or damaged cells. See
 [SHOWTIME data path](STARTUP.md#showtime-data-path).
 
+With STM selected in G.hs, `stm.py` carries byte streams on free-running
+clocks instead of cells, adding and deleting bytes through the AEX and LEX
+bytes under synchronization control. See [STM transport](STARTUP.md#stm-transport).
+
 SHOWTIME maintenance is in `oam.py` and `maintenance.py`. Each end sends
 live indicator bits and counts near-end and far-end anomalies and defects
 (FEC, CRC, HEC, NCD, LOS, SEF/RDI, LCD). The ATU-C runs EOC procedures
@@ -86,8 +91,7 @@ superframe. See [SHOWTIME maintenance](STARTUP.md#showtime-maintenance).
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Add STM transport with synchronization control. Verify the data path
-   and maintenance with an independent peer.
+2. Verify the data path and maintenance with an independent peer.
 3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
@@ -101,7 +105,9 @@ Figures 7-17 to 7-20 and the trellis encoder against Figure 7-16 and
 Table 7-11. Delivery is checked for every framing structure, for
 fast-only and dual-latency options, and with trellis coding on and off.
 In SHOWTIME the tests also cover RS codewords that span S = 2 to 16
-symbols, S = 1/2 above 8 Mbit/s with every Table 7-9 dummy-byte case, near-end ATN and SNR margin with REQTPU and SLFTST, EOC register reads and writes, CRC
+symbols, S = 1/2 above 8 Mbit/s with every Table 7-9 dummy-byte case,
+STM transport with synchronization control (a DS1 in AS0, offset clocks,
+16 kbit/s C-channels) and NTR transport, near-end ATN and SNR margin with REQTPU and SLFTST, EOC register reads and writes, CRC
 corruption reported as far-end FEBE, a dying gasp followed by LOS and
 SEF, and a bit swap that moves bits off an interfered tone without errors.
 Hardware interoperability is still pending.

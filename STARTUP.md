@@ -234,6 +234,22 @@ S2 → S1 → S3 → S0 delay chain drawn in Figure 7-14. On the same
 constellations the Viterbi decoder gains about 5 dB over symbol-by-symbol
 decisions. The bench credits 3 dB when loading bits.
 
+## STM transport
+
+G.hs selects STM when both ends offer it and the ATU-C does not prefer
+ATM. Each bearer channel is then a byte stream on its own clock
+(`Profile.stm_rates` in kbit/s, nominal otherwise). The data frame rate
+is exactly 4000/s, so BF or BI bytes per frame carry BF × 32 kbit/s.
+
+| Function | Spec | Bench |
+| --- | --- | --- |
+| Synchronization control | §7.4.2, Tables 7-3 and 7-4 | `stm.Mux` keeps about one byte in each channel FIFO. A byte more adds one: AEX for ASx, LEX for LSx, or AEX and LEX for two on ASx. A byte less deletes the channel's last byte in that frame. Each buffer acts on one ASx and one LSx channel per frame. The demux reads the control byte and rebuilds each stream. |
+| Where actions may go | §§7.4.2.1-7.4.2.2 | Framing structure 0 only (structure 1 is synchronous). Fast buffer: the fast byte pairs in frames 2-33 and 36-67 that carry no EOC message; both bytes have bit 0 = 0. Interleaved buffer: the sync byte in frames 1-67. sc0 = 1 keeps AOC in the LEX byte (add AEX or delete only). sc0 = 0 frees the LEX byte for data and is used only between AOC messages. |
+| 16 kbit/s C-channel | §7.4.1.2.1, eqs. 7-1 and 7-5 | BF(LS0) or BI(LS0) = 255: LS0 has no bytes of its own and travels in added LEX bytes, every other frame on average. The LEX byte is present even with no other channel. |
+| Rates | §7.1, C-RATES-RA | STM rates are fixed by the interface. C-RATES-RA repeats the C-RATES1 options unscaled, and the 255 code counts as 16 kbit/s. |
+| Indicator bits | Table 7-2 | NCD and HEC bits stay 1 for STM. |
+| NTR | §7.3.2, C-MSG1 bit 11 | The ATU-C counts the NTR phase offset from its LTR (2.208 MHz / 276) in whole clock cycles. It sends the change per superframe, −8 to +7, in ib23-ib20, positive when the LTR is higher. The ATU-R sums the changes to estimate the NTR offset in ppm (`Result.oam["R"]["ntr"]`). R-MSG1 support goes in bit 11 per Table 10-9. §10.7.6.5's text says bit 4, and the corrigenda do not settle it. |
+
 ## SHOWTIME maintenance
 
 `gdmt_data.roles()` names the job of every overhead byte (Tables 7-5

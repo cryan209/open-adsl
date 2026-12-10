@@ -18,6 +18,7 @@ import atm
 import bitloading
 import gdmt_data
 import maintenance
+import stm
 import trellis
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
 from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
@@ -101,7 +102,9 @@ def scaled(template, budgets, mode, half=False):
                                        latency.s, latency.depth)
     for direction, span in (("down", range(0, 7)), ("up", range(7, 10))):
         total = int(budgets[direction] // 8)
-        cells = [(name, i) for name in ("bf", "bi") for i in span if rows[name][i]]
+        c_channel = 4 if direction == "down" else 7      # LS0: 255 is the 16 kbit/s C-channel.
+        cells = [(name, i) for name in ("bf", "bi") for i in span
+                 if rows[name][i] and not (i == c_channel and rows[name][i] == 255)]
         weights = [rows[name][i] for name, i in cells]
         for payload in range(min(total, 2 * 511), len(cells) - 1, -1):
             # Largest-remainder split of `payload` bytes, at least 1 per channel.
@@ -170,6 +173,9 @@ class Profile:
     interference: tuple = ()          # Bench faults: (direction, superframe, bin, amplitude).
     outage: tuple = ()                # Bench faults: (direction, superframe, superframes).
     bit_swap: bool = True             # Receivers request bit swaps (11.2).
+    stm_rates: tuple = ()             # STM: (direction, channel, kbit/s); others nominal.
+    ntr_ppm: float = None             # ATU-C transports an NTR this far from its LTR.
+    r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -466,6 +472,7 @@ class Endpoint:
         self.link_in, self.link_out = link_in, link_out
         self.trace = trace
         self._maintenance = None
+        self.stm = False            # STM rather than ATM transport (from G.hs).
         self.rx_pos = self.tx_time = 0
         self.final = self.reason = None
         self.done = False
@@ -519,8 +526,14 @@ class Endpoint:
         m = self.maintenance
         m.start_transmit(table)
         framer = gdmt_data.Framer(config, overhead=m)
+        direction = "down" if self.side == "C" else "up"
+        mux = None
+        if self.stm:
+            rates = {ch: kbps / 32 for d, ch, kbps in self.profile.stm_rates if d == direction}
+            mux = stm.Mux(framer, rates, 4 if direction == "down" else 0)
+            self.stm_mux = mux
         sources = []
-        for n, (name, i, count) in enumerate(streams(config)):
+        for n, (name, i, count) in enumerate(() if mux else streams(config)):
             sources.append([name, count, atm.CellSource(lead_in=8), 0, vci + 2 * n])
         frame = 0
         while True:
@@ -535,6 +548,8 @@ class Endpoint:
                 continue
             for _ in range(gdmt_data.FRAMES):
                 payload = {"fast": b"", "interleaved": b""}
+                if mux:
+                    payload["fast"], payload["interleaved"] = mux.frame()
                 for entry in sources:
                     name, count, source, _, channel = entry
                     while len(source.queue) < count // atm.CELL + 2:
@@ -557,6 +572,7 @@ class Endpoint:
         m = self.maintenance
         m.start_receive(config, table)
         deframer = gdmt_data.Deframer(config)
+        demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
         pilot = PILOT_BIN if self.side == "R" else None
         direction = "down" if self.side == "R" else "up"
         for n in range(superframes):
@@ -583,6 +599,8 @@ class Endpoint:
                 m.observe_symbol(points, decided, pilot)
                 for report in deframer.push(line):
                     m.receive_report(report)
+                    if demux:
+                        demux.push(report)
             m.sync_symbol(equalizer.score((yield ("read", SYMBOL))))
         damaged = gaps = 0
         cells = m.cells
@@ -601,8 +619,18 @@ class Endpoint:
             cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
             damaged_cells=damaged, sequence_gaps=gaps,
             streams={f"{name}:{i}": len(d.cells) for (name, i), d in cells.items()})
+        if demux:
+            channel_names = (["AS0", "AS1", "AS2", "AS3", "LS0", "LS1", "LS2"]
+                             if self.side == "R" else ["LS0", "LS1", "LS2"])
+            self.data.update(
+                stm={channel_names[i]: {"bytes": s.received, "errors": s.errors}
+                     for i, s in demux.sinks.items()},
+                stm_errors=sum(s.errors for s in demux.sinks.values()),
+                sync_actions=dict(demux.actions))
+        carried = (f"{sum(s.received for s in demux.sinks.values())} STM bytes" if demux
+                   else f"{total} cells")
         self.log(self.rx_pos, f"checked {superframes} SHOWTIME superframes: "
-                              f"{total} cells, {self.data['crc_errors']} CRC errors")
+                              f"{carried}, {self.data['crc_errors']} CRC errors")
         self.done = True
 
     @property
@@ -656,6 +684,7 @@ class Central(Endpoint):
         reverb, segue = down_signal("reverb", self.n_pcb), down_signal("segue", self.n_pcb)
         p = self.profile
         msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.c_framing, trellis=int(p.c_trellis),
+                             ntr=int(p.ntr_ppm is not None),
                              psd=7 - self.n_pcb, max_bits=p.n_down_max)
         bits = (flipped(prefixed(encode_c_rates(p.c_rates1)), "C-RATES1", p.faults, 32)
                 + flipped(with_crc(msg1), "C-MSG1", p.faults))
@@ -776,6 +805,10 @@ class Central(Endpoint):
                 return False
             return True
 
+        if self.stm:
+            # STM bearer rates are fixed by the V-C interface: offer the
+            # C-RATES1 options unscaled (C-RATES-RA as a copy of C-RATES1).
+            return tuple(o if usable(o) else option(1, 1) for o in self.profile.c_rates1)
         template = next((o for o in self.profile.c_rates1 if usable(o)), option(1, 1))
         code = bitloading.coding(self.coded)
         up = bitloading.data_capacity(self.snr_up, margin_db=self.profile.up_margin,
@@ -805,7 +838,8 @@ class Central(Endpoint):
             "C", eoc_script=p.eoc_script, target_margin=p.up_margin, coded=self.coded,
             gap_db=bitloading.coding(self.coded)["gap_db"],
             tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap,
-            attenuation=self.rates.get("up_attenuation", 0.0))
+            attenuation=self.rates.get("up_attenuation", 0.0), stm=self.stm,
+            ntr_ppm=p.ntr_ppm)
 
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
@@ -985,7 +1019,8 @@ class Remote(Endpoint):
             yield segue, "R-SEGUE2" if i == 0 else None
         msg1 = with_crc(R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
                                       dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
-                                      half_s=int(p.r_half_s), max_bits=p.n_up_max))
+                                      half_s=int(p.r_half_s), ntr=int(p.r_ntr),
+                                      max_bits=p.n_up_max))
         bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
                 + flipped(msg1, "R-MSG1", p.faults))
         labels = {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"}
@@ -1146,7 +1181,8 @@ class Remote(Endpoint):
             "R", registers=registers, target_margin=self.c_msg_ra["margin"],
             coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
             rx_max=self.c_msg1["max_bits"], swap=p.bit_swap,
-            attenuation=self.rates.get("down_attenuation", 0.0))
+            attenuation=self.rates.get("down_attenuation", 0.0), stm=self.stm,
+            ntr=bool(self.c_msg1["ntr"]) and p.r_ntr)
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
@@ -1368,6 +1404,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                 gain if reverse_gain is None else reverse_gain, noise, 72)
     c = Central(selection, profile, up, down, trace)
     r = Remote(profile, down, up, trace)
+    c.stm = r.stm = bool(selection & AnnexA.STM)
     if until == "training":
         def stop():
             if c.reason or r.reason:
@@ -1394,7 +1431,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
 
 
 def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None,
-        *, remote_capabilities=None, **options):
+        *, remote_capabilities=None, central_capabilities=None, **options):
     """Negotiate over G.hs PCM, then initialize in a 2.208 MS/s epoch.
 
     The ATU-C always offers both training sequences in CL (10.2.1); limit
@@ -1403,8 +1440,9 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
     from ghs_negotiation import DEFAULT_CAPABILITIES
     from ghs_pcm import simulate_negotiation
     caps = DEFAULT_CAPABILITIES if remote_capabilities is None else remote_capabilities
+    central = DEFAULT_CAPABILITIES if central_capabilities is None else central_capabilities
     r, c = simulate_negotiation(delay_samples, gain, noise, reverse_gain, reverse_delay,
-                                remote_capabilities=caps)
+                                remote_capabilities=caps, central_capabilities=central)
     if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
         raise RuntimeError("no agreed post-cleardown handoff")
     return initialize(c.negotiation.selection, delay=2 * delay_samples,
@@ -1424,6 +1462,10 @@ def main():
     p.add_argument("--no-trellis", action="store_true", help="ATU-R offers no trellis coding")
     p.add_argument("--dual-latency", action="store_true",
                    help="offer AS0/LS0 fast and AS1/LS1 interleaved (needs --framing 0-2)")
+    p.add_argument("--stm", action="store_true",
+                   help="STM transport: DS1 on AS0 and 16 kbit/s C-channels, framing 0")
+    p.add_argument("--ntr-ppm", type=float, default=None,
+                   help="ATU-C transports an NTR this many ppm from its sampling clock")
     p.add_argument("--half-s", action="store_true",
                    help="both ends support S = 1/2 downstream above ~8 Mbit/s (7.6.4)")
     p.add_argument("--superframes", type=int, default=Profile.showtime_superframes,
@@ -1439,16 +1481,28 @@ def main():
     rates = Profile.c_rates1
     if a.dual_latency:
         rates = (dual(96, 96, 12, 12),) + rates[1:]
+    stm_options = {}
+    if a.stm:
+        bf, bi = [0] * 10, [0] * 10
+        bi[0], bf[4], bf[7], bi[8] = 48, 255, 255, 4
+        rates = (RateOption(tuple(bf), tuple(bi), Latency(rsf=4, rsi=8, depth=16),
+                            Latency(rsf=2, rsi=4, depth=4)),) * 4
+        a.framing = 0
+        stm_options = dict(stm_rates=(("down", 0, 1544),))
     profile = Profile(c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
+                      ntr_ppm=a.ntr_ppm, **stm_options,
                       c_rates1=rates, showtime_superframes=a.superframes,
                       c_half_s=a.half_s, r_half_s=a.half_s,
                       eoc_script=tuple(("read", r) for r in a.eoc_read),
                       r_power_loss=a.power_loss,
                       interference=(("down", 2, a.interferer, a.interferer_level),)
                       if a.interferer else ())
-    caps = (AnnexA.R_ACK1 | AnnexA.ATM) if a.r_ack1 else None
+    transport = AnnexA.STM if a.stm else AnnexA.ATM
+    caps = ((AnnexA.R_ACK1 if a.r_ack1 else AnnexA.R_ACK1 | AnnexA.R_ACK2) | transport
+            if a.r_ack1 or a.stm else None)
+    central = (AnnexA.R_ACK1 | AnnexA.R_ACK2 | AnnexA.ATM | AnnexA.STM) if a.stm else None
     result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps,
-                 profile=profile)
+                 central_capabilities=central, profile=profile)
     for sample, event in result.trace:
         print(f"{sample / FS * 1000:9.2f} ms  {event}")
     if not result.showtime:
@@ -1467,8 +1521,12 @@ def main():
                   f"{counts['corrected']} RS corrections, {counts['uncorrectable']} uncorrectable, "
                   f"{counts['crc_errors']}/{counts['crc_checked']} CRC errors, "
                   f"{counts['hec_errors']} HEC errors, {counts['damaged_cells']} damaged cells")
+            if "stm" in counts:
+                print(f"{name} STM: {counts['stm']}, sync actions {counts['sync_actions']}")
     for side, report in sorted((result.oam or {}).items()):
         name = "ATU-C" if side == "C" else "ATU-R"
+        if report.get("ntr") is not None:
+            print(f"ATU-R NTR estimate {report['ntr']:+.1f} ppm from ib23-ib20")
         print(f"{name} near-end {report['near'] or 'clean'}; far-end {report['far'] or 'clean'}; "
               f"defects {[k for k, v in report['defects'].items() if v] or 'none'}")
         for role, event, superframe, detail in report["swaps"]:
