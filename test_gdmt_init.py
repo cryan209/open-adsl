@@ -255,6 +255,27 @@ class MultiFrameCodewordShowtimeTests(unittest.TestCase):
             self.assertEqual(counts["cell_state"], "SYNC")
 
 
+class HalfSShowtimeTests(unittest.TestCase):
+    def test_s_half_lifts_the_8_mbits_ceiling(self):
+        """7.6.4: two RS codewords per symbol carry AS0 above 255 bytes."""
+        result = initialize(noise=0.001, profile=Profile(c_half_s=True, r_half_s=True,
+                                                         showtime_superframes=3))
+        self.assertTrue(result.showtime)
+        self.assertGreater(result.rates["down_kbps"], 8160)
+        config = result.oam["R"]["registers"][8]
+        self.assertEqual(config[24], 0)                        # Downstream S = 1/2.
+        self.assertEqual(result.downstream["crc_errors"], 0)
+        self.assertEqual(result.downstream["damaged_cells"], 0)
+        self.assertEqual(result.downstream["cell_state"], "SYNC")
+
+    def test_not_used_without_atu_r_support(self):
+        result = initialize(noise=0.001, profile=Profile(c_half_s=True, r_half_s=False,
+                                                         showtime_superframes=1))
+        self.assertTrue(result.showtime)
+        self.assertLessEqual(result.rates["down_kbps"], 8160)
+        self.assertNotEqual(result.oam["R"]["registers"][8][24], 0)
+
+
 class LineFaultTests(unittest.TestCase):
     def test_dying_gasp_then_loss_of_signal(self):
         result = initialize(noise=0.005, profile=Profile(showtime_superframes=16,

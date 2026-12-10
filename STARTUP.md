@@ -200,7 +200,7 @@ After C-SEGUE3 and R-SEGUE5 each transmitter sends superframes: data frames
 with bytes in the selected option carries its own numbered ATM cell
 stream, in the fast buffer, the interleaved buffer or both (dual latency).
 The interleaved buffer may span S = 1, 2, 4, 8 or 16 symbols per RS
-codeword. Each step is in `gdmt_data.py` unless noted:
+codeword, or use S = 1/2 downstream. Each step is in `gdmt_data.py` unless noted:
 
 | Step | Spec | Bench |
 | --- | --- | --- |
@@ -210,7 +210,8 @@ codeword. Each step is in `gdmt_data.py` unless noted:
 | CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe of each buffer, sent in frame 0 with crc_i in bit i. |
 | Scrambler | §7.5 | d'n = dn ⊕ d'n-18 ⊕ d'n-23, LSB first, continuous across frames. |
 | Reed-Solomon | §7.6.1 | `rs.py`: GF(256) from x^8+x^4+x^3+x^2+1, roots α^0..α^(R-1). Corrects up to R/2 byte errors. |
-| S > 1 | §7.4.1.2.2, eq. 7-7, Table 7-7 | One interleaved codeword holds S mux frames and RI = S × RSI parity bytes, so each symbol carries NI = (S·KI + RI)/S bytes. C-RATES and R-MSG-RA carry RSI, parity per symbol. The codeword closes only after its last mux frame, so the transmitter's FEC output starts with (S − 1)·NI fill bytes and the receiver drops them. Rate adaptation halves S while S·KI + RI would exceed 255. S = 1/2 (§7.6.4, optional) is not modelled. |
+| S > 1 | §7.4.1.2.2, eq. 7-7, Table 7-7 | One interleaved codeword holds S mux frames and RI = S × RSI parity bytes, so each symbol carries NI = (S·KI + RI)/S bytes. C-RATES and R-MSG-RA carry RSI, parity per symbol. The codeword closes only after its last mux frame, so the transmitter's FEC output starts with (S − 1)·NI fill bytes and the receiver drops them. Rate adaptation halves S while S·KI + RI would exceed 255. |
+| S = 1/2 | §7.6.4, Table 7-9, C-RATES-RA, R-MSG1 bit 14 | Optional, downstream AS0 only. It is used when both `Profile.c_half_s` and R-MSG1 bit 14 allow it and KI + RI > 255. Each mux frame is split into two codewords, the first one byte longer when KI is odd, each with RI = RSI/2 parity bytes, so NI = KI + RSI < 511. Dummy bytes at the front bring both codewords to one odd interleaver width (no action, 1 + 1, 0 + 1 or 1 + 2), and the deinterleaver skips the same slots. C-RATES-RA codes S as 000000 with BI(AS0) bit 8 in RSI bit 7. On a clean loop the downstream rate rises from 7616 to 11424 kbit/s. |
 | Interleaver | §7.6.3 | Byte i is delayed by (D-1)·i. A dummy byte is added when N is even. |
 | Tone ordering | §7.7 | Fast bytes, then interleaved bytes, go LSB first to tones sorted by bit count, then by tone index. |
 | Trellis code | §7.8.1-7.8.3 | `trellis.py`: Wei's 16-state 4-D code over pairs of ordered tones. A leading (0, y) pair is used when an odd number of tones is loaded, and the last two pairs return the encoder to state 0. The receiver is a 16-state Viterbi decoder. |

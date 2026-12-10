@@ -84,12 +84,13 @@ def dual(as0, as1, ls0, ls1, down=Latency(rsf=4, rsi=16, depth=32),
     return RateOption(bf=tuple(bf), bi=tuple(bi), down=down, up=up)
 
 
-def scaled(template, budgets, mode):
+def scaled(template, budgets, mode, half=False):
     """Option with the template's channel split and latency in `budgets` bits.
 
     `budgets` maps direction to data bits per symbol. Parity is trimmed to
     at most a quarter of a small symbol. S is halved while an S-frame RS
-    codeword would exceed 255 bytes. Returns None if nothing fits.
+    codeword would exceed 255 bytes; past that, with `half`, downstream
+    AS0 uses S = 1/2 (7.6.4). Returns None if nothing fits.
     """
     rows = {"bf": list(template.bf), "bi": list(template.bi)}
     latencies = {}
@@ -110,7 +111,7 @@ def scaled(template, budgets, mode):
                 shares[j] += 1
             for (name, i), share in zip(cells, shares):
                 rows[name][i] = share
-            trial = _fit_s(rows, latencies, direction, mode)
+            trial = _fit_s(rows, latencies, direction, mode, half and direction == "down")
             if trial and trial.bits(direction, mode) <= budgets[direction]:
                 break
         else:
@@ -118,19 +119,28 @@ def scaled(template, budgets, mode):
     return RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"], latencies["up"])
 
 
-def _fit_s(rows, latencies, direction, mode):
-    """Option for `rows` with the largest S <= the template's that frames."""
+def _fit_s(rows, latencies, direction, mode, half=False):
+    """Option for `rows` with the largest S <= the template's that frames.
+
+    With `half`, S = 1/2 is the last resort, with RSI rounded up to even.
+    """
     latency = latencies[direction]
-    s = latency.s
+    tries = []
+    s = max(1, latency.s)
     while s >= 1:
-        latencies[direction] = Latency(latency.rsf, latency.rsi, s, latency.depth)
+        tries.append((s, latency.rsi))
+        s //= 2
+    if half:
+        tries.append((0, latency.rsi + latency.rsi % 2))
+    for s, rsi in tries:
+        latencies[direction] = Latency(latency.rsf, min(63, rsi), s, latency.depth)
         try:
             trial = RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"],
                                latencies["up"])
             trial.framing(direction, mode)
             return trial
         except ValueError:
-            s //= 2
+            continue
     latencies[direction] = latency
     return None
 
@@ -150,6 +160,8 @@ class Profile:
     c_trellis: bool = True        # C-MSG1 bit 17.
     r_trellis: bool = True        # R-MSG1 bit 17; used only if both are set.
     r_dual: tuple = (True, True)  # R-MSG1 bits 13, 12: dual latency down, up.
+    c_half_s: bool = False        # ATU-C supports S = 1/2 downstream (7.6.4, optional).
+    r_half_s: bool = False        # R-MSG1 bit 14: ATU-R supports S = 1/2.
     ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
     faults: frozenset = frozenset()   # Message names whose first bit is flipped.
     showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
@@ -397,7 +409,7 @@ def dbm(power, psd, tone_power):
     return psd + 10 * math.log10(TONE_HZ) + 10 * math.log10(power / tone_power)
 
 
-def best_option(options, direction, capacity, mode=3, dual=True):
+def best_option(options, direction, capacity, mode=3, dual=True, half=True):
     """Number of the highest-rate option this direction can carry, or None.
 
     `capacity` is in data bits per symbol (after any trellis overhead).
@@ -407,6 +419,8 @@ def best_option(options, direction, capacity, mode=3, dual=True):
     fits = []
     for i, o in enumerate(options, 1):
         if o.dual(direction) and not dual:
+            continue
+        if direction == "down" and o.down.s == 0 and any(o.bi[:7]) and not half:
             continue
         try:
             if o.bits(direction, mode) <= capacity:
@@ -770,7 +784,8 @@ class Central(Endpoint):
                                     if self.coded else 0)
         out = []
         for fraction in self.profile.ra_fractions:
-            choice = scaled(template, {"down": fraction * down, "up": fraction * up}, self.mode)
+            choice = scaled(template, {"down": fraction * down, "up": fraction * up}, self.mode,
+                            self.profile.c_half_s and bool(self.r_msg1["half_s"]))
             out.append(choice or option(1, 1))
         return tuple(out)
 
@@ -970,7 +985,7 @@ class Remote(Endpoint):
             yield segue, "R-SEGUE2" if i == 0 else None
         msg1 = with_crc(R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
                                       dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
-                                      max_bits=p.n_up_max))
+                                      half_s=int(p.r_half_s), max_bits=p.n_up_max))
         bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
                 + flipped(msg1, "R-MSG1", p.faults))
         labels = {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"}
@@ -1092,7 +1107,8 @@ class Remote(Endpoint):
                                   max_bits=self.c_msg1["max_bits"], **self.code)
 
     def best_down(self, options, data):
-        return best_option(options, "down", data, self.mode, self.profile.r_dual[0])
+        return best_option(options, "down", data, self.mode, self.profile.r_dual[0],
+                           self.profile.r_half_s)
 
     @property
     def mode(self):
@@ -1408,6 +1424,8 @@ def main():
     p.add_argument("--no-trellis", action="store_true", help="ATU-R offers no trellis coding")
     p.add_argument("--dual-latency", action="store_true",
                    help="offer AS0/LS0 fast and AS1/LS1 interleaved (needs --framing 0-2)")
+    p.add_argument("--half-s", action="store_true",
+                   help="both ends support S = 1/2 downstream above ~8 Mbit/s (7.6.4)")
     p.add_argument("--superframes", type=int, default=Profile.showtime_superframes,
                    help="SHOWTIME superframes each receiver checks")
     p.add_argument("--eoc-read", type=int, action="append", default=[], metavar="REG",
@@ -1423,6 +1441,7 @@ def main():
         rates = (dual(96, 96, 12, 12),) + rates[1:]
     profile = Profile(c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
                       c_rates1=rates, showtime_superframes=a.superframes,
+                      c_half_s=a.half_s, r_half_s=a.half_s,
                       eoc_script=tuple(("read", r) for r in a.eoc_read),
                       r_power_loss=a.power_loss,
                       interference=(("down", 2, a.interferer, a.interferer_level),)

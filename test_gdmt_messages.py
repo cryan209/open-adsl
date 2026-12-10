@@ -31,6 +31,33 @@ class CrcTests(unittest.TestCase):
                 check_crc(damaged, "C-CRC2")
 
 
+class HalfSRatesTests(unittest.TestCase):
+    def test_c_rates_ra_carries_s_half_and_bi_msb(self):
+        """10.9.2.x: S field 000000 codes S = 1/2; BI(AS0) bit 8 rides in RSI bit 7."""
+        bi = [0] * 10
+        bi[0], bi[7] = 356, 20
+        half = RateOption(bi=tuple(bi), down=Latency(rsi=16, s=0, depth=32),
+                          up=Latency(rsi=8, depth=8))
+        raw = encode_c_rates((half,) * 4, extended=True)
+        self.assertEqual(raw[10], 356 & 0xFF)
+        self.assertEqual(raw[21], 16 | 1 << 7)
+        self.assertEqual(raw[22] & 63, 0)
+        self.assertEqual(decode_c_rates(raw, extended=True)[0], half)
+        layout = half.framing("down")
+        self.assertEqual(layout.interleaved.codewords, (187, 186))
+        self.assertEqual(half.bits("down"), 8 * (357 + 16))
+
+    def test_half_s_only_for_downstream_as0(self):
+        bi = [0] * 10
+        bi[1], bi[7] = 100, 20
+        with self.assertRaises(ValueError):
+            RateOption(bi=tuple(bi), down=Latency(rsi=16, s=0)).framing("down")
+        bi = [0] * 10
+        bi[0], bi[7] = 100, 20
+        with self.assertRaises(ValueError):
+            RateOption(bi=tuple(bi), up=Latency(rsi=8, s=0)).framing("up")
+
+
 class RatesTests(unittest.TestCase):
     def test_c_rates1_layout_and_bit_order(self):
         options = (option(192, 24), option(128, 16), option(64, 8), option(32, 4))

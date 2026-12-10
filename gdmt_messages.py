@@ -123,8 +123,8 @@ class RateOption:
         bf, bi = self.bf[span], self.bi[span]
         if not any(bi) and latency.s not in (0, 1):
             raise ValueError("S applies to the interleaved buffer only")
-        if latency.s == 0:
-            raise ValueError("S = 1/2 (7.6.4) is not modelled")
+        if latency.s == 0 and any(bi) and (direction != "down" or any(bi[1:])):
+            raise ValueError("S = 1/2 is for downstream AS0 only (7.6.4)")
         layout = gdmt_data.framing(mode, bf, bi, asx, latency.rsf, latency.rsi, latency.depth,
                                    latency.s if any(bi) else 1)
         if layout.fast.codeword > 255 or layout.interleaved.codeword > 255:

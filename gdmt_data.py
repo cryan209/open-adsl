@@ -188,47 +188,63 @@ def crc8(data):
 
 # --- Convolutional interleaver (7.6.3) ----------------------------------------
 
-class Interleaver:
-    """Byte i of each codeword is delayed by (D-1)·i bytes.
+def interleaver_width(lengths):
+    """Odd interleaver codeword width and leading dummy bytes per codeword.
 
-    An even codeword length gets a leading dummy byte, which is interleaved
-    with no delay and removed from the output (7.6.3).
+    One length: an even codeword gets one dummy byte (7.6.3). Two lengths
+    (S = 1/2): Table 7-9, which brings both codewords to the same odd width.
+    """
+    width = max(lengths) | 1
+    return width, tuple(width - n for n in lengths)
+
+
+class Interleaver:
+    """Byte i of each codeword is delayed by (D-1)·i bytes (7.6.3).
+
+    `n` is the codeword length, or a sequence of lengths that repeats (the
+    two codewords of an S = 1/2 frame). Codewords are padded at the front
+    with dummy bytes to one odd width; dummy slots are not transmitted.
     """
 
     def __init__(self, n, depth):
         if depth & (depth - 1) or depth < 1:
             raise ValueError("interleave depth must be a power of 2")
-        self.n, self.depth = n, depth
-        self.dummy = n % 2 == 0
-        self.width = n + self.dummy            # Odd interleaver codeword length.
+        self.lengths = (n,) if isinstance(n, int) else tuple(n)
+        self.depth = depth
+        self.width, self.pads = interleaver_width(self.lengths)
+        self.inverse_depth = pow(depth, -1, self.width)
         self.slots = {}
         self.codeword = 0
         self.next_slot = 0
 
+    def dummy(self, t):
+        i = t * self.inverse_depth % self.width
+        j = (t - self.depth * i) // self.width
+        return i < self.pads[j % len(self.pads)]
+
     def push(self, codeword):
-        """Interleave one codeword; return the n bytes now due on the line."""
-        if len(codeword) != self.n:
+        """Interleave one codeword; return the bytes now due on the line."""
+        pad = self.pads[self.codeword % len(self.pads)]
+        if len(codeword) != self.width - pad:
             raise ValueError("wrong codeword length")
-        word = ([0] if self.dummy else []) + list(codeword)
         base = self.codeword * self.width
-        for i, byte in enumerate(word):
+        for i, byte in enumerate(codeword, pad):
             self.slots[base + self.depth * i] = byte
         self.codeword += 1
         out = bytearray()
         for t in range(self.next_slot, self.codeword * self.width):
-            if self.dummy and t % self.width == 0:
-                self.slots.pop(t, None)
-                continue
-            out.append(self.slots.pop(t, 0))
+            byte = self.slots.pop(t, 0)
+            if not self.dummy(t):
+                out.append(byte)
         self.next_slot = self.codeword * self.width
         return bytes(out)
 
 
 class Deinterleaver:
     def __init__(self, n, depth):
-        self.n, self.depth = n, depth
-        self.dummy = n % 2 == 0
-        self.width = n + self.dummy
+        self.lengths = (n,) if isinstance(n, int) else tuple(n)
+        self.depth = depth
+        self.width, self.pads = interleaver_width(self.lengths)
         self.inverse_depth = pow(depth, -1, self.width)
         self.pending = {}
         self.next_slot = 0
@@ -236,11 +252,19 @@ class Deinterleaver:
 
     def push(self, data):
         """Accept line bytes; return the codewords that are now complete."""
-        for byte in data:
-            if self.dummy and self.next_slot % self.width == 0:
-                self._place(self.next_slot, 0)
-                self.next_slot += 1
-            self._place(self.next_slot, byte)
+        data = iter(data)
+        while True:
+            t = self.next_slot
+            i = t * self.inverse_depth % self.width
+            j = (t - self.depth * i) // self.width
+            if i < self.pads[j % len(self.pads)]:
+                self.next_slot += 1            # Dummy slot: nothing on the line.
+                continue
+            byte = next(data, None)
+            if byte is None:
+                break
+            if j >= self.next_codeword:
+                self.pending.setdefault(j, [0] * self.width)[i] = byte
             self.next_slot += 1
         done = []
         while True:
@@ -248,17 +272,11 @@ class Deinterleaver:
             last = self.next_codeword * self.width + self.depth * (self.width - 1)
             if self.next_slot <= last:
                 break
-            word = self.pending.pop(self.next_codeword)
-            done.append(bytes(word[self.dummy:]))
+            pad = self.pads[self.next_codeword % len(self.pads)]
+            word = self.pending.pop(self.next_codeword, [0] * self.width)
+            done.append(bytes(word[pad:]))
             self.next_codeword += 1
         return done
-
-    def _place(self, t, byte):
-        i = t * self.inverse_depth % self.width
-        j = (t - self.depth * i) // self.width
-        if j < self.next_codeword:
-            return                        # Fill from before the first codeword.
-        self.pending.setdefault(j, [0] * self.width)[i] = byte
 
 
 # --- Framing (7.4.1, 7.4.3) -------------------------------------------------
@@ -287,13 +305,15 @@ class Buffer:
     aex: bool = False
     lex: bool = False
     overhead: bool = True   # Fast byte or sync byte present.
-    s: int = 1              # Mux data frames (DMT symbols) per RS codeword.
+    s: int = 1              # Mux data frames per RS codeword; 0 codes S = 1/2.
 
     def __post_init__(self):
-        if self.s not in (1, 2, 4, 8, 16):
-            raise ValueError("S must be 1, 2, 4, 8 or 16 (Table 7-7)")
-        if self.parity % self.s:
+        if self.s not in (0, 1, 2, 4, 8, 16):
+            raise ValueError("S must be 1/2, 1, 2, 4, 8 or 16 (Table 7-7, 7.6.4)")
+        if self.s and self.parity % self.s:
             raise ValueError("RI must be a multiple of S (Table 7-7, note 2)")
+        if self.s == 0 and self.n >= 511:
+            raise ValueError("S = 1/2 needs NI = NI1 + NI2 < 511 (7.6.4)")
 
     @property
     def payload(self):
@@ -306,12 +326,22 @@ class Buffer:
     @property
     def n(self):
         """FEC output bytes per DMT symbol: NF, or NI = (S x KI + RI)/S (7-7)."""
+        if self.s == 0:
+            return self.k + 2 * self.parity
         return self.k + self.parity // self.s
 
     @property
+    def codewords(self):
+        """RS codeword lengths in turn: S x K + R, or for S = 1/2 the two
+        halves of each mux frame, the first one byte longer if K is odd."""
+        if self.s == 0:
+            return ((self.k + 1) // 2 + self.parity, self.k // 2 + self.parity)
+        return (self.s * self.k + self.parity,)
+
+    @property
     def codeword(self):
-        """RS codeword length S x K + R."""
-        return self.s * self.k + self.parity
+        """Longest RS codeword."""
+        return max(self.codewords)
 
 
 @dataclass(frozen=True)
@@ -337,6 +367,7 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth, s=1):
     differ only in how STM byte boundaries are carried (7.1.5, 7.2.4).
     rsf and rsi are parity bytes per symbol, as C-RATES carries them, so
     the interleaved codeword has RI = S x rsi parity bytes over S frames.
+    s = 0 is S = 1/2: two codewords per frame with rsi/2 parity bytes each.
     """
     if mode not in (0, 1, 2, 3):
         raise ValueError("framing structure must be 0-3")
@@ -350,8 +381,10 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth, s=1):
     def buffer(counts, used, parity, d, s):
         if not used:
             return Buffer(overhead=mode != 3)
-        return Buffer(tuple(counts), parity * s, d, aex=full and any(counts[:asx]), lex=full,
-                      s=s)
+        if s == 0 and parity % 2:
+            raise ValueError("S = 1/2 needs an even RSI (RSI = 2 x RI)")
+        return Buffer(tuple(counts), parity * s if s else parity // 2, d,
+                      aex=full and any(counts[:asx]), lex=full, s=s)
 
     return Framing(mode, buffer(bf, fast_used, rsf, 1, 1),
                    buffer(bi, interleaved_used, rsi, depth, s))
@@ -408,11 +441,11 @@ class _Transmit:
     def __init__(self, buffer, interleave):
         self.buffer = buffer
         self.scrambler = Scrambler()
-        self.interleaver = Interleaver(buffer.codeword, buffer.depth) if interleave else None
+        self.interleaver = Interleaver(buffer.codewords, buffer.depth) if interleave else None
         self.crc_bytes = bytearray()
         self.last_crc = 0
         self.message = bytearray()
-        self.output = bytearray((buffer.s - 1) * buffer.n)
+        self.output = bytearray(max(0, buffer.s - 1) * buffer.n)
 
     def push(self, position, sync, lex, payload, corrupt):
         b = self.buffer
@@ -427,10 +460,15 @@ class _Transmit:
         mux = head + bytes(payload) + tail
         self.crc_bytes += mux[len(head):] if position == 0 else mux
         self.message += self.scrambler(mux)
-        if len(self.message) == b.s * b.k:
-            codeword = bytes(self.message) + rs.encode(self.message, b.parity)
+        if len(self.message) == max(1, b.s) * b.k:
+            first = b.codewords[0] - b.parity
+            parts = ([self.message[:first], self.message[first:]] if b.s == 0
+                     else [self.message])
+            for part in parts:
+                codeword = bytes(part) + rs.encode(part, b.parity)
+                self.output += (self.interleaver.push(codeword) if self.interleaver
+                                else codeword)
             self.message = bytearray()
-            self.output += self.interleaver.push(codeword) if self.interleaver else codeword
         out = bytes(self.output[:b.n])
         del self.output[:b.n]
         return out
@@ -496,14 +534,15 @@ class FrameReport:
 class _Receive:
     def __init__(self, name, buffer, interleave):
         self.name, self.buffer = name, buffer
-        self.deinterleaver = (Deinterleaver(buffer.codeword, buffer.depth)
+        self.deinterleaver = (Deinterleaver(buffer.codewords, buffer.depth)
                               if interleave else None)
+        self.halves = []                           # S = 1/2: first codeword of a pair.
         self.descrambler = Scrambler(descramble=True)
         self.frame = 0
         self.crc_bytes = bytearray()
         self.corrected = self.uncorrectable = 0
         self.crc_checked = self.crc_errors = 0
-        self.fill = (buffer.s - 1) * buffer.n      # Transmitter's start-up fill.
+        self.fill = max(0, buffer.s - 1) * buffer.n    # Transmitter's start-up fill.
         self.stream = bytearray()
 
     def push(self, line):
@@ -528,8 +567,16 @@ class _Receive:
                 message, fixed = rs.decode(codeword, b.parity)
                 self.corrected += fixed
             except rs.DecodeFailure:
-                message, fixed, failed = codeword[:b.s * b.k], 0, True
+                message, fixed, failed = codeword[:len(codeword) - b.parity], 0, True
                 self.uncorrectable += 1
+            if b.s == 0:
+                self.halves.append((message, fixed, failed))
+                if len(self.halves) < 2:
+                    continue
+                (m1, f1, x1), (m2, f2, x2) = self.halves
+                self.halves = []
+                reports.append(self._frame(m1 + m2, f1 + f2, x1 or x2))
+                continue
             for part in range(b.s):
                 reports.append(self._frame(message[part * b.k:(part + 1) * b.k],
                                            fixed if part == b.s - 1 else 0, failed))

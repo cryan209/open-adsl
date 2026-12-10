@@ -153,6 +153,45 @@ class MultiFrameCodewordTests(unittest.TestCase):
             self.assertEqual(deframer.count("crc_errors"), 0)
 
 
+class HalfSTests(unittest.TestCase):
+    """S = 1/2: two RS codewords per frame and Table 7-9 dummy bytes."""
+
+    def test_table_7_9_dummy_bytes(self):
+        cases = {(41, 41): (41, (0, 0)), (40, 40): (41, (1, 1)),
+                 (41, 40): (41, (0, 1)), (40, 39): (41, (1, 2))}
+        for lengths, expected in cases.items():
+            self.assertEqual(gdmt_data.interleaver_width(lengths), expected)
+
+    def test_constant_bytes_per_frame(self):
+        for lengths in ((41, 40), (40, 39), (40, 40)):
+            for depth in (1, 4, 64):
+                interleaver = gdmt_data.Interleaver(lengths, depth)
+                sizes = {sum(len(interleaver.push(bytes(n))) for n in lengths)
+                         for _ in range(150)}
+                self.assertEqual(sizes, {sum(lengths)})
+
+    def test_round_trip_above_255_bytes(self):
+        for k, depth in ((300, 64), (301, 16), (299, 1), (302, 64), (302, 2)):
+            config = gdmt_data.framing(3, [0] * 7, [k] + [0] * 6, 4, 0, 16, depth, 0)
+            b = config.interleaved
+            self.assertEqual(b.n, b.k + 16)                   # RI = RSI/2 per codeword.
+            self.assertEqual(sum(b.codewords), b.n)
+            framer, deframer = gdmt_data.Framer(config), gdmt_data.Deframer(config)
+            rng = random.Random(k)
+            sent, got = [], []
+            for i in range(200):
+                payload = bytes(rng.randrange(256) for _ in range(k))
+                sent.append(payload)
+                line = bytearray(framer.push(interleaved=payload))
+                if i % 29 == 7:
+                    line[5] ^= 0xFF
+                got += [r.bearer for r in deframer.push(bytes(line))]
+            self.assertGreater(len(got), 150)
+            self.assertEqual(got, sent[:len(got)])
+            self.assertGreater(deframer.count("corrected"), 0)
+            self.assertEqual(deframer.count("crc_errors"), 0)
+
+
 class FramingTests(unittest.TestCase):
     def test_merged_sync_byte_roles_follow_table_7_6(self):
         roles = [overhead_role(f) for f in range(FRAMES)]
