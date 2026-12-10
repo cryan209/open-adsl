@@ -5,6 +5,18 @@ from math import floor, isfinite, log10, log2
 # Indexed by transmitter of the message, not direction of the payload data.
 TONES = {"c": 31, "r": 255}
 UNITY = 512  # Unsigned Q3.9 amplitude gain relative to MEDLEY.
+GAP_DB = 9.8          # Uncoded QAM gap at 1e-7 symbol error rate.
+TRELLIS_GAIN_DB = 3.0  # Bench credit for Wei's code (about 5 dB measured).
+
+
+def trellis_overhead(loaded):
+    """Coded bits per DMT symbol: ceil(ncloaded / 2) + 4 (10.9.2.8)."""
+    return (loaded + 1) // 2 + 4 if loaded else 0
+
+
+def coding(trellis):
+    """Gap and trellis keyword arguments for the functions below."""
+    return {"trellis": trellis, "gap_db": GAP_DB - (TRELLIS_GAIN_DB if trellis else 0)}
 
 
 @dataclass(frozen=True)
@@ -81,34 +93,55 @@ def allocate(sender, snr_db, *, margin_db=6.0, gap_db=9.8,
     return tuple(result)
 
 
-def capacity(snr_db, **options):
-    """Total bits per DMT symbol (Bmax) the measured SNR supports."""
-    return sum(tone_bits(snr, **options) for snr in snr_db.values())
+def loading(snr_db, trellis=False, **options):
+    """(sum of b_i, loaded tones, data bits) the measured SNR supports."""
+    bits = [tone_bits(snr, **options) for snr in snr_db.values()]
+    total, loaded = sum(bits), sum(1 for b in bits if b)
+    return total, loaded, total - (trellis_overhead(loaded) if trellis else 0)
 
 
-def margin_for(snr_db, target_bits, *, step_db=0.5, ceiling_db=31.0, **options):
-    """Largest margin, in step_db steps, that still supports target_bits."""
+def capacity(snr_db, trellis=False, **options):
+    """Total coded bits per DMT symbol (sum of b_i) the measured SNR supports."""
+    return loading(snr_db, trellis, **options)[0]
+
+
+def data_capacity(snr_db, trellis=False, **options):
+    """Data bits per DMT symbol: capacity less any trellis overhead."""
+    return max(0, loading(snr_db, trellis, **options)[2])
+
+
+def margin_for(snr_db, target_bits, *, step_db=0.5, ceiling_db=31.0, trellis=False,
+               **options):
+    """Largest margin, in step_db steps, that still supports target_bits of data."""
     margin = None
     m = 0.0
-    while m <= ceiling_db and capacity(snr_db, margin_db=m, **options) >= target_bits:
+    while m <= ceiling_db and data_capacity(snr_db, trellis, margin_db=m,
+                                            **options) >= target_bits:
         margin, m = m, m + step_db
     return margin
 
 
-def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=9.8, max_bits=15,
-        masked=(), pilots=None, keep=()):
-    """Bits and gains carrying exactly target_bits at no less than margin_db.
+def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=GAP_DB, max_bits=15,
+        masked=(), pilots=None, keep=(), trellis=False):
+    """Bits and gains carrying exactly target_bits of data at margin_db or more.
 
     Start from the full allocation and remove bits from the tone with the
-    least SNR to spare. Tones in `keep` that end up unloaded hold unity gain
-    so bits can be added later (10.8.13); all others are zeroed. Raises
-    ValueError when the SNR cannot carry target_bits.
+    least SNR to spare. With trellis coding the table also carries
+    ceil(ncloaded / 2) + 4 coded bits (10.9.2.8). Tones in `keep` that end
+    up unloaded hold unity gain so bits can be added later (10.8.13); all
+    others are zeroed. Raises ValueError when the SNR cannot carry
+    target_bits.
     """
     rows = list(allocate(sender, snr_db, margin_db=margin_db, gap_db=gap_db,
                          max_bits=max_bits, masked=masked, pilots=pilots))
     pilots = dict(pilots or {})
     bits = {k: rows[k - 1].bits for k in range(1, TONES[sender] + 1) if k not in pilots}
-    excess = sum(bits.values()) - target_bits
+
+    def surplus():
+        loaded = sum(1 for b in bits.values() if b)
+        return sum(bits.values()) - target_bits - (trellis_overhead(loaded) if trellis else 0)
+
+    excess = surplus()
     if excess < 0:
         raise ValueError(f"SNR supports {sum(bits.values())} bits, not {target_bits}")
 
@@ -122,9 +155,10 @@ def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=9.8, max_bits=15,
         if not candidates:
             raise ValueError(f"cannot load exactly {target_bits} bits")
         k = min(candidates, key=spare)
-        drop = 1 if bits[k] > 2 else 2
-        bits[k] -= drop
-        excess -= drop
+        bits[k] -= 1 if bits[k] > 2 else 2
+        excess = surplus()
+        if excess < 0:
+            raise ValueError(f"cannot load exactly {target_bits} bits")
     keep = frozenset(keep)
     for k, b in bits.items():
         rows[k - 1] = Entry(b, UNITY if b or k in keep else 0)

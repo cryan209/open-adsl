@@ -261,10 +261,14 @@ class Deinterleaver:
         self.pending.setdefault(j, [0] * self.width)[i] = byte
 
 
-# --- Framing (7.4.1, 7.4.3.2) -----------------------------------------------
+# --- Framing (7.4.1, 7.4.3) -------------------------------------------------
+
+SYNC_AOC = 0b00001101       # Table 7-4: no sync action, sc0 = 1 (LEX carries AOC).
+LEX_IDLE = AEX_IDLE = 0x00
+
 
 def overhead_role(frame):
-    """Table 7-6 role of the merged sync byte in data frame 0..67."""
+    """Table 7-6 role of the merged fast or sync byte in data frame 0..67."""
     if frame == 0:
         return "crc"
     if frame in (1, 34, 35):
@@ -275,19 +279,101 @@ def overhead_role(frame):
 
 
 @dataclass(frozen=True)
-class PathConfig:
-    """One direction's single-latency interleaved path (S = 1)."""
-    payload: int     # Bearer bytes per frame: BI(AS0) down, BI(LS0) up.
-    parity: int      # RI (= RSI with S = 1).
-    depth: int       # Interleave depth D.
+class Buffer:
+    """One data buffer of one direction (Figures 7-8 and 7-9, S = 1)."""
+    bearers: tuple = ()     # Bytes per frame of each bearer channel it carries.
+    parity: int = 0         # RF or RI.
+    depth: int = 1          # Interleave depth (1 for the fast buffer).
+    aex: bool = False
+    lex: bool = False
+    overhead: bool = True   # Fast byte or sync byte present.
+
+    @property
+    def payload(self):
+        return sum(self.bearers)
 
     @property
     def k(self):
-        return 1 + self.payload        # KI: sync byte plus bearer bytes.
+        return self.overhead + self.payload + self.aex + self.lex
 
     @property
     def n(self):
-        return self.k + self.parity    # NI bytes per DMT symbol.
+        return self.k + self.parity
+
+
+@dataclass(frozen=True)
+class Framing:
+    """Framing structure 0-3 with its fast and interleaved buffers."""
+    mode: int
+    fast: Buffer
+    interleaved: Buffer
+
+    @property
+    def bytes(self):
+        """Constellation encoder input bytes per DMT symbol (NF + NI)."""
+        return self.fast.n + self.interleaved.n
+
+
+def framing(mode, bf, bi, asx, rsf, rsi, depth):
+    """Buffer layout for per-channel byte counts bf and bi (7.4.1.2, 7.4.3).
+
+    The first `asx` channels are ASx channels, which bring the AEX byte in
+    full overhead framing (modes 0 and 1). Mode 2 drops AEX and LEX but
+    keeps separate fast and sync bytes; mode 3 merges them and allows only
+    one buffer. Framing structures 0 and 1 have the same frame layout and
+    differ only in how STM byte boundaries are carried (7.1.5, 7.2.4).
+    """
+    if mode not in (0, 1, 2, 3):
+        raise ValueError("framing structure must be 0-3")
+    fast_used, interleaved_used = any(bf), any(bi)
+    if not (fast_used or interleaved_used):
+        raise ValueError("no bearer channel carries data")
+    if mode == 3 and fast_used and interleaved_used:
+        raise ValueError("merged fast and sync bytes need single latency (7.4.3.2)")
+    full = mode in (0, 1)
+
+    def buffer(counts, used, parity, d):
+        if not used:
+            return Buffer(overhead=mode != 3)
+        return Buffer(tuple(counts), parity, d, aex=full and any(counts[:asx]), lex=full)
+
+    return Framing(mode, buffer(bf, fast_used, rsf, 1),
+                   buffer(bi, interleaved_used, rsi, depth))
+
+
+def _overhead_byte(mode, buffer, name, position, crc):
+    """Fast or sync byte of data frame `position` (Tables 7-5 and 7-6)."""
+    if position == 0:
+        return crc
+    if mode == 3:
+        return {"ib": INDICATORS_IDLE, "eoc": NO_SYNC_ACTION, "aoc": AOC_IDLE}[
+            overhead_role(position)]
+    if name == "fast":
+        return INDICATORS_IDLE if position in (1, 34, 35) else NO_SYNC_ACTION
+    return SYNC_AOC if buffer.lex else AOC_IDLE
+
+
+class _Transmit:
+    def __init__(self, buffer, interleave):
+        self.buffer = buffer
+        self.scrambler = Scrambler()
+        self.interleaver = Interleaver(buffer.n, buffer.depth) if interleave else None
+        self.crc_bytes = bytearray()
+        self.last_crc = 0
+
+    def push(self, position, sync, payload):
+        b = self.buffer
+        if not b.k:
+            return b""
+        if position == 0 and self.crc_bytes:
+            self.last_crc = crc8(self.crc_bytes)
+            self.crc_bytes = bytearray()
+        head = bytes([self.last_crc if position == 0 else sync]) if b.overhead else b""
+        mux = head + bytes(payload) + bytes([AEX_IDLE] * b.aex) + bytes([LEX_IDLE] * b.lex)
+        self.crc_bytes += mux[len(head):] if position == 0 else mux
+        scrambled = self.scrambler(mux)
+        codeword = scrambled + rs.encode(scrambled, b.parity)
+        return self.interleaver.push(codeword) if self.interleaver else codeword
 
 
 class Framer:
@@ -295,45 +381,38 @@ class Framer:
 
     def __init__(self, config):
         self.config = config
-        self.scrambler = Scrambler()
-        self.interleaver = Interleaver(config.n, config.depth)
+        self.buffers = {"fast": _Transmit(config.fast, False),
+                        "interleaved": _Transmit(config.interleaved, True)}
         self.frame = 0
-        self.crc_bytes = bytearray()
-        self.last_crc = 0
 
-    def push(self, bearer):
-        """Build data frame `self.frame` from one frame's bearer bytes."""
-        if len(bearer) != self.config.payload:
+    def push(self, fast=b"", interleaved=b""):
+        """Build data frame `self.frame`; payloads are the bearer bytes in order."""
+        c = self.config
+        if len(fast) != c.fast.payload or len(interleaved) != c.interleaved.payload:
             raise ValueError("wrong bearer byte count")
         position = self.frame % FRAMES
-        if position == 0 and self.frame:
-            self.last_crc = crc8(self.crc_bytes)
-            self.crc_bytes = bytearray()
-        role = overhead_role(position)
-        sync = {"crc": self.last_crc, "ib": INDICATORS_IDLE, "eoc": NO_SYNC_ACTION,
-                "aoc": AOC_IDLE}[role]
-        mux = bytes([sync]) + bytes(bearer)
-        self.crc_bytes += mux[1:] if position == 0 else mux
+        line = b""
+        for name, payload in (("fast", fast), ("interleaved", interleaved)):
+            buffer = self.buffers[name]
+            sync = _overhead_byte(c.mode, buffer.buffer, name, position, 0)
+            line += buffer.push(position, sync, payload)
         self.frame += 1
-        scrambled = self.scrambler(mux)
-        codeword = scrambled + rs.encode(scrambled, self.config.parity)
-        return self.interleaver.push(codeword)
+        return line
 
 
 @dataclass
 class FrameReport:
+    buffer: str
     frame: int
     bearer: bytes
     sync: int
     corrected: int
 
 
-class Deframer:
-    """Receive side: line frames back to bearer bytes, with RS and CRC counts."""
-
-    def __init__(self, config):
-        self.config = config
-        self.deinterleaver = Deinterleaver(config.n, config.depth)
+class _Receive:
+    def __init__(self, name, buffer, interleave):
+        self.name, self.buffer = name, buffer
+        self.deinterleaver = Deinterleaver(buffer.n, buffer.depth) if interleave else None
         self.descrambler = Scrambler(descramble=True)
         self.frame = 0
         self.crc_bytes = bytearray()
@@ -341,21 +420,46 @@ class Deframer:
         self.crc_checked = self.crc_errors = 0
 
     def push(self, line):
+        b = self.buffer
+        if not b.k:
+            return []
+        words = self.deinterleaver.push(line) if self.deinterleaver else [line]
         reports = []
-        for codeword in self.deinterleaver.push(line):
+        for codeword in words:
             try:
-                message, fixed = rs.decode(codeword, self.config.parity)
+                message, fixed = rs.decode(codeword, b.parity)
                 self.corrected += fixed
             except rs.DecodeFailure:
-                message, fixed = codeword[:self.config.k], 0
+                message, fixed = codeword[:b.k], 0
                 self.uncorrectable += 1
             mux = self.descrambler(message)
             position = self.frame % FRAMES
-            if position == 0 and self.frame:
+            head = 1 if b.overhead else 0
+            if position == 0 and self.frame and head:
                 self.crc_checked += 1
                 self.crc_errors += crc8(self.crc_bytes) != mux[0]
                 self.crc_bytes = bytearray()
-            self.crc_bytes += mux[1:] if position == 0 else mux
-            reports.append(FrameReport(self.frame, mux[1:], mux[0], fixed))
+            self.crc_bytes += mux[head:] if position == 0 else mux
+            reports.append(FrameReport(self.name, self.frame, mux[head:head + b.payload],
+                                       mux[0] if head else None, fixed))
             self.frame += 1
         return reports
+
+
+class Deframer:
+    """Receive side: line frames back to bearer bytes, with RS and CRC counts."""
+
+    def __init__(self, config):
+        self.config = config
+        self.buffers = {"fast": _Receive("fast", config.fast, False),
+                        "interleaved": _Receive("interleaved", config.interleaved, True)}
+
+    def push(self, line):
+        if len(line) != self.config.bytes:
+            raise ValueError("wrong line frame length")
+        fast = self.config.fast.n
+        return (self.buffers["fast"].push(line[:fast])
+                + self.buffers["interleaved"].push(line[fast:]))
+
+    def count(self, key):
+        return sum(getattr(b, key) for b in self.buffers.values())

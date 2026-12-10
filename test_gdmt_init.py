@@ -4,7 +4,7 @@ import unittest
 
 from dmt import N, SYMBOL, spectrum, with_prefix
 from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
-                       initialize, medley_bins, option, run)
+                       dual, initialize, medley_bins, option, run)
 from gdmt_messages import C_MSG_CARRIERS
 from gdmt_training import (C_BINS, PILOT_BIN, PILOT_LEVEL, c_reverb, c_reverb_bins,
                            c_segue, train)
@@ -93,8 +93,12 @@ class ShowtimeTests(unittest.TestCase):
         self.assertTrue(r.showtime, (r.central_reason, r.remote_reason))
         self.assertEqual(r.down_table[0], r.down_table[1])
         self.assertEqual(r.up_table[0], r.up_table[1])
+        # Trellis coding is on by default: sum(b_i) = 8(K + R) + ceil(n/2) + 4.
+        self.assertTrue(r.rates["trellis"])
+        self.assertEqual(r.rates["framing"], 3)
         down = sum(e.bits for e in r.down_table[0])
-        self.assertEqual(down, 8 * (r.rates["down_kbps"] // 32 + 1 + 16))
+        loaded = sum(1 for e in r.down_table[0] if e.bits)
+        self.assertEqual(down, 8 * (r.rates["down_kbps"] // 32 + 1 + 16) + (loaded + 1) // 2 + 4)
         self.assertEqual(r.down_table[0][PILOT_BIN - 1].bits, 0)
         self.assertFalse(any(e.bits == 1 for e in r.down_table[0] + r.up_table[0]))
         self.assertGreaterEqual(r.rates["down_margin"], 6)
@@ -167,6 +171,32 @@ class ShowtimeTests(unittest.TestCase):
                             ("R-SEGUE3", self.UP_DELAY), ("R-SEGUE-RA", self.UP_DELAY),
                             ("R-SEGUE4", self.UP_DELAY), ("R-SEGUE5", self.UP_DELAY)):
             self.assertEqual(t[f"detected {name}"] - t[name], delay, name)
+
+
+class DualLatencyTests(unittest.TestCase):
+    """Framing structure and trellis negotiation, then two cell streams per direction."""
+
+    @classmethod
+    def setUpClass(cls):
+        rates = (dual(96, 96, 12, 12), option(64, 8), option(32, 4), option(16, 2))
+        profile = Profile(c_framing=2, r_framing=1, r_trellis=False, c_rates1=rates)
+        cls.result = initialize(noise=0.005, profile=profile)
+
+    def test_lowest_framing_structure_and_no_trellis_are_used(self):
+        r = self.result
+        self.assertTrue(r.showtime, (r.central_reason, r.remote_reason))
+        self.assertEqual((r.rates["framing"], r.rates["trellis"]), (1, False))
+        # Without trellis coding the table carries exactly 8 x (KF+RF+KI+RI) bits.
+        self.assertEqual(sum(e.bits for e in r.down_table[0]) % 8, 0)
+
+    def test_fast_and_interleaved_streams_arrive_intact(self):
+        for counts in (self.result.downstream, self.result.upstream):
+            self.assertEqual(set(counts["streams"]), {"fast:0", "interleaved:1"})
+            self.assertTrue(all(n > 0 for n in counts["streams"].values()))
+            self.assertEqual(counts["crc_checked"], 4)   # Two superframes, two buffers.
+            for key in ("uncorrectable", "crc_errors", "hec_errors", "damaged_cells",
+                        "sequence_gaps"):
+                self.assertEqual(counts[key], 0, key)
 
 
 class ResetTests(unittest.TestCase):

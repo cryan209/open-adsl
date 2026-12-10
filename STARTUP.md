@@ -150,12 +150,20 @@ estimate the gain and noise on every tone. From those it gets SNR, total
 received power and loop attenuation: 12.5 dBm upstream and 20.3 − 2·nPCB dBm
 downstream, less the received power (A.3.2, A.3.3). Bmax counts the bits
 the SNR supports at a 9.8 dB gap plus the required margin. A tone carries
-either no bits or 2 to Nmax bits (§7.9.1).
+either no bits or 2 to Nmax bits (§7.9.1). With trellis coding the gap is
+3 dB smaller, and the table also carries ⌈ncloaded/2⌉ + 4 coded bits
+(§10.9.2.8). Bmax counts them, and R-MSG-RA reports 3 dB of coding gain.
 
-**Rates.** The ATU-C offers four C-RATES1 options. Each carries AS0
-downstream and LS0 upstream in the interleaved buffer with S = 1. R-RATES-RA
+**Rates.** The ATU-C offers four C-RATES1 options. By default each carries
+AS0 downstream and LS0 upstream in the interleaved buffer with S = 1;
+`option(..., fast=True)` and `dual()` build fast-buffer and dual-latency
+options. The framing structure is the lower of the C-MSG1 and R-MSG1 values
+(§10.6.4.4). Trellis coding is used when both messages set bit 17. An
+option is only chosen if it fits that structure (structure 3 has no dual
+latency) and R-MSG1 bits 13 and 12 allow its dual latency. R-RATES-RA
 names the fastest option that the measured downstream Bmax supports.
-C-RATES-RA then offers 100%, 87.5%, 75% and 50% of both Bmax values. RS
+C-RATES-RA then offers 100%, 87.5%, 75% and 50% of both Bmax values, with
+the channel split of the first usable C-RATES1 option. RS
 parity drops when it would take more than a quarter of a small symbol.
 R-RATES2 picks the downstream option and C-RATES2 adds the upstream one. The
 B&G tables carry exactly the selected bit counts: start from the full
@@ -177,8 +185,8 @@ Bench choices and limits:
 - Noise is white and given in digital units. Upstream tones are about
   21 dB smaller in those units, so the same `--noise` costs upstream SNR
   roughly 19 dB more than downstream.
-- The bench has no trellis coding, dual latency, S = 1/2 or fine gain
-  adjustment. After C-SEGUE3 and R-SEGUE5 both ends send SHOWTIME data
+- The bench has no S > 1, S = 1/2, 16 kbit/s C-channel, synchronization
+  control (AEX and LEX bytes always idle) or fine gain adjustment. After C-SEGUE3 and R-SEGUE5 both ends send SHOWTIME data
   symbols (see below).
 - The text of G.992.1 (06/99) has two inconsistencies. A.2.3 starts the
   upstream prefix at "C-REVERB3", but the bench follows §10.7.2 and starts
@@ -188,19 +196,22 @@ Bench choices and limits:
 ## SHOWTIME data path
 
 After C-SEGUE3 and R-SEGUE5 each transmitter sends superframes: data frames
-0 to 67, then a synchronization symbol (§7.4.1.1). The bench uses one
-latency path, the interleaved buffer, with AS0 downstream and LS0
-upstream, S = 1 and framing structure 3 (§7.4.3.2). Each step is in
-`gdmt_data.py` unless noted:
+0 to 67, then a synchronization symbol (§7.4.1.1). Every bearer channel
+with bytes in the selected option carries its own numbered ATM cell
+stream, in the fast buffer, the interleaved buffer or both (dual latency).
+S = 1 throughout. Each step is in `gdmt_data.py` unless noted:
 
 | Step | Spec | Bench |
 | --- | --- | --- |
-| Merged sync byte | Table 7-6 | Frame 0 carries the CRC. Frames 1, 34 and 35 carry indicator bits, all 1 (inactive). Frames 4n+2 and 4n+3 carry "no sync action" (`00001100`). Frames 4n and 4n+1 carry AOC idle `00`. |
-| CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe, sent in frame 0 with crc_i in bit i. |
+| Buffers | §7.4.1.2, eqs. 7-1 to 7-10 | KF = fast byte + bearer bytes + AEX + LEX and KI likewise, with AEX and LEX only in structures 0 and 1 (full overhead). Structures 0-2 always send both the fast and sync bytes; structure 3 sends only the used buffer. The fast buffer is RS coded but not interleaved. |
+| Overhead bytes, structures 0-2 | Figure 7-6, Tables 7-4 and 7-5 | Fast byte: CRC in frame 0, indicator bits (all 1, inactive) in frames 1, 34 and 35, "no sync action" `00001100` otherwise. Sync byte: CRC in frame 0, then AOC idle `00` (structure 2) or `00001101`, no sync action with the LEX byte carrying AOC (structures 0 and 1). Structures 0 and 1 share one layout. |
+| Merged overhead byte, structure 3 | Table 7-6 | Frame 0 carries the CRC. Frames 1, 34 and 35 carry indicator bits. Frames 4n+2 and 4n+3 carry "no sync action". Frames 4n and 4n+1 carry AOC idle `00`. |
+| CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe of each buffer, sent in frame 0 with crc_i in bit i. |
 | Scrambler | §7.5 | d'n = dn ⊕ d'n-18 ⊕ d'n-23, LSB first, continuous across frames. |
 | Reed-Solomon | §7.6.1 | `rs.py`: GF(256) from x^8+x^4+x^3+x^2+1, roots α^0..α^(R-1). Corrects up to R/2 byte errors. |
 | Interleaver | §7.6.3 | Byte i is delayed by (D-1)·i. A dummy byte is added when N is even. |
-| Tone ordering | §7.7 | Bits go LSB first to tones sorted by bit count, then by tone index. |
+| Tone ordering | §7.7 | Fast bytes, then interleaved bytes, go LSB first to tones sorted by bit count, then by tone index. |
+| Trellis code | §7.8.1-7.8.3 | `trellis.py`: Wei's 16-state 4-D code over pairs of ordered tones. A leading (0, y) pair is used when an odd number of tones is loaded, and the last two pairs return the encoder to state 0. The receiver is a 16-state Viterbi decoder. |
 | Constellation | §§7.8.4, 7.9 | Even b, b = 3 (Figure 7-19), odd b > 3 (Table 7-12). Points are scaled to the MEDLEY 4-QAM power and by g_i. |
 | ATM TC | §7.2.3 | `atm.py`: HEC with the 0x55 coset, idle cells, x^43+1 payload scrambling, and HUNT/PRESYNC/SYNC delineation (ALPHA 7, DELTA 6). |
 
@@ -210,3 +221,12 @@ reuse the training FEQ, check `Profile.showtime_superframes` superframes
 (default 3) and report the counts in `Result.downstream` and
 `Result.upstream`. The test cells carry a sequence number, so lost,
 repeated and damaged cells are counted as well as RS, CRC and HEC errors.
+
+Figure 7-14's wiring did not survive the text extraction. The bench uses
+T0 = S1 ⊕ S3 ⊕ u1, T1 = S2 ⊕ u2, T2 = S0, T3 = S1 with u0 = S0. A search
+over all linear state updates found that this is the only one that
+reproduces both columns of the Figure 7-16 trellis diagram, given the
+§7.8.2 zero-forcing rule (u1 = S1 ⊕ S3, u2 = S2). It also follows the
+S2 → S1 → S3 → S0 delay chain drawn in Figure 7-14. On the same
+constellations the Viterbi decoder gains about 5 dB over symbol-by-symbol
+decisions. The bench credits 3 dB when loading bits.

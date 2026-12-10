@@ -17,6 +17,7 @@ import random
 import atm
 import bitloading
 import gdmt_data
+import trellis
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
 from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
                            R_MSG1, R_MSG2, R_MSG_CARRIERS, R_MSG_RA, Latency, MessageError,
@@ -60,11 +61,62 @@ class InitReset(RuntimeError):
 
 # --- Bench configuration -----------------------------------------------------
 
-def option(as0, ls0, down=Latency(rsi=16, depth=32), up=Latency(rsi=8, depth=8)):
-    """A single-latency option: AS0 downstream and LS0 upstream, interleaved."""
-    bi = [0] * 10
-    bi[0], bi[7] = as0, ls0
-    return RateOption(bi=tuple(bi), down=down, up=up)
+def option(as0, ls0, down=Latency(rsi=16, depth=32), up=Latency(rsi=8, depth=8), fast=False):
+    """A single-latency option: AS0 downstream and LS0 upstream.
+
+    Both go in the interleaved buffer, or the fast buffer with fast=True
+    (then RSF comes from `down` and `up`).
+    """
+    rows = [0] * 10
+    rows[0], rows[7] = as0, ls0
+    if fast:
+        return RateOption(bf=tuple(rows), down=down, up=up)
+    return RateOption(bi=tuple(rows), down=down, up=up)
+
+
+def dual(as0, as1, ls0, ls1, down=Latency(rsf=4, rsi=16, depth=32),
+         up=Latency(rsf=2, rsi=8, depth=8)):
+    """A dual-latency option: AS0 and LS0 fast, AS1 and LS1 interleaved."""
+    bf, bi = [0] * 10, [0] * 10
+    bf[0], bi[1], bf[7], bi[8] = as0, as1, ls0, ls1
+    return RateOption(bf=tuple(bf), bi=tuple(bi), down=down, up=up)
+
+
+def scaled(template, budgets, mode):
+    """Option with the template's channel split and latency in `budgets` bits.
+
+    `budgets` maps direction to data bits per symbol. Parity is trimmed to
+    at most a quarter of a small symbol; returns None if nothing fits.
+    """
+    rows = {"bf": list(template.bf), "bi": list(template.bi)}
+    latencies = {}
+    for direction in ("down", "up"):
+        latency = getattr(template, direction)
+        cap = 2 * (int(budgets[direction] // 8) // 8)
+        latencies[direction] = Latency(min(latency.rsf, cap), min(latency.rsi, cap),
+                                       latency.s, latency.depth)
+    for direction, span in (("down", range(0, 7)), ("up", range(7, 10))):
+        total = int(budgets[direction] // 8)
+        cells = [(name, i) for name in ("bf", "bi") for i in span if rows[name][i]]
+        weights = [rows[name][i] for name, i in cells]
+        for payload in range(min(total, 2 * 511), len(cells) - 1, -1):
+            # Largest-remainder split of `payload` bytes, at least 1 per channel.
+            shares = [max(1, payload * w // sum(weights)) for w in weights]
+            order = sorted(range(len(cells)), key=lambda j: -(payload * weights[j] % sum(weights)))
+            for j in order[:max(0, payload - sum(shares))]:
+                shares[j] += 1
+            for (name, i), share in zip(cells, shares):
+                rows[name][i] = share
+            try:
+                trial = RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"],
+                                   latencies["up"])
+                if trial.bits(direction, mode) <= budgets[direction]:
+                    break
+            except ValueError:
+                pass
+        else:
+            return None
+    return RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"], latencies["up"])
 
 
 @dataclass(frozen=True)
@@ -77,7 +129,11 @@ class Profile:
     max_margin: int = 31          # C-MSG-RA maximum.
     n_down_max: int = 15          # C-MSG1 bits 3-0.
     n_up_max: int = 15            # R-MSG1 bits 3-0.
-    framing: int = 3              # Reduced overhead, merged fast and sync bytes.
+    c_framing: int = 3            # C-MSG1 bits 10-9: ATU-C framing structure.
+    r_framing: int = 3            # R-MSG1 bits 10-9; the lower of the two is used.
+    c_trellis: bool = True        # C-MSG1 bit 17.
+    r_trellis: bool = True        # R-MSG1 bit 17; used only if both are set.
+    r_dual: tuple = (True, True)  # R-MSG1 bits 13, 12: dual latency down, up.
     ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
     faults: frozenset = frozenset()   # Message names whose first bit is flipped.
     showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
@@ -290,10 +346,30 @@ def dbm(power, psd, tone_power):
     return psd + 10 * math.log10(TONE_HZ) + 10 * math.log10(power / tone_power)
 
 
-def best_option(options, direction, bmax):
-    """Number of the highest-rate option this direction can carry, or None."""
-    fits = [i for i, o in enumerate(options, 1) if o.bits(direction) <= bmax]
+def best_option(options, direction, capacity, mode=3, dual=True):
+    """Number of the highest-rate option this direction can carry, or None.
+
+    `capacity` is in data bits per symbol (after any trellis overhead).
+    Options that the framing structure or dual-latency support rule out
+    are skipped.
+    """
+    fits = []
+    for i, o in enumerate(options, 1):
+        if o.dual(direction) and not dual:
+            continue
+        try:
+            if o.bits(direction, mode) <= capacity:
+                fits.append(i)
+        except ValueError:
+            continue
     return max(fits, key=lambda i: (options[i - 1].kbps(direction), -i), default=None)
+
+
+def table_data_bits(table, coded):
+    """Data bits per symbol a B&G table carries (10.9.2.8)."""
+    total = sum(e.bits for e in table)
+    loaded = sum(1 for e in table if e.bits)
+    return total - (bitloading.trellis_overhead(loaded) if coded else 0)
 
 
 def test_payload(sequence):
@@ -301,11 +377,10 @@ def test_payload(sequence):
     return sequence.to_bytes(4, "big") + bytes((sequence * 7 + i) & 0xFF for i in range(44))
 
 
-def path(option, direction):
-    """Single-latency interleaved path of a selected rate option."""
-    if direction == "down":
-        return gdmt_data.PathConfig(sum(option.bi[:7]), option.down.rsi, option.down.depth)
-    return gdmt_data.PathConfig(sum(option.bi[7:]), option.up.rsi, option.up.depth)
+def streams(config):
+    """(buffer, bearer index, bytes per frame) of each bearer carrying data."""
+    return [(name, i, count) for name in ("fast", "interleaved")
+            for i, count in enumerate(getattr(config, name).bearers) if count]
 
 
 def flipped(bits, name, faults, at=0):
@@ -368,18 +443,29 @@ class Endpoint:
         return [bit for s in symbols for bit in bits_of(equalizer.byte(s, carriers), 8)]
 
     # SHOWTIME (7.4-7.11, 8.4-8.11) -------------------------------------------
-    def send_data(self, config, table, scale, sync, vci, pilot=None):
-        """Data frames 0..67 then the sync symbol, superframe after superframe."""
+    def send_data(self, config, table, scale, sync, vci, coded, pilot=None):
+        """Data frames 0..67 then the sync symbol, superframe after superframe.
+
+        Each bearer channel carries its own ATM cell stream (VCI vci, vci+2,
+        ...) of numbered test cells after a few idle cells.
+        """
         framer = gdmt_data.Framer(config)
-        source = atm.CellSource(lead_in=8)
-        sequence = 0
+        sources = []
+        for n, (name, i, count) in enumerate(streams(config)):
+            sources.append([name, count, atm.CellSource(lead_in=8), 0, vci + 2 * n])
         frame = 0
         while True:
             for _ in range(gdmt_data.FRAMES):
-                while len(source.queue) < config.payload // atm.CELL + 2:
-                    source.submit(atm.header(0, vci), test_payload(sequence))
-                    sequence += 1
-                bins = gdmt_data.map_frame(framer.push(source.take(config.payload)), table)
+                payload = {"fast": b"", "interleaved": b""}
+                for entry in sources:
+                    name, count, source, _, channel = entry
+                    while len(source.queue) < count // atm.CELL + 2:
+                        source.submit(atm.header(0, channel), test_payload(entry[3]))
+                        entry[3] += 1
+                    payload[name] += source.take(count)
+                line = framer.push(payload["fast"], payload["interleaved"])
+                bins = (trellis.encode(line, table) if coded
+                        else gdmt_data.map_frame(line, table))
                 if pilot is not None:
                     bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
                 yield with_prefix(synthesize(bins, scale)), \
@@ -387,28 +473,43 @@ class Endpoint:
                 frame += 1
             yield sync, None
 
-    def receive_data(self, equalizer, config, table, superframes):
+    def receive_data(self, equalizer, config, table, coded, superframes):
         """Demodulate SHOWTIME and run the receive data path."""
         loaded = [k for k, e in enumerate(table, 1) if e.bits]
         deframer = gdmt_data.Deframer(config)
-        cells = atm.Delineator()
+        layout = streams(config)
+        cells = {(name, i): atm.Delineator() for name, i, _ in layout}
         for _ in range(superframes):
             for _ in range(gdmt_data.FRAMES):
                 symbol = yield ("read", SYMBOL)
-                line = gdmt_data.unmap_frame(equalizer.equalize(symbol, loaded), table)
+                points = equalizer.equalize(symbol, loaded)
+                line = (trellis.decode(points, table) if coded
+                        else gdmt_data.unmap_frame(points, table))
                 for report in deframer.push(line):
-                    cells.push(report.bearer)
+                    offset = 0
+                    for i, count in enumerate(getattr(config, report.buffer).bearers):
+                        if count:
+                            cells[report.buffer, i].push(report.bearer[offset:offset + count])
+                        offset += count
             yield ("skip", SYMBOL)                     # Synchronization symbol.
-        sequences = [int.from_bytes(c[5:9], "big") for c in cells.cells]
-        damaged = sum(c[5:] != test_payload(q) for c, q in zip(cells.cells, sequences))
-        gaps = sum(b != a + 1 for a, b in zip(sequences, sequences[1:]))
-        self.data = dict(frames=deframer.frame, corrected=deframer.corrected,
-                         uncorrectable=deframer.uncorrectable, crc_checked=deframer.crc_checked,
-                         crc_errors=deframer.crc_errors, cells=len(cells.cells),
-                         idle_cells=cells.idle, hec_errors=cells.hec_errors,
-                         cell_state=cells.state, damaged_cells=damaged, sequence_gaps=gaps)
+        damaged = gaps = 0
+        for delineator in cells.values():
+            sequences = [int.from_bytes(c[5:9], "big") for c in delineator.cells]
+            damaged += sum(c[5:] != test_payload(q) for c, q in zip(delineator.cells, sequences))
+            gaps += sum(b != a + 1 for a, b in zip(sequences, sequences[1:]))
+        states = {d.state for d in cells.values()}
+        total = sum(len(d.cells) for d in cells.values())
+        self.data = dict(
+            frames=max(b.frame for b in deframer.buffers.values()),
+            corrected=deframer.count("corrected"), uncorrectable=deframer.count("uncorrectable"),
+            crc_checked=deframer.count("crc_checked"), crc_errors=deframer.count("crc_errors"),
+            cells=total, idle_cells=sum(d.idle for d in cells.values()),
+            hec_errors=sum(d.hec_errors for d in cells.values()),
+            cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
+            damaged_cells=damaged, sequence_gaps=gaps,
+            streams={f"{name}:{i}": len(cells[name, i].cells) for name, i, _ in layout})
         self.log(self.rx_pos, f"checked {superframes} SHOWTIME superframes: "
-                              f"{len(cells.cells)} cells, {deframer.crc_errors} CRC errors")
+                              f"{total} cells, {self.data['crc_errors']} CRC errors")
         self.done = True
 
 
@@ -455,7 +556,7 @@ class Central(Endpoint):
         self.cp_tx = True
         reverb, segue = down_signal("reverb", self.n_pcb), down_signal("segue", self.n_pcb)
         p = self.profile
-        msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.framing,
+        msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.c_framing, trellis=int(p.c_trellis),
                              psd=7 - self.n_pcb, max_bits=p.n_down_max)
         bits = (flipped(prefixed(encode_c_rates(p.c_rates1)), "C-RATES1", p.faults, 32)
                 + flipped(with_crc(msg1), "C-MSG1", p.faults))
@@ -502,15 +603,16 @@ class Central(Endpoint):
             yield segue, "C-SEGUE-RA" if i == 0 else None
 
         down = self.r_msg2["option"]
-        bmax = bitloading.capacity(self.snr_up, margin_db=p.up_margin,
-                                   max_bits=self.r_msg1["max_bits"])
-        up = best_option(self.c_rates_ra, "up", bmax)
+        code = bitloading.coding(self.coded)
+        bmax, _, data = bitloading.loading(self.snr_up, margin_db=p.up_margin,
+                                           max_bits=self.r_msg1["max_bits"], **code)
+        up = best_option(self.c_rates_ra, "up", data, self.mode, self.r_msg1["dual_up"])
         pattern = select_pattern(down, up) if up else FAIL
         margin = 0
         if up:
-            up_bits = self.c_rates_ra[up - 1].bits("up")
+            up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
             margin = round(bitloading.margin_for(self.snr_up, up_bits,
-                                                 max_bits=self.r_msg1["max_bits"]))
+                                                 max_bits=self.r_msg1["max_bits"], **code))
         attenuation = UP_MAX_POWER - dbm(self.power_up, UP_PSD, UP_TONE_POWER)
         msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
                              bmax=min(511, bmax))
@@ -523,9 +625,10 @@ class Central(Endpoint):
             self.rates.update(down_option=down, up_option=up,
                               down_kbps=self.c_rates_ra[down - 1].kbps("down"),
                               up_kbps=self.c_rates_ra[up - 1].kbps("up"))
+            self.rates.update(framing=self.mode, trellis=self.coded)
             self.up_table = bitloading.fit(
                 "c", self.snr_up, up_bits, margin_db=p.up_margin,
-                max_bits=self.r_msg1["max_bits"],
+                max_bits=self.r_msg1["max_bits"], **code,
                 keep=[k for k, s in self.snr_up.items() if s is not None and s > IN_BAND_SNR])
             bg = with_crc(bytes_to_bits(bitloading.encode("c", self.up_table)))
             bits += flipped(bg, "C-B&G", p.faults)
@@ -547,35 +650,54 @@ class Central(Endpoint):
         for i in range(SEGUE):
             yield segue, "C-SEGUE3" if i == 0 else None
         self.final = "C-SHOWTIME"
-        yield from self.send_data(path(self.c_rates_ra[down - 1], "down"), self.down_table,
-                                  _scale_down(self.n_pcb), reverb, 35, pilot=PILOT_BIN)
+        yield from self.send_data(self.c_rates_ra[down - 1].framing("down", self.mode),
+                                  self.down_table, _scale_down(self.n_pcb), reverb, 35,
+                                  self.coded, pilot=PILOT_BIN)
 
     def send_bytes(self, bits, labels):
         for i in range(0, len(bits), 8):
             yield c_byte(value_of(bits[i:i + 8]), self.n_pcb), labels.get(i // 8)
 
     def rate_adaptive_options(self):
-        """Bench C-RATES-RA policy: fractions of both measured Bmax values.
+        """Bench C-RATES-RA policy: fractions of both measured capacities.
 
-        Each direction keeps the C-RATES1 parity unless that would take more
-        than a quarter of a small symbol, and keeps K + R <= 255 for S = 1.
+        Each option keeps the channel split and latency settings of the
+        first C-RATES1 option that the negotiated framing structure and the
+        R-MSG1 dual-latency bits allow, scaled to a fraction of the data
+        bits per symbol each direction supports, with parity trimmed for
+        small symbols.
         """
-        template = self.profile.c_rates1[0]
-        bmax_up = bitloading.capacity(self.snr_up, margin_db=self.profile.up_margin,
-                                      max_bits=self.r_msg1["max_bits"])
+        def usable(o):
+            if (o.dual("down") and not self.r_msg1["dual_down"]
+                    or o.dual("up") and not self.r_msg1["dual_up"]):
+                return False
+            try:
+                o.bits("down", self.mode), o.bits("up", self.mode)
+            except ValueError:
+                return False
+            return True
 
-        def size(bmax, fraction, latency):
-            total = int(fraction * bmax / 8)            # Bytes per DMT symbol.
-            rsi = min(latency.rsi, 2 * (total // 8))    # RS parity stays even.
-            payload = max(1, min(254 - rsi, total - 1 - rsi))
-            return payload, Latency(latency.rsf, rsi, latency.s, latency.depth)
-
+        template = next((o for o in self.profile.c_rates1 if usable(o)), option(1, 1))
+        code = bitloading.coding(self.coded)
+        up = bitloading.data_capacity(self.snr_up, margin_db=self.profile.up_margin,
+                                      max_bits=self.r_msg1["max_bits"], **code)
+        down = self.r_ra["bmax"] - (bitloading.trellis_overhead(self.r_ra["loaded"])
+                                    if self.coded else 0)
         out = []
         for fraction in self.profile.ra_fractions:
-            as0, down = size(self.r_ra["bmax"], fraction, template.down)
-            ls0, up = size(bmax_up, fraction, template.up)
-            out.append(option(as0, ls0, down, up))
+            choice = scaled(template, {"down": fraction * down, "up": fraction * up}, self.mode)
+            out.append(choice or option(1, 1))
         return tuple(out)
+
+    @property
+    def mode(self):
+        """Framing structure: the lower of C-MSG1's and R-MSG1's (10.6.4.4)."""
+        return min(self.profile.c_framing, self.r_msg1["framing"])
+
+    @property
+    def coded(self):
+        """Trellis coding is used if both C-MSG1 and R-MSG1 offer it (10.9.2.8)."""
+        return self.profile.c_trellis and bool(self.r_msg1["trellis"])
 
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
@@ -698,13 +820,13 @@ class Central(Endpoint):
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
         option = self.c_rates_ra[self.r_msg2_up - 1]
-        yield from self.receive_data(eq, path(option, "up"), self.up_table,
-                                     self.profile.showtime_superframes)
+        yield from self.receive_data(eq, option.framing("up", self.mode), self.up_table,
+                                     self.coded, self.profile.showtime_superframes)
 
     def check_down_table(self, table):
         loaded = [e for e in table if e.bits]
-        target = self.c_rates_ra[self.r_msg2["option"] - 1].bits("down")
-        if sum(e.bits for e in table) != target:
+        target = self.c_rates_ra[self.r_msg2["option"] - 1].bits("down", self.mode)
+        if table_data_bits(table, self.coded) != target:
             raise MessageError("R-B&G does not carry the selected downstream rate")
         if any(e.bits == 1 or e.bits > self.profile.n_down_max for e in table):
             raise MessageError("R-B&G exceeds the downstream constellation limits")
@@ -753,7 +875,9 @@ class Remote(Endpoint):
             yield reverb, None
         for i in range(SEGUE):
             yield segue, "R-SEGUE2" if i == 0 else None
-        msg1 = with_crc(R_MSG1.encode(framing=p.framing, max_bits=p.n_up_max))
+        msg1 = with_crc(R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
+                                      dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
+                                      max_bits=p.n_up_max))
         bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
                 + flipped(msg1, "R-MSG1", p.faults))
         labels = {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"}
@@ -770,22 +894,24 @@ class Remote(Endpoint):
         if self.snr_down is None:
             raise RuntimeError("downstream analysis is not complete")
         margin = self.c_msg1["margin"]
-        bmax = 8 * (self.capacity(margin) // 8)
+        _, loaded, data = self.loading(margin)
+        data = 8 * (max(0, data) // 8)
+        bmax = data + (bitloading.trellis_overhead(loaded) if self.coded else 0)
         rsi = self.c_rates1[0].down.rsi
-        choice = best_option(self.c_rates1, "down", bmax)
+        choice = self.best_down(self.c_rates1, data)
         selected = 0
         if choice:
             selected = round(bitloading.margin_for(
-                self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down"),
-                max_bits=self.c_msg1["max_bits"]))
-        loaded = sum(1 for s in self.snr_without_pilot().values()
-                     if bitloading.tone_bits(s, margin, max_bits=self.c_msg1["max_bits"]))
-        k = max(0, bmax // 8 - rsi)
+                self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down", self.mode),
+                max_bits=self.c_msg1["max_bits"], **self.code))
+        k = max(0, data // 8 - rsi)
         attenuation = (DOWN_MAX_POWER - 2 * self.c_msg1["n_pcb"]
                        - dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
         self.rates.update(down_attenuation=attenuation)
         msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
                                  attenuation=half_db(attenuation, 7), margin=min(31, selected),
+                                 coding_gain=half_db(bitloading.TRELLIS_GAIN_DB
+                                                     if self.coded else 0, 4),
                                  bmax=min(4095, bmax))
         pattern = select_pattern(choice) if choice else NO_SELECTION
         bits = (flipped(with_crc(msg_ra), "R-MSG-RA", p.faults)
@@ -799,13 +925,14 @@ class Remote(Endpoint):
             yield segue, "R-SEGUE-RA" if i == 0 else None
 
         margin = self.c_msg_ra["margin"]
-        bmax = self.capacity(margin)
-        choice = best_option(self.c_rates_ra, "down", bmax)
+        bmax, _, data = self.loading(margin)
+        choice = self.best_down(self.c_rates_ra, data)
         selected = 0
         if choice:
-            down_bits = self.c_rates_ra[choice - 1].bits("down")
+            down_bits = self.c_rates_ra[choice - 1].bits("down", self.mode)
             selected = round(bitloading.margin_for(self.snr_without_pilot(), down_bits,
-                                                   max_bits=self.c_msg1["max_bits"]))
+                                                   max_bits=self.c_msg1["max_bits"],
+                                                   **self.code))
         msg2 = R_MSG2.encode(attenuation=half_db(attenuation, 7), margin=min(31, selected),
                              bmax=min(4095, bmax))
         self.rates.update(down_bmax=bmax, down_margin=selected)
@@ -824,8 +951,9 @@ class Remote(Endpoint):
             return
         for i in range(SEGUE):
             yield segue, "R-SEGUE4" if i == 0 else None
+        self.rates.update(framing=self.mode, trellis=self.coded)
         self.down_table = bitloading.fit(
-            "r", self.snr_without_pilot(), down_bits, margin_db=margin,
+            "r", self.snr_without_pilot(), down_bits, margin_db=margin, **self.code,
             max_bits=self.c_msg1["max_bits"], pilots={PILOT_BIN: bitloading.UNITY},
             keep=[k for k, s in self.snr_without_pilot().items()
                   if s is not None and s > IN_BAND_SNR])
@@ -838,7 +966,8 @@ class Remote(Endpoint):
             yield segue, "R-SEGUE5" if i == 0 else None
         self.final = "R-SHOWTIME"
         option = self.c_rates_ra[self.c_msg2["option"][1] - 1]
-        yield from self.send_data(path(option, "up"), self.up_table, 1 / 64, reverb, 36)
+        yield from self.send_data(option.framing("up", self.mode), self.up_table, 1 / 64,
+                                  reverb, 36, self.coded)
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
@@ -864,9 +993,25 @@ class Remote(Endpoint):
     def snr_without_pilot(self):
         return {k: s for k, s in self.snr_down.items() if k != PILOT_BIN}
 
-    def capacity(self, margin):
-        return bitloading.capacity(self.snr_without_pilot(), margin_db=margin,
-                                   max_bits=self.c_msg1["max_bits"])
+    def loading(self, margin):
+        """(sum of b_i, loaded tones, data bits) at `margin` downstream."""
+        return bitloading.loading(self.snr_without_pilot(), margin_db=margin,
+                                  max_bits=self.c_msg1["max_bits"], **self.code)
+
+    def best_down(self, options, data):
+        return best_option(options, "down", data, self.mode, self.profile.r_dual[0])
+
+    @property
+    def mode(self):
+        return min(self.profile.r_framing, self.c_msg1["framing"])
+
+    @property
+    def coded(self):
+        return self.profile.r_trellis and bool(self.c_msg1["trellis"])
+
+    @property
+    def code(self):
+        return bitloading.coding(self.coded)
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
@@ -984,8 +1129,8 @@ class Remote(Endpoint):
         bits = self.bytes_8(eq, (yield from self.read_symbols(64)), C_MSG_CARRIERS)
         try:
             table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")))
-            up = self.c_rates_ra[msg2["option"][1] - 1].bits("up")
-            if sum(e.bits for e in table) != up:
+            up = self.c_rates_ra[msg2["option"][1] - 1].bits("up", self.mode)
+            if table_data_bits(table, self.coded) != up:
                 raise MessageError("C-B&G does not carry the selected upstream rate")
             if any(e.bits == 1 or e.bits > self.profile.n_up_max for e in table):
                 raise MessageError("C-B&G exceeds the upstream constellation limits")
@@ -1006,8 +1151,8 @@ class Remote(Endpoint):
         self.c_segue3 = self.rx_pos
         self.log(self.rx_pos, "received all of C-SEGUE3")
         option = self.c_rates_ra[self.down_option - 1]
-        yield from self.receive_data(eq, path(option, "down"), self.down_table,
-                                     self.profile.showtime_superframes)
+        yield from self.receive_data(eq, option.framing("down", self.mode), self.down_table,
+                                     self.coded, self.profile.showtime_superframes)
 
 
 # --- Simulation --------------------------------------------------------------
@@ -1137,9 +1282,20 @@ def main():
     p.add_argument("--reverse-gain", type=float, default=None, help="downstream path gain")
     p.add_argument("--noise", type=float, default=0.005)
     p.add_argument("--r-ack1", action="store_true", help="negotiate the R-ACK1 sequence")
+    p.add_argument("--framing", type=int, choices=range(4), default=3,
+                   help="framing structure both ends offer (7.4)")
+    p.add_argument("--no-trellis", action="store_true", help="ATU-R offers no trellis coding")
+    p.add_argument("--dual-latency", action="store_true",
+                   help="offer AS0/LS0 fast and AS1/LS1 interleaved (needs --framing 0-2)")
     a = p.parse_args()
+    rates = Profile.c_rates1
+    if a.dual_latency:
+        rates = (dual(96, 96, 12, 12),) + rates[1:]
+    profile = Profile(c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
+                      c_rates1=rates)
     caps = (AnnexA.R_ACK1 | AnnexA.ATM) if a.r_ack1 else None
-    result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps)
+    result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps,
+                 profile=profile)
     for sample, event in result.trace:
         print(f"{sample / FS * 1000:9.2f} ms  {event}")
     if not result.showtime:
@@ -1150,7 +1306,8 @@ def main():
           f"(option {rates['down_option']}, margin {rates['down_margin']} dB, "
           f"attenuation {rates['down_attenuation']:.1f} dB); upstream {rates['up_kbps']} kbit/s "
           f"(option {rates['up_option']}, margin {rates['up_margin']} dB, "
-          f"attenuation {rates['up_attenuation']:.1f} dB)")
+          f"attenuation {rates['up_attenuation']:.1f} dB); framing structure "
+          f"{rates['framing']}, trellis {'on' if rates['trellis'] else 'off'}")
     for name, counts in (("downstream", result.downstream), ("upstream", result.upstream)):
         if counts:
             print(f"{name} SHOWTIME: {counts['frames']} frames, {counts['cells']} cells, "

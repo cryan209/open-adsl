@@ -5,6 +5,7 @@ Every message is handled as a list of bits in order of transmission. The
 bit per REVERB (0) or SEGUE (1) symbol. All later messages send eight bits
 per symbol on four subcarriers and four backup subcarriers (10.8.9, 10.9.8).
 """
+import gdmt_data
 from dataclasses import dataclass, field
 
 PREFIX = bytes([0x55] * 4)   # 10.6.2: precedes C-RATES1 and R-RATES1.
@@ -115,23 +116,30 @@ class RateOption:
         if not all(0 <= b <= 255 for b in self.bf + self.bi[1:]) or not 0 <= self.bi[0] <= 511:
             raise ValueError("channel byte count out of range")
 
-    def bits(self, direction):
-        """Bits per DMT symbol without trellis coding (10.9.2.8).
+    def framing(self, direction, mode=3):
+        """Fast and interleaved buffer layout in framing structure `mode` (7.4)."""
+        span, latency, asx = ((slice(0, 7), self.down, 4) if direction == "down"
+                              else (slice(7, 10), self.up, 0))
+        bf, bi = self.bf[span], self.bi[span]
+        if any(bi) and latency.s != 1:
+            raise ValueError("the bench models S = 1 only")
+        layout = gdmt_data.framing(mode, bf, bi, asx, latency.rsf, latency.rsi, latency.depth)
+        if layout.fast.n > 255 or layout.interleaved.n > 255:
+            raise ValueError("Reed-Solomon codeword longer than 255 bytes")
+        return layout
 
-        Each used buffer carries one overhead byte per frame (7.4.1.2), and
-        RSF and RSI count parity bytes per symbol.
+    def bits(self, direction, mode=3):
+        """Data bits per DMT symbol, before any trellis overhead (10.9.2.8).
+
+        This is 8 x (KF + RF + KI + RI): bearer bytes, the fast and sync
+        bytes, AEX and LEX where the framing structure has them, and the
+        RSF and RSI parity bytes per symbol.
         """
-        span, latency = ((slice(0, 7), self.down) if direction == "down"
-                         else (slice(7, 10), self.up))
-        fast, interleaved = sum(self.bf[span]), sum(self.bi[span])
-        total = 0
-        if fast:
-            total += fast + 1 + latency.rsf
-        if interleaved:
-            if latency.s != 1:
-                raise ValueError("the bench models S = 1 only")
-            total += interleaved + 1 + latency.rsi
-        return 8 * total
+        return 8 * self.framing(direction, mode).bytes
+
+    def dual(self, direction):
+        span = slice(0, 7) if direction == "down" else slice(7, 10)
+        return any(self.bf[span]) and any(self.bi[span])
 
     def kbps(self, direction):
         span = slice(0, 7) if direction == "down" else slice(7, 10)

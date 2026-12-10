@@ -4,9 +4,9 @@ import unittest
 import atm
 import rs
 from bitloading import Entry, UNITY
-from gdmt_data import (FRAMES, Deframer, Deinterleaver, Framer, Interleaver, PathConfig,
-                       Scrambler, constellation, crc8, demodulate, map_frame, modulate,
-                       overhead_role, point, tone_order, unmap_frame)
+from gdmt_data import (FRAMES, NO_SYNC_ACTION, SYNC_AOC, Deframer, Deinterleaver, Framer,
+                       Interleaver, Scrambler, constellation, crc8, demodulate, framing,
+                       map_frame, modulate, overhead_role, point, tone_order, unmap_frame)
 
 
 class ConstellationTests(unittest.TestCase):
@@ -126,22 +126,82 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(roles[66:], ["eoc", "eoc"])
 
     def test_burst_errors_are_spread_and_corrected(self):
-        config = PathConfig(payload=40, parity=8, depth=8)
+        config = framing(3, [0], [40], 0, 0, 8, 8)
         framer, deframer = Framer(config), Deframer(config)
         rng = random.Random(11)
         sent, got = [], []
         for frame in range(3 * FRAMES):
-            bearer = bytes(rng.randrange(256) for _ in range(config.payload))
+            bearer = bytes(rng.randrange(256) for _ in range(40))
             sent.append(bearer)
-            line = bytearray(framer.push(bearer))
+            line = bytearray(framer.push(interleaved=bearer))
             if frame % 10 == 5:                 # 20-byte burst in one symbol.
                 for i in range(10, 30):
                     line[i] ^= 0xA5
             got += [r.bearer for r in deframer.push(bytes(line))]
         self.assertEqual(got, sent[:len(got)])
-        self.assertGreater(deframer.corrected, 0)
-        self.assertEqual(deframer.uncorrectable, 0)
-        self.assertEqual((deframer.crc_checked, deframer.crc_errors), (2, 0))
+        self.assertGreater(deframer.count("corrected"), 0)
+        self.assertEqual(deframer.count("uncorrectable"), 0)
+        self.assertEqual((deframer.count("crc_checked"), deframer.count("crc_errors")), (2, 0))
+
+    def test_buffer_sizes_follow_equations_7_1_to_7_10(self):
+        down_bf, down_bi = [10, 0, 0, 0, 2, 0, 0], [0, 20, 0, 0, 0, 0, 0]
+        full = framing(1, down_bf, down_bi, 4, 4, 16, 8)
+        # KF = fast byte + 12 bearer bytes + AEX + LEX; KI = sync + 20 + AEX + LEX.
+        self.assertEqual((full.fast.k, full.fast.n), (15, 19))
+        self.assertEqual((full.interleaved.k, full.interleaved.n), (23, 39))
+        reduced = framing(2, down_bf, down_bi, 4, 4, 16, 8)
+        self.assertEqual((reduced.fast.k, reduced.interleaved.k), (13, 21))
+        # Upstream LSx only: LEX but no AEX in full overhead framing.
+        self.assertEqual(framing(0, [5, 0, 0], [0, 0, 0], 0, 2, 0, 1).fast.k, 7)
+        # Single latency in modes 0-2 still sends the other buffer's byte.
+        single = framing(2, [0], [40], 0, 0, 8, 8)
+        self.assertEqual((single.fast.n, single.interleaved.n), (1, 49))
+        merged = framing(3, [0], [40], 0, 0, 8, 8)
+        self.assertEqual((merged.fast.n, merged.interleaved.n), (0, 49))
+        with self.assertRaises(ValueError):
+            framing(3, down_bf, down_bi, 4, 4, 16, 8)
+
+    def test_overhead_bytes_follow_tables_7_5_and_7_6(self):
+        def first_frames(config, buffer):
+            deframer = Deframer(config)
+            framer = Framer(config)
+            reports = []
+            for _ in range(FRAMES + 40):
+                fast = bytes(config.fast.payload)
+                inter = bytes(config.interleaved.payload)
+                reports += [r for r in deframer.push(framer.push(fast, inter))
+                            if r.buffer == buffer]
+            return [r.sync for r in reports[:FRAMES]]
+
+        full = framing(1, [4, 0, 0, 0, 0, 0, 0], [0, 8, 0, 0, 0, 0, 0], 4, 0, 0, 2)
+        fast = first_frames(full, "fast")
+        self.assertEqual(fast[1], 0xFF)
+        self.assertEqual(fast[34:36], [0xFF, 0xFF])
+        self.assertEqual(set(fast[2:34] + fast[36:]), {NO_SYNC_ACTION})
+        self.assertEqual(set(first_frames(full, "interleaved")[1:]), {SYNC_AOC})
+        reduced = framing(2, [4, 0, 0, 0, 0, 0, 0], [0, 8, 0, 0, 0, 0, 0], 4, 0, 0, 2)
+        self.assertEqual(set(first_frames(reduced, "interleaved")[1:]), {0x00})
+
+    def test_dual_latency_frames_round_trip(self):
+        config = framing(2, [6, 0, 0, 0, 2, 0, 0], [0, 30, 0, 0, 0, 0, 0], 4, 4, 8, 16)
+        framer, deframer = Framer(config), Deframer(config)
+        rng = random.Random(3)
+        sent = {"fast": [], "interleaved": []}
+        got = {"fast": [], "interleaved": []}
+        for _ in range(2 * FRAMES):
+            fast = bytes(rng.randrange(256) for _ in range(8))
+            inter = bytes(rng.randrange(256) for _ in range(30))
+            sent["fast"].append(fast)
+            sent["interleaved"].append(inter)
+            line = framer.push(fast, inter)
+            self.assertEqual(len(line), config.bytes)
+            for report in deframer.push(line):
+                got[report.buffer].append(report.bearer)
+        self.assertEqual(got["fast"], sent["fast"])           # No interleaving delay.
+        self.assertEqual(got["interleaved"], sent["interleaved"][:len(got["interleaved"])])
+        self.assertLess(len(got["interleaved"]), len(got["fast"]))
+        self.assertEqual(deframer.count("crc_errors"), 0)
+        self.assertEqual(deframer.buffers["fast"].crc_checked, 1)
 
 
 class AtmTests(unittest.TestCase):

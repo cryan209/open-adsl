@@ -15,6 +15,7 @@ python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
 python3 gdmt_training.py --gain=-0.27 --noise 0.05
 python3 gdmt_init.py
 python3 gdmt_init.py --r-ack1 --gain=-0.5 --reverse-gain 0.42 --noise 0.005
+python3 gdmt_init.py --framing 1 --dual-latency --no-trellis
 ```
 
 The startup sequencer shows the remote-initiated duplex exchange. The PCM
@@ -47,6 +48,9 @@ symbol so each can be decoded independently.
 
 ## ITU-T specifications
 
+[Interesting ADSL facts](docs/ADSL-FACTS.md) compares one G.dmt tone with
+V.34 and explains the constellation, symbol timing and trellis coding.
+
 The [standards index](specs/README.md) provides official PDFs, edition
 details, and a guide to the sections used by the bench. To download and
 verify the collection locally, run `sh specs/fetch.sh`. Use
@@ -58,10 +62,11 @@ enter SHOWTIME with agreed rates and bits-and-gains tables. See the
 [startup notes](STARTUP.md#channel-analysis-and-exchange) for details.
 
 In SHOWTIME both ends carry ATM cells over the G.992.1 data path in
-`gdmt_data.py`, `rs.py` and `atm.py`. The path covers reduced-overhead
-framing with a merged sync byte, superframe CRC-8, scrambling,
-Reed-Solomon coding, convolutional interleaving, tone ordering and the
-constellation encoder. Each receiver demodulates the first superframes and
+`gdmt_data.py`, `trellis.py`, `rs.py` and `atm.py`. The path covers
+framing structures 0-3, fast, interleaved and dual-latency buffers,
+superframe CRC-8, scrambling, Reed-Solomon coding, convolutional
+interleaving, tone ordering, Wei's trellis code with Viterbi decoding, and
+the constellation encoder. Each receiver demodulates the first superframes and
 reports RS corrections, CRC and HEC errors and lost or damaged cells. See
 [SHOWTIME data path](STARTUP.md#showtime-data-path).
 
@@ -69,9 +74,8 @@ reports RS corrections, CRC and HEC errors and lost or damaged cells. See
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Extend the data path with the fast buffer, the remaining bearers, full
-   overhead framing, EOC/AOC messaging, bit swap and trellis coding. Verify
-   it with an independent peer.
+2. Extend the data path with indicator bits, EOC/AOC messaging, bit swap,
+   S > 1 and synchronization control. Verify it with an independent peer.
 3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
@@ -81,4 +85,6 @@ cut-back, cyclic-prefix alignment, every control message and its CRC, MEDLEY
 SNR estimation, rate adaptation, and the resets that CRC errors, timeouts
 and failed options cause. It also covers error-free ATM cell delivery in
 both directions in SHOWTIME, with the constellations checked against
-Figures 7-17 to 7-20. Hardware interoperability is still pending.
+Figures 7-17 to 7-20 and the trellis encoder against Figure 7-16 and
+Table 7-11. Delivery is checked for every framing structure, for
+fast-only and dual-latency options, and with trellis coding on and off. Hardware interoperability is still pending.

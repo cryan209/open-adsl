@@ -1,0 +1,210 @@
+"""Wei's 16-state 4-dimensional trellis code of G.992.1 §7.8 (and §8.8).
+
+Ordered tones are taken in pairs (x, y). Each pair is one 4-D symbol and
+carries x + y - 1 data bits; a leading (0, y) pair, formed when an odd
+number of tones is loaded, carries y - 1. The last two 4-D symbols of each
+DMT symbol drive the encoder back to state 0 and carry two fewer bits, so
+sum(b_i) = data bits + ceil(ncloaded / 2) + 4 (10.9.2.8).
+
+The encoder (Figure 7-14) has state (S3, S2, S1, S0), with u0 = S0 and
+
+    T0 = S1 ⊕ S3 ⊕ u1,   T1 = S2 ⊕ u2,   T2 = S0,   T3 = S1.
+
+These equations reproduce the Figure 7-16 trellis diagram (see the tests).
+The receiver is a Viterbi decoder over the same trellis.
+"""
+import math
+
+from gdmt_data import constellation, modulate, tone_order
+
+ZERO_FORCED = 2      # Final 4-D symbols that return the encoder to state 0.
+
+
+def overhead(loaded):
+    """Trellis bits per DMT symbol for `loaded` tones (10.9.2.8)."""
+    return (loaded + 1) // 2 + 4 if loaded else 0
+
+
+def next_state(state, u1, u2):
+    s0, s1, s2, s3 = (state >> 0) & 1, (state >> 1) & 1, (state >> 2) & 1, (state >> 3) & 1
+    return (s1 ^ s3 ^ u1) | (s2 ^ u2) << 1 | s0 << 2 | s1 << 3
+
+
+def cosets(u0, u1, u2, u3):
+    """2-D coset indices (v1v0, w1w0) of Figure 7-13 / Table 7-11."""
+    v = (u1 ^ u3) << 1 | u3
+    w = (u0 ^ u1 ^ u2 ^ u3) << 1 | (u2 ^ u3)
+    return v, w
+
+
+def pairs(bits):
+    """4-D symbols as (x tone or None, y tone) in extraction order."""
+    order = tone_order(bits)
+    if len(order) < 2 * ZERO_FORCED:
+        raise ValueError("trellis coding needs at least four loaded tones")
+    head = [(None, order[0])] if len(order) % 2 else []
+    rest = order[len(head):]
+    return head + [(rest[i], rest[i + 1]) for i in range(0, len(rest), 2)]
+
+
+def data_bits(bits):
+    """Data bits per DMT symbol carried by a coded bit table."""
+    loaded = sum(1 for b in bits.values() if b)
+    return sum(bits.values()) - overhead(loaded)
+
+
+def _split(u, x, y, zprime):
+    """Labels v (x bits) and w (y bits) from u1.. (index 1 = u1)."""
+    v = ((u[1] ^ u[3]) << 1 | u[3]) if x else 0
+    for j in range(2, x):
+        v |= u[j + 2] << j
+    w = (u[0] ^ u[1] ^ u[2] ^ u[3]) << 1 | (u[2] ^ u[3])
+    for j in range(2, y):
+        w |= u[zprime - y + 1 + j] << j
+    return v, w
+
+
+def encode(frame, table):
+    """Constellation points {tone: complex} for one DMT symbol's data frame."""
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    groups = pairs(bits)
+    need = data_bits(bits)
+    if need != 8 * len(frame):
+        raise ValueError(f"frame has {8 * len(frame)} bits, table carries {need}")
+    stream = int.from_bytes(frame, "little")
+    state = 0
+    out = {}
+    for n, (xt, yt) in enumerate(groups):
+        x, y = (bits[xt] if xt else 0), bits[yt]
+        final = n >= len(groups) - ZERO_FORCED
+        if xt is None:                       # u = (tz, ..., t2, 0, t1, 0)
+            zprime = y + 1
+            take = y - 1
+            t = stream & ((1 << take) - 1)
+            stream >>= take
+            u = [0] * (zprime + 1)
+            u[2] = t & 1
+            for i in range(2, take + 1):
+                u[i + 2] = (t >> (i - 1)) & 1
+        else:
+            zprime = x + y - 1
+            take = zprime - 2 if final else zprime
+            t = stream & ((1 << take) - 1)
+            stream >>= take
+            u = [0] * (zprime + 1)
+            first = 3 if final else 1
+            for i in range(first, zprime + 1):
+                u[i] = (t >> (i - first)) & 1
+            if final:
+                u[1] = ((state >> 1) ^ (state >> 3)) & 1
+                u[2] = (state >> 2) & 1
+        u[0] = state & 1
+        v, w = _split(u, x, y, zprime)
+        if xt is not None:
+            out[xt] = modulate(v, x) * table[xt - 1].gain / 512
+        out[yt] = modulate(w, y) * table[yt - 1].gain / 512
+        state = next_state(state, u[1], u[2])
+    if state:
+        raise AssertionError("trellis did not return to state 0")
+    return out
+
+
+def _snap(value, residue, limit):
+    """Nearest odd integer ≡ residue (mod 4) within ±limit."""
+    low = -limit + (residue - -limit) % 4
+    high = limit - (limit - residue) % 4
+    return max(low, min(high, 4 * round((value - residue) / 4) + residue))
+
+
+def _nearest(z, b):
+    """For each 2-D coset c: (squared distance, label) of the nearest point."""
+    points, inverse, scale, limit = constellation(b)
+    px, py = z.real / scale, z.imag / scale
+    result = []
+    for c in range(4):
+        rx, ry = 3 if c & 2 else 1, 3 if c & 1 else 1     # X mod 4, Y mod 4.
+        x0, y0 = _snap(px, rx, limit), _snap(py, ry, limit)
+        if (x0, y0) in inverse:
+            result.append(((x0 - px) ** 2 + (y0 - py) ** 2, inverse[(x0, y0)]))
+            continue
+        best = None
+        for reach in (1, 2, 4, 8):
+            for dx in range(-reach, reach + 1):
+                for dy in range(-reach, reach + 1):
+                    p = (x0 + 4 * dx, y0 + 4 * dy)
+                    if p in inverse:
+                        d = (p[0] - px) ** 2 + (p[1] - py) ** 2
+                        if best is None or d < best[0]:
+                            best = (d, inverse[p])
+            if best:
+                break
+        result.append(best)
+    return result
+
+
+def decode(points, table):
+    """Viterbi decoding of equalized points back to the data frame bytes."""
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    groups = pairs(bits)
+    metrics = [0.0] + [math.inf] * 15
+    history = []
+    for n, (xt, yt) in enumerate(groups):
+        x, y = (bits[xt] if xt else 0), bits[yt]
+        dv = _nearest(points[xt] / (table[xt - 1].gain / 512), x) if xt else None
+        dw = _nearest(points[yt] / (table[yt - 1].gain / 512), y)
+        final = n >= len(groups) - ZERO_FORCED
+        new = [math.inf] * 16
+        back = [None] * 16
+        for s in range(16):
+            if metrics[s] == math.inf:
+                continue
+            u0 = s & 1
+            for u1 in (0, 1):
+                for u2 in (0, 1):
+                    if final and (u1 != ((s >> 1) ^ (s >> 3)) & 1 or u2 != (s >> 2) & 1):
+                        continue
+                    if xt is None and u1:
+                        continue
+                    best = None
+                    for u3 in ((0,) if xt is None else (0, 1)):
+                        v, w = cosets(u0, u1, u2, u3)
+                        m = dw[w][0] + (dv[v][0] if xt else 0)
+                        if best is None or m < best[0]:
+                            best = (m, u3, dv[v][1] if xt else 0, dw[w][1])
+                    t = next_state(s, u1, u2)
+                    total = metrics[s] + best[0]
+                    if total < new[t]:
+                        new[t] = total
+                        back[t] = (s, u1, u2) + best[1:]
+        metrics = new
+        history.append(back)
+
+    state = 0
+    decisions = []
+    for back in reversed(history):
+        s, u1, u2, u3, v, w = back[state]
+        decisions.append((u1, u2, u3, v, w))
+        state = s
+    decisions.reverse()
+
+    stream, shift = 0, 0
+    for n, ((xt, yt), (u1, u2, u3, v, w)) in enumerate(zip(groups, decisions)):
+        x, y = (bits[xt] if xt else 0), bits[yt]
+        final = n >= len(groups) - ZERO_FORCED
+        zprime = y + 1 if xt is None else x + y - 1
+        u = [0] * (zprime + 1)
+        u[1], u[2], u[3] = u1, u2, u3
+        for j in range(2, x):
+            u[j + 2] = (v >> j) & 1
+        for j in range(2, y):
+            u[zprime - y + 1 + j] = (w >> j) & 1
+        if xt is None:
+            t = [u[2]] + [u[i + 2] for i in range(2, y)]
+        elif final:
+            t = u[3:]
+        else:
+            t = u[1:]
+        for bit in t:
+            stream |= bit << shift
+            shift += 1
+    return stream.to_bytes(shift // 8, "little")
