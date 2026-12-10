@@ -2,9 +2,10 @@ import math
 import random
 import unittest
 
-from gdmt_training import (Detector, FS, GRID, N, PILOT_BIN, c_pilot,
-                           c_reverb, coefficient, power_cutback, prd, pru,
-                           r_reverb, reference, run, train)
+from gdmt_training import (C_BINS, CUTBACK_BINS, SILENCE, Detector, FS, GRID,
+                           N, PILOT_BIN, Slicer, ToneMeter, c_pilot, c_reverb,
+                           c_segue, coefficient, power_cutback, prd, pru,
+                           r_reverb, r_segue, reference, run, train)
 from ghs_negotiation import AnnexA
 
 
@@ -39,6 +40,32 @@ class TrainingTests(unittest.TestCase):
         quieter = c_reverb(3)
         self.assertAlmostEqual(abs(coefficient(quieter, reference(33))),
                                0.25 * 10 ** (-6 / 20))
+
+    def test_segue_reverses_every_tone_but_the_pilot(self):
+        for k in (33, 40, 255):
+            self.assertAlmostEqual(coefficient(c_segue(2), reference(k)),
+                                   -coefficient(c_reverb(2), reference(k)))
+        self.assertAlmostEqual(coefficient(c_segue(2), reference(PILOT_BIN)),
+                               coefficient(c_reverb(2), reference(PILOT_BIN)))
+        self.assertEqual(r_segue(), tuple(-x for x in r_reverb()))
+
+    def test_slicer_scores_reverb_segue_and_other_signals(self):
+        rng = random.Random(5)
+        noisy = lambda v: [-0.3 * x + rng.gauss(0, 0.05) for x in v]
+        meter = ToneMeter(C_BINS[::16])
+        for _ in range(64):
+            meter.push(noisy(c_reverb(4)))
+        slicer = Slicer(C_BINS[::16], meter.mean())
+        self.assertAlmostEqual(slicer.score(noisy(c_reverb(4))), 1, delta=0.1)
+        self.assertAlmostEqual(slicer.score(noisy(c_segue(4))), -1, delta=0.1)
+        for v in (SILENCE, c_pilot(4)):
+            for _ in range(50):
+                self.assertGreater(slicer.score(noisy(v)), -0.5)
+        # A block straddling the reversal scores between the two.
+        half = c_reverb(4)[:N // 2] + c_segue(4)[N // 2:]
+        self.assertLess(abs(slicer.score(noisy(half))), 0.5)
+        with self.assertRaises(ValueError):
+            Slicer(CUTBACK_BINS, [0j] * len(CUTBACK_BINS))
 
     def test_power_cutback_table(self):
         table = {2.99: 0, 3.0: 1, 3.99: 1, 4.5: 2, 5.0: 3, 6.5: 4,
@@ -88,9 +115,23 @@ class TrainingTests(unittest.TestCase):
         minimum_legal_rx = t["C-REVERB1"] + (3151 * 2 // N)
         self.assertGreaterEqual(t["detected C-REVERB1"], minimum_legal_rx)
         self.assertLess(t["detected C-REVERB1"] - minimum_legal_rx, 16)
-        self.assertEqual(t["C-PILOT2"] - t["C-REVERB1"], 512)
-        self.assertEqual(t["C-ECT boundary"] - t["C-PILOT2"], 3072)
-        self.assertEqual(t["R-QUIET3"] - t["R-REVERB1"], 4096)
+        durations = {"C-REVERB1": ("C-PILOT2", 512), "C-PILOT2": ("C-ECT", 3072),
+                     "C-ECT": ("C-REVERB2", 512), "C-REVERB2": ("C-PILOT3", 1536),
+                     "C-PILOT3": ("C-REVERB3", 512), "C-REVERB3": ("C-SEGUE1", 1024),
+                     "C-SEGUE1": ("C-RATES1 boundary", 10),
+                     "R-REVERB1": ("R-QUIET3", 4096), "R-QUIET3": ("R-ECT", 2048),
+                     "R-ECT": ("R-REVERB2", 512), "R-REVERB2": ("R-SEGUE1", 1024),
+                     "R-SEGUE1": ("R-REVERB3 boundary", 10)}
+        for state, (following, symbols) in durations.items():
+            self.assertEqual(t[following] - t[state], symbols, state)
+        # Both sides count 7680 symbols from their synchronization points.
+        self.assertEqual(t["C-SEGUE1"] - t["detected R-REVERB1"], 7680)
+        self.assertEqual(t["R-SEGUE1"] - t["R-REVERB1"], 7680)
+        # Each SEGUE1 is seen in the block where its reversal arrives.
+        for sent, seen, path in (("R-SEGUE1", "detected R-SEGUE1", 8534 * 2),
+                                 ("C-SEGUE1", "detected C-SEGUE1", 3151 * 2)):
+            arrival = t[sent] + path // N
+            self.assertIn(t[seen], (arrival, arrival + 1), sent)
         # The upstream path loses 11.4 dB, so no cut-back is needed.
         self.assertAlmostEqual(m.upstream_dbm, 9.14 + 20 * math.log10(0.27), delta=0.1)
         self.assertEqual(m.n_pcb, 0)

@@ -50,27 +50,45 @@ uses G.992.1 (07/99) §§10.8.13 and 10.9.14: 31 upstream values in C-B&G,
 Q3.9 gain bits. The allocator consumes supplied SNR; it does not yet measure
 MEDLEY, control the power budget, serialize CRC5 or train a G.dmt link.
 
-## First G.dmt training signals
+## G.dmt transceiver training
 
-Run `python3 gdmt_training.py` to negotiate Annex A, clear G.hs, and start a
-separate 2.208 MS/s training epoch in the simulated channel. The R-ACK2 path
-generates and detects the 276 kHz C-PILOT1, waits 128 symbols after detection
-before sending R-REVERB1, and starts the central's 512-symbol timer when it
-acquires the repeating upstream waveform. See G.992.1 §§10.4.1–2, 10.5.1–2,
-A.3.4–5.
+Run `python3 gdmt_training.py` to negotiate Annex A, clear G.hs, and run
+G.992.1 transceiver training (§§10.4–10.5) in a separate 2.208 MS/s epoch.
+The R-ACK2 path generates and detects the 276 kHz C-PILOT1, waits 128
+symbols after detection before sending R-REVERB1, and starts the central's
+512-symbol timer when it acquires the repeating upstream waveform
+(§§10.4.1–2, 10.5.1–2, A.3.4–5).
 
 During that timer the central coherently averages R-REVERB1 on subcarriers
 7–18 and selects the Annex A power cut-back (§10.4.5.1, A.3.1, Table A.1).
-It then sends 512 symbols of C-REVERB1, built from the 511-bit PRD over
-subcarriers 33–255 with the pilot at {+,+}, followed by 3072 symbols of
-C-PILOT2 at the reduced level (§§10.4.5–6). The remote detects C-REVERB1,
-measures its received PSD, and sends R-REVERB1 for 4096 symbols before going
-to R-QUIET3 (§§10.5.2–3). The run stops at the C-ECT and R-QUIET3 boundaries.
+Every later downstream signal uses that level. From then on, each side
+follows a fixed schedule counted from its own synchronization point: the
+central from its timer, the remote from the first R-REVERB1 symbol.
+
+| Symbols | ATU-C | ATU-R |
+| --- | --- | --- |
+| 0–512 | C-PILOT1 tail | R-REVERB1 |
+| 512–1024 | C-REVERB1 | R-REVERB1 |
+| 1024–4096 | C-PILOT2 | R-REVERB1 |
+| 4096–4608 | C-ECT (pilot only) | R-QUIET3 |
+| 4608–6144 | C-REVERB2 | R-QUIET3 |
+| 6144–6656 | C-PILOT3 | R-ECT (quiet) |
+| 6656–7680 | C-REVERB3 | R-REVERB2 |
+| 7680–7690 | C-SEGUE1 | R-SEGUE1 |
+
+C-REVERB signals use the 511-bit PRD on subcarriers 33–255 with the pilot
+at {+,+}. SEGUE1 reverses every tone except the downstream pilot
+(§§10.6.1, 10.7.1). Each receiver keeps the REVERB tone vector it measured
+and scores later blocks against it: +1 for REVERB, −1 for SEGUE and near 0
+for silence or pilot. Each side reports the far SEGUE1 in the block where it
+arrives. The run stops at the boundaries of C-RATES1 and R-REVERB3, the first
+signals with a cyclic prefix.
 
 Levels use a bench calibration: an R-REVERB1 tone is −38 dBm/Hz, and a
 downstream tone at the C-PILOT1 digital level is −40 dBm/Hz. A unity path
 gain is therefore a lossless loop, which puts 9.14 dBm on subcarriers 7–18
-and selects the full −52 dBm/Hz cut-back. Subcarrier 33 as the downstream
-lower edge is a bench FDM choice. The receiver assumes nominal clocks. The
-bench does not perform loop-timing recovery, define C-ECT or R-ECT, train
-equalizers, or reach Showtime.
+and selects the full −52 dBm/Hz cut-back. Bench choices: subcarrier 33 as
+the downstream lower edge, a pilot-only C-ECT, a quiet R-ECT, and a
+1024-symbol R-REVERB2. Receivers assume nominal clocks. The bench does not
+recover loop timing, shorten the last R-QUIET3 symbol for frame alignment,
+or train equalizers.

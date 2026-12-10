@@ -54,11 +54,11 @@ verify the collection locally, run `sh specs/fetch.sh`. Use
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Continue G.dmt initialization from the C-ECT boundary through the rest of
-   training, channel analysis, and exchange.
+2. Continue G.dmt initialization with cyclic-prefix symbols, channel
+   analysis (C-RATES1 through C-MEDLEY and R-MEDLEY), and exchange.
 3. Add the DMT data path and verify it with an independent peer.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
-mode selection, and G.dmt training through C-REVERB1 power cut-back and
-C-PILOT2. Echo-canceller training, channel analysis, exchange and hardware
+mode selection, and G.dmt transceiver training through C-SEGUE1 and R-SEGUE1,
+including C-REVERB1 power cut-back. Channel analysis, exchange and hardware
 interoperability are still pending.
