@@ -37,6 +37,14 @@ def cosets(u0, u1, u2, u3):
     return v, w
 
 
+# Per state: (u1, u2, next state, ((u3, v, w) for u3 = 0, 1)), and the
+# zero-forcing inputs (u1, u2) = (S1 ⊕ S3, S2).
+_BRANCHES = [[(u1, u2, next_state(s, u1, u2),
+               tuple((u3,) + cosets(s & 1, u1, u2, u3) for u3 in (0, 1)))
+              for u1 in (0, 1) for u2 in (0, 1)] for s in range(16)]
+_FORCE = [(((s >> 1) ^ (s >> 3)) & 1, (s >> 2) & 1) for s in range(16)]
+
+
 def pairs(bits):
     """4-D symbols as (x tone or None, y tone) in extraction order."""
     order = tone_order(bits)
@@ -156,26 +164,26 @@ def decode(points, table):
         new = [math.inf] * 16
         back = [None] * 16
         for s in range(16):
-            if metrics[s] == math.inf:
+            here = metrics[s]
+            if here == math.inf:
                 continue
-            u0 = s & 1
-            for u1 in (0, 1):
-                for u2 in (0, 1):
-                    if final and (u1 != ((s >> 1) ^ (s >> 3)) & 1 or u2 != (s >> 2) & 1):
+            for u1, u2, t, choices in _BRANCHES[s]:
+                if final and (u1, u2) != _FORCE[s]:
+                    continue
+                if xt is None:
+                    if u1:
                         continue
-                    if xt is None and u1:
-                        continue
-                    best = None
-                    for u3 in ((0,) if xt is None else (0, 1)):
-                        v, w = cosets(u0, u1, u2, u3)
-                        m = dw[w][0] + (dv[v][0] if xt else 0)
-                        if best is None or m < best[0]:
-                            best = (m, u3, dv[v][1] if xt else 0, dw[w][1])
-                    t = next_state(s, u1, u2)
-                    total = metrics[s] + best[0]
-                    if total < new[t]:
-                        new[t] = total
-                        back[t] = (s, u1, u2) + best[1:]
+                    u3, v, w = choices[0]
+                    best = (dw[w][0], u3, 0, dw[w][1])
+                else:
+                    (a3, av, aw), (b3, bv, bw) = choices
+                    ma, mb = dv[av][0] + dw[aw][0], dv[bv][0] + dw[bw][0]
+                    best = ((ma, a3, dv[av][1], dw[aw][1]) if ma <= mb
+                            else (mb, b3, dv[bv][1], dw[bw][1]))
+                total = here + best[0]
+                if total < new[t]:
+                    new[t] = total
+                    back[t] = (s, u1, u2) + best[1:]
         metrics = new
         history.append(back)
 

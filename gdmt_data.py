@@ -341,16 +341,44 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth):
                    buffer(bi, interleaved_used, rsi, depth))
 
 
-def _overhead_byte(mode, buffer, name, position, crc):
-    """Fast or sync byte of data frame `position` (Tables 7-5 and 7-6)."""
+def roles(config, name, position):
+    """(fast or sync byte role, LEX role) of one buffer in data frame `position`.
+
+    Byte roles: "crc", "ib0"-"ib2" (ib7-0, ib15-8, ib23-16), "eoc0"/"eoc1"
+    (the even and odd halves of an EOC message or sync control pair),
+    "aoc", or "sync" (the Table 7-4 code that hands AOC to the LEX byte).
+    LEX roles: "aoc", "idle" or None (no LEX byte). Tables 7-5 and 7-6.
+    """
+    buffer = getattr(config, name)
+    lex = ("aoc" if name == "interleaved" else "idle") if buffer.lex else None
+    if not buffer.overhead:
+        return None, lex
     if position == 0:
-        return crc
-    if mode == 3:
-        return {"ib": INDICATORS_IDLE, "eoc": NO_SYNC_ACTION, "aoc": AOC_IDLE}[
-            overhead_role(position)]
+        return "crc", lex
+    if position in (1, 34, 35):
+        if config.mode == 3 or name == "fast":
+            return f"ib{(1, 34, 35).index(position)}", lex
+    if config.mode == 3:
+        role = overhead_role(position)
+        return ("eoc0" if position % 2 == 0 else "eoc1") if role == "eoc" else "aoc", lex
     if name == "fast":
-        return INDICATORS_IDLE if position in (1, 34, 35) else NO_SYNC_ACTION
-    return SYNC_AOC if buffer.lex else AOC_IDLE
+        return ("eoc0" if position % 2 == 0 else "eoc1"), lex
+    return ("sync" if buffer.lex else "aoc"), lex
+
+
+class Overhead:
+    """Overhead content source for a Framer; this default is all idle."""
+    corrupt_crc = False
+
+    def indicators(self):
+        return INDICATORS_IDLE, INDICATORS_IDLE, INDICATORS_IDLE
+
+    def eoc(self):
+        """(even, odd) bytes of the next EOC message, or None."""
+        return None
+
+    def aoc(self):
+        return AOC_IDLE
 
 
 class _Transmit:
@@ -361,15 +389,17 @@ class _Transmit:
         self.crc_bytes = bytearray()
         self.last_crc = 0
 
-    def push(self, position, sync, payload):
+    def push(self, position, sync, lex, payload, corrupt):
         b = self.buffer
         if not b.k:
             return b""
         if position == 0 and self.crc_bytes:
             self.last_crc = crc8(self.crc_bytes)
             self.crc_bytes = bytearray()
-        head = bytes([self.last_crc if position == 0 else sync]) if b.overhead else b""
-        mux = head + bytes(payload) + bytes([AEX_IDLE] * b.aex) + bytes([LEX_IDLE] * b.lex)
+        crc = self.last_crc ^ (0xFF if corrupt else 0)
+        head = bytes([crc if position == 0 else sync]) if b.overhead else b""
+        tail = bytes([AEX_IDLE] * b.aex) + (bytes([lex]) if b.lex else b"")
+        mux = head + bytes(payload) + tail
         self.crc_bytes += mux[len(head):] if position == 0 else mux
         scrambled = self.scrambler(mux)
         codeword = scrambled + rs.encode(scrambled, b.parity)
@@ -379,11 +409,14 @@ class _Transmit:
 class Framer:
     """Transmit side from bearer bytes to constellation-encoder input frames."""
 
-    def __init__(self, config):
+    def __init__(self, config, overhead=None):
         self.config = config
+        self.overhead = overhead or Overhead()
         self.buffers = {"fast": _Transmit(config.fast, False),
                         "interleaved": _Transmit(config.interleaved, True)}
         self.frame = 0
+        self._ib = None
+        self._eoc_odd = NO_SYNC_ACTION
 
     def push(self, fast=b"", interleaved=b""):
         """Build data frame `self.frame`; payloads are the bearer bytes in order."""
@@ -393,11 +426,29 @@ class Framer:
         position = self.frame % FRAMES
         line = b""
         for name, payload in (("fast", fast), ("interleaved", interleaved)):
-            buffer = self.buffers[name]
-            sync = _overhead_byte(c.mode, buffer.buffer, name, position, 0)
-            line += buffer.push(position, sync, payload)
+            role, lex_role = roles(c, name, position)
+            line += self.buffers[name].push(position, self._byte(role),
+                                            self._byte(lex_role), payload,
+                                            self.overhead.corrupt_crc)
         self.frame += 1
         return line
+
+    def _byte(self, role):
+        if role in (None, "crc", "idle"):
+            return LEX_IDLE
+        if role.startswith("ib"):
+            if role == "ib0" or self._ib is None:
+                self._ib = self.overhead.indicators()
+            return self._ib[int(role[2])]
+        if role == "eoc0":
+            pair = self.overhead.eoc() or (NO_SYNC_ACTION, NO_SYNC_ACTION)
+            self._eoc_odd = pair[1]
+            return pair[0]
+        if role == "eoc1":
+            return self._eoc_odd
+        if role == "sync":
+            return SYNC_AOC
+        return self.overhead.aoc()
 
 
 @dataclass
@@ -407,6 +458,9 @@ class FrameReport:
     bearer: bytes
     sync: int
     corrected: int
+    lex: int = None
+    crc_error: bool = None       # Set on frame 0: CRC of the previous superframe.
+    uncorrectable: bool = False
 
 
 class _Receive:
@@ -426,22 +480,27 @@ class _Receive:
         words = self.deinterleaver.push(line) if self.deinterleaver else [line]
         reports = []
         for codeword in words:
+            failed = False
             try:
                 message, fixed = rs.decode(codeword, b.parity)
                 self.corrected += fixed
             except rs.DecodeFailure:
-                message, fixed = codeword[:b.k], 0
+                message, fixed, failed = codeword[:b.k], 0, True
                 self.uncorrectable += 1
             mux = self.descrambler(message)
             position = self.frame % FRAMES
             head = 1 if b.overhead else 0
+            crc_error = None
             if position == 0 and self.frame and head:
                 self.crc_checked += 1
-                self.crc_errors += crc8(self.crc_bytes) != mux[0]
+                crc_error = crc8(self.crc_bytes) != mux[0]
+                self.crc_errors += crc_error
                 self.crc_bytes = bytearray()
             self.crc_bytes += mux[head:] if position == 0 else mux
             reports.append(FrameReport(self.name, self.frame, mux[head:head + b.payload],
-                                       mux[0] if head else None, fixed))
+                                       mux[0] if head else None, fixed,
+                                       mux[-1] if b.lex else None, crc_error,
+                                       len(message) != b.k or failed))
             self.frame += 1
         return reports
 

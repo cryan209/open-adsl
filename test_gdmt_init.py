@@ -2,6 +2,8 @@ import math
 import random
 import unittest
 
+import oam
+
 from dmt import N, SYMBOL, spectrum, with_prefix
 from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
                        dual, initialize, medley_bins, option, run)
@@ -197,6 +199,66 @@ class DualLatencyTests(unittest.TestCase):
             for key in ("uncorrectable", "crc_errors", "hec_errors", "damaged_cells",
                         "sequence_gaps"):
                 self.assertEqual(counts[key], 0, key)
+
+
+class OamTests(unittest.TestCase):
+    """EOC procedures, indicator bits and CRC corruption in framing structure 2."""
+
+    SCRIPT = (("read", 0), ("read", 8), ("command", "REQCOR"), ("pause", 60),
+              ("command", "REQEND"), ("write", 4, b"\x12\x34"), ("read", 4),
+              ("read", 9), ("command", "NOTCOR"), ("pause", 60), ("command", "NOTEND"),
+              ("command", "RTN"))
+
+    @classmethod
+    def setUpClass(cls):
+        profile = Profile(c_framing=2, r_trellis=False, showtime_superframes=26,
+                          eoc_script=cls.SCRIPT)
+        cls.result = initialize(noise=0.005, profile=profile)
+        cls.c, cls.r = cls.result.oam["C"], cls.result.oam["R"]
+
+    def test_eoc_script_completes(self):
+        self.assertEqual([entry for entry, _ in self.c["eoc"]], list(self.SCRIPT))
+        outcomes = dict(self.c["eoc"])
+        self.assertEqual(outcomes[("read", 0)], self.r["registers"][0])
+        self.assertEqual(len(outcomes[("read", 8)]), 30)
+        self.assertEqual(outcomes[("read", 4)], b"\x12\x34\x00\x00")
+        self.assertEqual(outcomes[("read", 9)], "UTC")
+        self.assertEqual(self.r["latched"], [])
+
+    def test_crc_corruption_is_reported_both_ways(self):
+        """REQCOR corrupts upstream CRCs; NOTCOR announces downstream ones."""
+        self.assertGreater(self.result.upstream["crc_errors"], 0)
+        self.assertGreater(self.result.downstream["crc_errors"], 0)
+        self.assertEqual(self.c["near"].get("crc_i"), self.r["far"].get("febe_i"))
+        self.assertEqual(self.r["near"].get("crc_i"), self.c["far"].get("febe_i"))
+        self.assertEqual(self.result.downstream["damaged_cells"], 0)
+
+
+class LineFaultTests(unittest.TestCase):
+    def test_dying_gasp_then_loss_of_signal(self):
+        result = initialize(noise=0.005, profile=Profile(showtime_superframes=16,
+                                                         r_power_loss=7))
+        c, r = result.oam["C"], result.oam["R"]
+        self.assertTrue(c["lpr"])
+        self.assertGreaterEqual(c["gasps"], 6)
+        self.assertTrue(c["defects"]["los"] and c["defects"]["sef"])
+        self.assertGreater(r["far"].get("rdi", 0), 0)       # C reports SEF as RDI.
+
+    def test_bit_swap_moves_bits_off_an_interfered_tone(self):
+        profile = Profile(showtime_superframes=56, interference=(("down", 2, 100, 0.002),))
+        result = initialize(noise=0.005, profile=profile)
+        c, r = result.oam["C"], result.oam["R"]
+        events = [(role, event) for role, event, *_ in r["swaps"]]
+        self.assertEqual(events, [("receiver", "requested"), ("receiver", "acknowledged"),
+                                  ("receiver", "applied")])
+        self.assertEqual([e for _, e, *_ in c["swaps"]], ["acknowledged", "applied"])
+        ack = next(x for x in r["swaps"] if x[1] == "acknowledged")[3]
+        applied = [x[2] for x in r["swaps"] + c["swaps"] if x[1] == "applied"]
+        self.assertEqual(applied, [(ack + 1) % 256] * 2)    # Frame 0 of superframe n+1.
+        request = r["swaps"][0][3]
+        self.assertIn((oam.DECREASE, 100), request)
+        self.assertEqual(result.downstream["crc_errors"], 0)
+        self.assertEqual(result.downstream["damaged_cells"], 0)
 
 
 class ResetTests(unittest.TestCase):

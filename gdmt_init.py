@@ -17,6 +17,7 @@ import random
 import atm
 import bitloading
 import gdmt_data
+import maintenance
 import trellis
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
 from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
@@ -44,6 +45,7 @@ IN_BAND_SNR = 10.0           # Bench: unloaded tones above this keep unity gain.
 UP_MAX_POWER = 12.5          # A.3.2, dBm
 DOWN_MAX_POWER = 20.3        # A.3.3, dBm before power cut-back
 QUIET_CP = (0.0,) * SYMBOL
+BENCH_VENDOR_ID = b"\xff\xffOADS\x00\x01"   # Not a registered G.994.1 vendor ID.
 
 C_SCHEDULE = ((512, "C-REVERB1", "reverb"), (1024, "C-PILOT2", "pilot"),
               (4096, "C-ECT", "pilot"), (4608, "C-REVERB2", "reverb"),
@@ -137,6 +139,11 @@ class Profile:
     ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
     faults: frozenset = frozenset()   # Message names whose first bit is flipped.
     showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
+    eoc_script: tuple = ()            # ATU-C EOC procedures (oam.EocMaster).
+    r_power_loss: int = None          # ATU-R transmit superframe of a loss of power.
+    interference: tuple = ()          # Bench faults: (direction, superframe, bin, amplitude).
+    outage: tuple = ()                # Bench faults: (direction, superframe, superframes).
+    bit_swap: bool = True             # Receivers request bit swaps (11.2).
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -180,14 +187,20 @@ def medley_bins(direction, index):
     return out
 
 
-@lru_cache(maxsize=None)
 def c_medley(index, n_pcb):
-    return with_prefix(synthesize(medley_bins("down", index % 511), _scale_down(n_pcb)))
+    """C-MEDLEY symbol `index`; the PRD repeats every 511 symbols."""
+    return _medley("down", index % 511, n_pcb)
+
+
+def r_medley(index):
+    """R-MEDLEY symbol `index`; the PRU repeats every 63 symbols."""
+    return _medley("up", index % 63, None)
 
 
 @lru_cache(maxsize=None)
-def r_medley(index):
-    return with_prefix(synthesize(medley_bins("up", index % 63), 1 / 64))
+def _medley(direction, index, n_pcb):
+    scale = _scale_down(n_pcb) if direction == "down" else 1 / 64
+    return with_prefix(synthesize(medley_bins(direction, index), scale))
 
 
 def byte_bins(value, carriers):
@@ -225,8 +238,19 @@ class Link:
             raise ValueError("negative path delay")
         self.buf = [0.0] * delay
         self.pos = 0
+        self.taken = 0              # Absolute index of the next sample.
         self.rng = random.Random(seed)
         self.gain, self.noise = gain, noise
+        self.tones = []             # (start sample, bin, amplitude) interferers.
+        self.outages = []           # (start sample, end sample) with no signal.
+
+    def add_tone(self, start, bin_, amplitude):
+        """Bench fault: a sinusoid at DMT bin `bin_` from sample `start` on."""
+        self.tones.append((start, bin_, amplitude))
+
+    def add_outage(self, start, length):
+        """Bench fault: the far signal is lost for `length` samples."""
+        self.outages.append((start, start + length))
 
     def write(self, samples):
         self.buf.extend(samples)
@@ -236,16 +260,29 @@ class Link:
             raise RuntimeError("receiver overtook the transmitter")
         out = self.buf[self.pos:self.pos + n]
         self.pos += n
+        self.taken += n
         if self.pos > 1 << 20:
             del self.buf[:self.pos]
             self.pos = 0
         return out
 
     def read(self, n):
+        start = self.taken
         g, sigma, gauss = self.gain, self.noise, self.rng.gauss
+        samples = self._take(n)
+        for a, b in self.outages:
+            if a < start + n and b > start:
+                samples = [0.0 if a <= start + i < b else x for i, x in enumerate(samples)]
         if sigma:
-            return [g * x + gauss(0, sigma) for x in self._take(n)]
-        return [g * x for x in self._take(n)]
+            out = [g * x + gauss(0, sigma) for x in samples]
+        else:
+            out = [g * x for x in samples]
+        for t0, k, amplitude in self.tones:
+            if start + n > t0:
+                w = 2 * math.pi * k / N
+                for i in range(max(0, t0 - start), n):
+                    out[i] += amplitude * math.cos(w * (start + i))
+        return out
 
     def skip(self, n):
         self._take(n)
@@ -400,6 +437,7 @@ class Endpoint:
         self.profile = profile
         self.link_in, self.link_out = link_in, link_out
         self.trace = trace
+        self._maintenance = None
         self.rx_pos = self.tx_time = 0
         self.final = self.reason = None
         self.done = False
@@ -447,14 +485,26 @@ class Endpoint:
         """Data frames 0..67 then the sync symbol, superframe after superframe.
 
         Each bearer channel carries its own ATM cell stream (VCI vci, vci+2,
-        ...) of numbered test cells after a few idle cells.
+        ...) of numbered test cells after a few idle cells. Overhead bytes
+        (indicator bits, EOC, AOC) come from this modem's Maintenance state.
         """
-        framer = gdmt_data.Framer(config)
+        m = self.maintenance
+        m.start_transmit(table)
+        framer = gdmt_data.Framer(config, overhead=m)
         sources = []
         for n, (name, i, count) in enumerate(streams(config)):
             sources.append([name, count, atm.CellSource(lead_in=8), 0, vci + 2 * n])
         frame = 0
         while True:
+            table = m.tx_superframe_start()
+            if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
+                m.eoc_endpoint.dying_gasp()
+            if (self.side == "R" and self.profile.r_power_loss is not None
+                    and m.tx_superframe > self.profile.r_power_loss
+                    and not m.eoc_endpoint.gasps):
+                yield QUIET_CP, "R-SILENT (loss of power)" if frame >= 0 else None
+                frame = -1
+                continue
             for _ in range(gdmt_data.FRAMES):
                 payload = {"fast": b"", "interleaved": b""}
                 for entry in sources:
@@ -472,27 +522,42 @@ class Endpoint:
                     f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
             yield sync, None
+            m.tx_superframe_done()
 
     def receive_data(self, equalizer, config, table, coded, superframes):
-        """Demodulate SHOWTIME and run the receive data path."""
-        loaded = [k for k, e in enumerate(table, 1) if e.bits]
+        """Demodulate SHOWTIME and run the receive data path and maintenance."""
+        m = self.maintenance
+        m.start_receive(config, table)
         deframer = gdmt_data.Deframer(config)
-        layout = streams(config)
-        cells = {(name, i): atm.Delineator() for name, i, _ in layout}
-        for _ in range(superframes):
+        pilot = PILOT_BIN if self.side == "R" else None
+        direction = "down" if self.side == "R" else "up"
+        for n in range(superframes):
+            for d, at, bin_, amplitude in self.profile.interference:
+                if d == direction and at == n:
+                    self.link_in.add_tone(self.link_in.taken, bin_, amplitude)
+                    self.log(self.rx_pos, f"bench: interferer on bin {bin_}")
+            for d, at, length in self.profile.outage:
+                if d == direction and at == n:
+                    self.link_in.add_outage(self.link_in.taken, length * 69 * SYMBOL)
+                    self.log(self.rx_pos, f"bench: {length}-superframe signal outage")
+            table = m.rx_superframe_start()
+            loaded = [k for k, e in enumerate(table, 1) if e.bits]
+            bins = loaded + ([pilot] if pilot else [])
             for _ in range(gdmt_data.FRAMES):
                 symbol = yield ("read", SYMBOL)
-                points = equalizer.equalize(symbol, loaded)
-                line = (trellis.decode(points, table) if coded
-                        else gdmt_data.unmap_frame(points, table))
+                points = equalizer.equalize(symbol, bins)
+                if coded:
+                    line = trellis.decode(points, table)
+                    decided = trellis.encode(line, table)
+                else:
+                    line = gdmt_data.unmap_frame(points, table)
+                    decided = gdmt_data.map_frame(line, table)
+                m.observe_symbol(points, decided, pilot)
                 for report in deframer.push(line):
-                    offset = 0
-                    for i, count in enumerate(getattr(config, report.buffer).bearers):
-                        if count:
-                            cells[report.buffer, i].push(report.bearer[offset:offset + count])
-                        offset += count
-            yield ("skip", SYMBOL)                     # Synchronization symbol.
+                    m.receive_report(report)
+            m.sync_symbol(equalizer.score((yield ("read", SYMBOL))))
         damaged = gaps = 0
+        cells = m.cells
         for delineator in cells.values():
             sequences = [int.from_bytes(c[5:9], "big") for c in delineator.cells]
             damaged += sum(c[5:] != test_payload(q) for c, q in zip(delineator.cells, sequences))
@@ -507,10 +572,16 @@ class Endpoint:
             hec_errors=sum(d.hec_errors for d in cells.values()),
             cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
             damaged_cells=damaged, sequence_gaps=gaps,
-            streams={f"{name}:{i}": len(cells[name, i].cells) for name, i, _ in layout})
+            streams={f"{name}:{i}": len(d.cells) for (name, i), d in cells.items()})
         self.log(self.rx_pos, f"checked {superframes} SHOWTIME superframes: "
                               f"{total} cells, {self.data['crc_errors']} CRC errors")
         self.done = True
+
+    @property
+    def maintenance(self):
+        if self._maintenance is None:
+            self._maintenance = self.make_maintenance()
+        return self._maintenance
 
 
 class Central(Endpoint):
@@ -698,6 +769,13 @@ class Central(Endpoint):
     def coded(self):
         """Trellis coding is used if both C-MSG1 and R-MSG1 offer it (10.9.2.8)."""
         return self.profile.c_trellis and bool(self.r_msg1["trellis"])
+
+    def make_maintenance(self):
+        p = self.profile
+        return maintenance.Maintenance(
+            "C", eoc_script=p.eoc_script, target_margin=p.up_margin, coded=self.coded,
+            gap_db=bitloading.coding(self.coded)["gap_db"],
+            tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap)
 
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
@@ -1013,6 +1091,31 @@ class Remote(Endpoint):
     def code(self):
         return bitloading.coding(self.coded)
 
+    def make_maintenance(self):
+        """ATU-R maintenance state with the Table 9-3 data registers."""
+        p = self.profile
+        down = self.c_rates_ra[self.down_option - 1]
+        up = self.c_rates_ra[self.c_msg2["option"][1] - 1]
+        config = []
+        for i in range(7):
+            config += [down.bf[i], down.bi[i]]
+        config.append(0)
+        for i in range(7, 10):
+            config += [up.bf[i], up.bi[i]]
+        config.append(0)
+        for latency in (down.down, up.up):
+            config += [latency.rsf, latency.rsi, latency.s, latency.depth]
+        registers = {
+            0: BENCH_VENDOR_ID, 1: b"\x00", 2: b"OPEN-ADSL-BENCH".ljust(32, b" "),
+            3: b"\x00", 4: bytes(4), 5: bytes(4),
+            6: bytes([min(127, half_db(self.rates.get("down_attenuation", 0), 7))]),
+            7: bytes([max(-128, min(127, 2 * self.rates.get("down_margin", 0))) & 0xFF]),
+            8: bytes(min(255, v) for v in config)}
+        return maintenance.Maintenance(
+            "R", registers=registers, target_margin=self.c_msg_ra["margin"],
+            coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
+            rx_max=self.c_msg1["max_bits"], swap=p.bit_swap)
+
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
         pilot = Detector("pilot")
@@ -1170,6 +1273,7 @@ class Result:
     up_table: tuple = None
     downstream: dict = None    # SHOWTIME receive counts at the ATU-R.
     upstream: dict = None      # SHOWTIME receive counts at the ATU-C.
+    oam: dict = None           # Maintenance reports, keyed "C" and "R".
 
     @property
     def showtime(self):
@@ -1253,6 +1357,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         result.up_table = (c.up_table, r.up_table)
         result.downstream = getattr(r, "data", None)
         result.upstream = getattr(c, "data", None)
+        result.oam = {e.side: e._maintenance.report() for e in (c, r) if e._maintenance}
     return result
 
 
@@ -1287,12 +1392,25 @@ def main():
     p.add_argument("--no-trellis", action="store_true", help="ATU-R offers no trellis coding")
     p.add_argument("--dual-latency", action="store_true",
                    help="offer AS0/LS0 fast and AS1/LS1 interleaved (needs --framing 0-2)")
+    p.add_argument("--superframes", type=int, default=Profile.showtime_superframes,
+                   help="SHOWTIME superframes each receiver checks")
+    p.add_argument("--eoc-read", type=int, action="append", default=[], metavar="REG",
+                   help="ATU-C reads ATU-R EOC register REG (0-F, repeatable)")
+    p.add_argument("--interferer", type=int, metavar="BIN",
+                   help="add a downstream tone at BIN after 2 superframes (bit swap)")
+    p.add_argument("--interferer-level", type=float, default=0.002)
+    p.add_argument("--power-loss", type=int, metavar="SF",
+                   help="ATU-R loses power at SHOWTIME superframe SF (dying gasp)")
     a = p.parse_args()
     rates = Profile.c_rates1
     if a.dual_latency:
         rates = (dual(96, 96, 12, 12),) + rates[1:]
     profile = Profile(c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
-                      c_rates1=rates)
+                      c_rates1=rates, showtime_superframes=a.superframes,
+                      eoc_script=tuple(("read", r) for r in a.eoc_read),
+                      r_power_loss=a.power_loss,
+                      interference=(("down", 2, a.interferer, a.interferer_level),)
+                      if a.interferer else ())
     caps = (AnnexA.R_ACK1 | AnnexA.ATM) if a.r_ack1 else None
     result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps,
                  profile=profile)
@@ -1314,6 +1432,18 @@ def main():
                   f"{counts['corrected']} RS corrections, {counts['uncorrectable']} uncorrectable, "
                   f"{counts['crc_errors']}/{counts['crc_checked']} CRC errors, "
                   f"{counts['hec_errors']} HEC errors, {counts['damaged_cells']} damaged cells")
+    for side, report in sorted((result.oam or {}).items()):
+        name = "ATU-C" if side == "C" else "ATU-R"
+        print(f"{name} near-end {report['near'] or 'clean'}; far-end {report['far'] or 'clean'}; "
+              f"defects {[k for k, v in report['defects'].items() if v] or 'none'}")
+        for role, event, superframe, detail in report["swaps"]:
+            print(f"{name} bit swap {role} {event} at superframe {superframe}"
+                  + (f": {detail}" if detail is not None else ""))
+        if side == "C":
+            for entry, outcome in report["eoc"]:
+                print(f"ATU-C EOC {entry}: {outcome!r}")
+            if report["lpr"]:
+                print(f"ATU-C far-end LPR: {report['gasps']} dying gasp messages")
 
 
 if __name__ == "__main__":

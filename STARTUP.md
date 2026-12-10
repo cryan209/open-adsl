@@ -204,8 +204,8 @@ S = 1 throughout. Each step is in `gdmt_data.py` unless noted:
 | Step | Spec | Bench |
 | --- | --- | --- |
 | Buffers | §7.4.1.2, eqs. 7-1 to 7-10 | KF = fast byte + bearer bytes + AEX + LEX and KI likewise, with AEX and LEX only in structures 0 and 1 (full overhead). Structures 0-2 always send both the fast and sync bytes; structure 3 sends only the used buffer. The fast buffer is RS coded but not interleaved. |
-| Overhead bytes, structures 0-2 | Figure 7-6, Tables 7-4 and 7-5 | Fast byte: CRC in frame 0, indicator bits (all 1, inactive) in frames 1, 34 and 35, "no sync action" `00001100` otherwise. Sync byte: CRC in frame 0, then AOC idle `00` (structure 2) or `00001101`, no sync action with the LEX byte carrying AOC (structures 0 and 1). Structures 0 and 1 share one layout. |
-| Merged overhead byte, structure 3 | Table 7-6 | Frame 0 carries the CRC. Frames 1, 34 and 35 carry indicator bits. Frames 4n+2 and 4n+3 carry "no sync action". Frames 4n and 4n+1 carry AOC idle `00`. |
+| Overhead bytes, structures 0-2 | Figure 7-6, Tables 7-4 and 7-5 | Fast byte: CRC in frame 0, indicator bits in frames 1, 34 and 35, and EOC message halves in the other even/odd frame pairs ("no sync action" `00001100` when there is no message). Sync byte: CRC in frame 0, then AOC (structure 2), or `00001101` with the LEX byte carrying AOC (structures 0 and 1). Structures 0 and 1 share one layout. |
+| Merged overhead byte, structure 3 | Table 7-6 | Frame 0 carries the CRC. Frames 1, 34 and 35 carry indicator bits. Frames 4n+2 and 4n+3 carry EOC. Frames 4n and 4n+1 carry AOC. |
 | CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe of each buffer, sent in frame 0 with crc_i in bit i. |
 | Scrambler | §7.5 | d'n = dn ⊕ d'n-18 ⊕ d'n-23, LSB first, continuous across frames. |
 | Reed-Solomon | §7.6.1 | `rs.py`: GF(256) from x^8+x^4+x^3+x^2+1, roots α^0..α^(R-1). Corrects up to R/2 byte errors. |
@@ -230,3 +230,29 @@ reproduces both columns of the Figure 7-16 trellis diagram, given the
 S2 → S1 → S3 → S0 delay chain drawn in Figure 7-14. On the same
 constellations the Viterbi decoder gains about 5 dB over symbol-by-symbol
 decisions. The bench credits 3 dB when loading bits.
+
+## SHOWTIME maintenance
+
+`gdmt_data.roles()` names the job of every overhead byte (Tables 7-5
+and 7-6). The Framer takes the content from an overhead source. In the bench that source is
+each end's `maintenance.Maintenance`. On receive, the same object reads
+the decoded overhead, the cell delineators and per-tone decision errors.
+The two ends share no state, so everything crosses the line.
+
+| Function | Spec | Bench |
+| --- | --- | --- |
+| Indicator bits | Table 7-2, §9.3 | Active low in frames 1, 34 and 35. Each superframe a buffer reports FEC (any RS correction), CRC, HEC and NCD for the previous superframe, plus LOS and SEF (as RDI). The far end counts the indicators it sees active and ignores those from uncorrectable codewords. |
+| Defects | §9.3.1.3, 9.3.3.3 | LOS: received power averaged over 6 superframes (≈0.1 s) falls 6 dB below the first 0.1 s of SHOWTIME, using the pilot downstream. SEF: two sync symbols in a row fail to correlate with REVERB. LCD: OCD in 4 consecutive superframes. |
+| EOC message | §9.2.2, Table 9-1, Figure 7-6 | 13 bits: address, data/opcode, odd/even, autonomous/protocol, 8 information bits. eoc6-1 go in the even-frame byte and eoc13-7 in the odd-frame byte, with bit 0 = 1. |
+| EOC protocol | §9.2.4-9.2.5, Figures 9-1 and 9-2 | The ATU-C `EocMaster` runs a script, keeps at most 3 messages outstanding and needs 3 identical consecutive answers. The ATU-R `EocSlave` acts on the third identical message: it echoes it, holds latched REQCOR/NOTCOR, reads registers with NEXT (odd/even alternating, then EOD) and writes registers 4-5. Reads of registers 9-F answer UTC. |
+| Registers | §9.2.6, Table 9-3 | Vendor ID, version, serial number, self test, two vendor registers, attenuation and SNR margin from initialization, and the 30-byte configuration register (BF/BI, RSF, RSI, S, D). |
+| CRC corruption | §9.2.5.3 | REQCOR: the ATU-R inverts its transmitted CRC until REQEND or RTN. NOTCOR: the ATU-C does the same downstream until NOTEND. Each receiver counts CRC anomalies, and its far end sees FEBE. |
+| Dying gasp | §9.2.5.4 | The ATU-R sends 6 autonomous DGASP messages, then goes quiet. The ATU-C declares far-end LPR when 4 of the last 6 slots (12 EOC bytes) carry it. |
+| AOC | §11.1 | `00` stuffing. Each message is sent 5 times back to back, with at least 20 stuffing bytes between messages. The receiver acts on 3 identical copies. |
+| Bit swap | §11.2, Tables 11-2 to 11-5 | A receiver estimates each tone's margin per superframe from decision errors (after trellis decoding it re-encodes the decided frame). When a tone falls 3 dB below target it sheds up to 3 bits and adds them to the tones with most spare margin, keeping the data bits the same. It sends a request (extended when a tone appears twice). The transmitter checks the new table and acknowledges with superframe counter n at least 47 ahead. Both ends switch at frame 0 of superframe n + 1. The receiver resends after 500 ms. |
+
+Bench faults for these tests come from `Profile`: `interference` adds a
+tone at one bin, `outage` blanks the far signal, `r_power_loss` stops the
+ATU-R transmitter, and `eoc_script` drives the ATU-C. Superframe counters
+start at the first SHOWTIME superframe on both ends, so they match the
+spec's count from C-SEGUE3/R-SEGUE5 up to a fixed offset.

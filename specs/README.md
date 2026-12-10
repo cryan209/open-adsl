@@ -37,6 +37,7 @@ document.
 | Channel analysis and exchange messages in `gdmt_messages.py` | §§10.6–10.9, Tables 10-5 to 10-19, A.3.8–A.3.9 |
 | Initialization to SHOWTIME in `gdmt_init.py` | §§10.1.4, 10.4–10.9, Figures 10-5 and 10-6, A.3.2–A.3.3 |
 | SHOWTIME data path in `gdmt_data.py`, `trellis.py`, `rs.py`, `atm.py` | §§7.2.3, 7.4–7.10, 8.4–8.10, 10.9.2.8 |
+| Indicator bits, EOC, AOC and bit swap in `oam.py`, `maintenance.py` | Table 7-2, §§9.2–9.3, 11 |
 | Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
 
 ## Related DSL recommendations

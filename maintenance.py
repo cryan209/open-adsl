@@ -1,0 +1,368 @@
+"""SHOWTIME maintenance state of one ATU (G.992.1 §§9.2-9.3, 11.2).
+
+One Maintenance object belongs to one modem. Its transmitter asks it for
+overhead content (it is the Framer's overhead source) and its receiver
+feeds it what arrives: the received overhead bytes, cell delineation and
+per-tone decision errors. Nothing here reads the far modem's state; all
+coordination crosses the line in indicator bits, EOC and AOC.
+"""
+from collections import deque
+import math
+
+import atm
+import bitloading
+import gdmt_data
+import oam
+
+FRAMES = gdmt_data.FRAMES
+LOS_WINDOW = 6          # Superframes in 0.1 s (6 x 69 symbols ~ 0.1035 s).
+LOS_DROP = 0.25         # 6 dB below the reference power.
+SEF_SCORE = 0.5         # Sync symbol correlation below this does not match.
+SWAP_TRIGGER_DB = 3.0   # Request a bit swap when a tone falls this far below target.
+SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
+SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
+
+
+class Maintenance(gdmt_data.Overhead):
+    def __init__(self, side, *, eoc_script=(), registers=None, target_margin=6.0,
+                 gap_db=bitloading.GAP_DB, coded=False, tx_max=15, rx_max=15, swap=True):
+        self.side = side
+        if side == "C":
+            self.eoc_endpoint = oam.EocMaster(eoc_script)
+        else:
+            self.eoc_endpoint = oam.EocSlave(registers or {})
+        self.aoc_tx, self.aoc_rx = oam.AocTransmitter(), oam.AocReceiver()
+        self.target_margin, self.gap_db, self.coded = target_margin, gap_db, coded
+        self.tx_max, self.rx_max = tx_max, rx_max     # Nmax of each direction.
+        self.swap = swap
+        self.near = {}                  # Counts of near-end anomalies and defects.
+        self.far = {}                   # Counts of far-end indicators seen active.
+        self.reported = {}              # Conditions the next indicator bits carry.
+        self.defects = {"los": False, "sef": False, "lcd_i": False, "lcd_f": False}
+        self.tx_superframe = self.rx_superframe = 0
+        self.tx_table = self.rx_table = None
+        self.tx_switch = self.rx_switch = None
+        self.request = None             # (fields, new table, sent at rx superframe)
+        self.swaps = []                 # Log of (role, event, superframe, detail).
+        self.margins = {}
+        self.events = []
+        self._mse = {}
+        self._symbols = 0
+        self._power = deque(maxlen=LOS_WINDOW)
+        self._power_sum = 0.0
+        self._reference = None
+        self._los_history = []
+        self._sync_misses = self._sync_hits = 0
+        self._eoc_half = None
+        self._ib = [None, None, None]
+        self._ib_damaged = False
+        self._buffers = {}
+        self.corrupt_notified = False
+        if side == "R":
+            self.eoc_endpoint.on_update = self._update_registers
+
+    def _update_registers(self, registers):
+        """REQTPU: refresh the SNR margin register (9.5.1, signed 0.5 dB)."""
+        if self.margins:
+            margin = sum(self.margins.values()) / len(self.margins)
+            registers[7] = bytearray([max(-128, min(127, round(2 * margin))) & 0xFF])
+
+    # Transmitter side (gdmt_data.Overhead) -----------------------------------
+    @property
+    def corrupt_crc(self):
+        if self.side == "R":
+            return "REQCOR" in self.eoc_endpoint.latched
+        return self.corrupt_notified
+
+    def indicators(self):
+        return oam.indicator_bytes(self.reported)
+
+    def eoc(self):
+        message = self.eoc_endpoint.next()
+        if self.side == "C" and message is not None and message.opcode and message.protocol:
+            if message.info == oam.NOTCOR:
+                self.corrupt_notified = True
+            elif message.info in (oam.NOTEND, oam.RTN):
+                self.corrupt_notified = False
+        return message.to_bytes() if message else None
+
+    def aoc(self):
+        return self.aoc_tx.next()
+
+    def start_transmit(self, table):
+        self.tx_table = table
+
+    def tx_superframe_start(self):
+        """Apply an acknowledged bit swap at frame 0 of superframe n + 1."""
+        if self.tx_switch and self.tx_superframe % 256 == (self.tx_switch[0] + 1) % 256:
+            self.tx_table = self.tx_switch[1]
+            self.swaps.append(("transmitter", "applied", self.tx_superframe, None))
+            self.tx_switch = None
+        return self.tx_table
+
+    def tx_superframe_done(self):
+        self.tx_superframe += 1
+
+    # Receiver side --------------------------------------------------------------
+    def start_receive(self, config, table):
+        self.config = config
+        self.rx_table = table
+        self.cells = {}
+        for name in ("fast", "interleaved"):
+            buffer = getattr(config, name)
+            streams = [i for i, n in enumerate(buffer.bearers) if n]
+            for i in streams:
+                self.cells[name, i] = atm.Delineator()
+            if buffer.k and buffer.overhead:
+                self._buffers[name] = {"fec": False, "hec": 0, "ocd": False,
+                                       "synced": False, "lcd_run": 0, "clear_run": 0}
+
+    def rx_superframe_start(self):
+        if self.rx_switch and self.rx_superframe % 256 == (self.rx_switch[0] + 1) % 256:
+            self.rx_table = self.rx_switch[1]
+            self.swaps.append(("receiver", "applied", self.rx_superframe, None))
+            self.rx_switch = None
+            self.request = None
+        return self.rx_table
+
+    def observe_symbol(self, points, decided, pilot=None):
+        """Decision errors per tone and received power for LOS (9.3.1.3)."""
+        for k, z in decided.items():
+            e = points[k] - z
+            self._mse[k] = self._mse.get(k, 0.0) + (e.real * e.real + e.imag * e.imag)
+        self._symbols += 1
+        if pilot is not None:
+            power = abs(points[pilot]) ** 2
+        else:
+            power = sum(abs(points[k]) ** 2 for k in decided) / max(1, len(decided))
+        self._power_sum += power
+
+    def sync_symbol(self, score):
+        """End of a received superframe: SEF, LOS, margins and bit swap."""
+        # SEF: two consecutive sync symbols that do (not) correlate (9.3.1.3).
+        if score < SEF_SCORE:
+            self._sync_misses, self._sync_hits = self._sync_misses + 1, 0
+        else:
+            self._sync_hits, self._sync_misses = self._sync_hits + 1, 0
+        if self._sync_misses >= 2:
+            self.defects["sef"] = True
+        elif self._sync_hits >= 2:
+            self.defects["sef"] = False
+        # LOS: 0.1 s average against the first 0.1 s of SHOWTIME, less 6 dB.
+        self._power.append(self._power_sum / max(1, self._symbols))
+        self._power_sum = 0.0
+        if self._reference is None and len(self._power) == LOS_WINDOW:
+            self._reference = sum(self._power) / LOS_WINDOW
+        if self._reference is not None:
+            average = sum(self._power) / len(self._power)
+            self.defects["los"] = average < LOS_DROP * self._reference
+        for name in ("los", "sef"):
+            if self.defects[name]:
+                self._count(self.near, name)
+        self.reported["los"] = self.defects["los"]
+        self.reported["sef"] = self.defects["sef"]
+
+        if self._symbols:
+            mse = {k: v / self._symbols for k, v in self._mse.items()}
+            self.margins = oam.tone_margins(mse, self.rx_table, self.gap_db)
+        self._mse, self._symbols = {}, 0
+        if self.swap and not (self.defects["los"] or self.defects["sef"]):
+            self._maybe_request()
+        self.rx_superframe += 1
+
+    def receive_report(self, report):
+        """One decoded mux frame of one buffer: cells, overhead, anomalies."""
+        name = report.buffer
+        buffer = getattr(self.config, name)
+        offset = 0
+        state = self._buffers.get(name)
+        for i, count in enumerate(buffer.bearers):
+            if count:
+                d = self.cells[name, i]
+                before = d.hec_errors
+                was_sync = d.state == "SYNC"
+                d.push(report.bearer[offset:offset + count])
+                if state is not None:
+                    state["hec"] += d.hec_errors - before
+                    if d.state == "SYNC":
+                        state["synced"] = True
+                    elif was_sync or state["synced"]:
+                        state["ocd"] = True
+            offset += count
+        if state is not None and report.corrected:
+            state["fec"] = True
+        position = report.frame % FRAMES
+        if position == 0 and report.frame and state is not None:
+            self._close_buffer(name, state, report.crc_error)
+        role, lex_role = gdmt_data.roles(self.config, name, position)
+        if report.uncorrectable:
+            self._ib_damaged = True
+            if role == "eoc1":
+                self._eoc_half = None       # Do not act on a damaged EOC message.
+            if role and role.startswith(("eoc", "ib")):
+                role = None if role != "ib2" else role
+        self._overhead(role, report.sync)
+        if lex_role == "aoc":
+            self._aoc(report.lex)
+
+    # Internals ----------------------------------------------------------------
+    @staticmethod
+    def _count(table, key):
+        table[key] = table.get(key, 0) + 1
+
+    def _close_buffer(self, name, state, crc_error):
+        x = "i" if name == "interleaved" else "f"
+        ncd = state["ocd"] or not all(d.state == "SYNC" for (b, _), d in self.cells.items()
+                                      if b == name)
+        status = {f"fec_{x}": state["fec"], f"crc_{x}": bool(crc_error),
+                  f"hec_{x}": state["hec"] > 0, f"ncd_{x}": ncd}
+        for key, present in status.items():
+            if present:
+                self._count(self.near, key)
+        self.reported.update(status)
+        # LCD: OCD in each of 4 consecutive superframes and no SEF (9.3.3.3).
+        if state["ocd"] and state["synced"] and not self.defects["sef"]:
+            state["lcd_run"], state["clear_run"] = state["lcd_run"] + 1, 0
+        else:
+            state["clear_run"], state["lcd_run"] = state["clear_run"] + 1, 0
+        if state["lcd_run"] >= 4:
+            self.defects[f"lcd_{x}"] = True
+        elif state["clear_run"] >= 4:
+            self.defects[f"lcd_{x}"] = False
+        if self.defects[f"lcd_{x}"]:
+            self._count(self.near, f"lcd_{x}")
+        state.update(fec=False, hec=0, ocd=False)
+
+    def _overhead(self, role, byte):
+        if role is None or byte is None:
+            return
+        if role.startswith("ib"):
+            self._ib[int(role[2])] = byte
+            if role == "ib2":
+                if None not in self._ib and not self._ib_damaged:
+                    for name in oam.indicators_from(self._ib):
+                        self._count(self.far, name)
+                self._ib = [None, None, None]
+                self._ib_damaged = False
+        elif role == "eoc0":
+            self._eoc_half = byte
+        elif role == "eoc1" and self._eoc_half is not None:
+            m = oam.Eoc.from_bytes(self._eoc_half, byte)
+            self._eoc_half = None
+            if self.side == "C":
+                self.eoc_endpoint.slot(m)
+            elif m is not None:
+                self.eoc_endpoint.receive(m)
+        elif role == "aoc":
+            self._aoc(byte)
+
+    def _aoc(self, byte):
+        message = self.aoc_rx.push(byte)
+        if message is None:
+            return
+        if message[0] == oam.AOC_UTC:
+            if self.request:
+                self.swaps.append(("receiver", "refused", self.rx_superframe, None))
+                self.request = None
+        elif message[0] == oam.SWAP and len(message) == 3:
+            if self.request and not self.rx_switch:
+                self.rx_switch = (message[2], self.request[1])
+                self.swaps.append(("receiver", "acknowledged", self.rx_superframe, message[2]))
+        else:
+            self._respond(oam.swap_fields(message))
+
+    def _respond(self, fields):
+        """Transmitter side of a bit swap (11.2.7)."""
+        table = oam.apply_swap(self.tx_table, fields, bitloading.Entry)
+        if not self._valid(self.tx_table, table, self.tx_max):
+            self.aoc_tx.send(bytes([oam.AOC_UTC]))
+            self.swaps.append(("transmitter", "refused", self.tx_superframe, fields))
+            return
+        counter = (self.tx_superframe + SWAP_DELAY) % 256
+        self.tx_switch = (counter, table)
+        self.aoc_tx.send(oam.swap_ack(counter))
+        self.swaps.append(("transmitter", "acknowledged", self.tx_superframe, fields))
+
+    def _data_bits(self, table):
+        total = sum(e.bits for e in table)
+        loaded = sum(1 for e in table if e.bits)
+        return total - (bitloading.trellis_overhead(loaded) if self.coded else 0)
+
+    def _valid(self, old, new, limit):
+        if any(e.bits == 1 or e.bits > limit for e in new):
+            return False
+        if any(e.bits and not 97 <= e.gain <= 681 for e in new):     # 0.19 to 1.33.
+            return False
+        return self._data_bits(new) == self._data_bits(old)
+
+    def _maybe_request(self):
+        """Receiver side of a bit swap (11.2.3, 11.2.6)."""
+        if self.rx_switch:
+            return
+        if self.request:
+            if self.rx_superframe - self.request[2] >= SWAP_TIMEOUT:
+                self.aoc_tx.send(self.request[3])
+                self.request = self.request[:2] + (self.rx_superframe, self.request[3])
+                self.swaps.append(("receiver", "resent", self.rx_superframe, None))
+            return
+        plan = self.plan()
+        if plan is None:
+            return
+        fields, table = plan
+        message = oam.swap_request(fields)
+        self.aoc_tx.send(message)
+        self.request = (fields, table, self.rx_superframe, message)
+        self.swaps.append(("receiver", "requested", self.rx_superframe, fields))
+
+    def plan(self):
+        """Move bits off the worst tone onto the tones with most margin."""
+        if not self.margins:
+            return None
+        worst = min(self.margins, key=self.margins.get)
+        deficit = self.target_margin - self.margins[worst]
+        if deficit < SWAP_TRIGGER_DB:
+            return None
+        b = self.rx_table[worst - 1].bits
+        # One request carries six fields: shed at most three bits per swap.
+        remove = min(b, 3, max(1, math.ceil(deficit / 3)))
+        if b - remove == 1:
+            remove = b if b <= 3 else remove - 1
+        fields = [(oam.DECREASE, worst)] * remove
+        table = oam.apply_swap(self.rx_table, fields, bitloading.Entry)
+        need = self._data_bits(self.rx_table) - self._data_bits(table)
+        # A tone can take a bit if its margin stays at the link's present floor:
+        # the target, or the typical tone margin if the whole line runs below it.
+        ordered = sorted(self.margins.values())
+        floor = min(self.target_margin, ordered[len(ordered) // 2]) - 0.5
+        spare = {k: m - floor for k, m in self.margins.items()
+                 if k != worst and 2 <= self.rx_table[k - 1].bits < self.rx_max}
+        added = {}
+        for _ in range(need):
+            if not spare:
+                return None
+            k = max(spare, key=spare.get)
+            if spare[k] < 3:
+                return None
+            fields.append((oam.INCREASE, k))
+            added[k] = added.get(k, 0) + 1
+            spare[k] -= 3
+            if self.rx_table[k - 1].bits + added[k] >= self.rx_max:
+                del spare[k]
+        if len(fields) > 6:
+            return None
+        table = oam.apply_swap(self.rx_table, fields, bitloading.Entry)
+        if not self._valid(self.rx_table, table, self.rx_max):
+            return None
+        return fields, table
+
+    def report(self):
+        out = {"near": dict(self.near), "far": dict(self.far),
+               "defects": dict(self.defects), "swaps": list(self.swaps)}
+        if self.side == "C":
+            out.update(eoc=list(self.eoc_endpoint.results), lpr=self.eoc_endpoint.lpr, gasps=self.eoc_endpoint.gasps,
+                       autonomous=bytes(self.eoc_endpoint.autonomous))
+        else:
+            out.update(latched=sorted(self.eoc_endpoint.latched), executed=list(self.eoc_endpoint.executed),
+                       registers={k: bytes(v) for k, v in self.eoc_endpoint.registers.items()},
+                       autonomous=bytes(self.eoc_endpoint.autonomous))
+        return out
