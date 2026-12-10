@@ -1,11 +1,10 @@
-"""G.992.1 Annex A transceiver training after a G.hs R-ACK2 selection."""
+"""G.992.1 Annex A training signals, detectors and the training-only run."""
 import argparse
 from collections import deque, namedtuple
 from functools import lru_cache
 import math
-import random
 
-from ghs_negotiation import AnnexA
+import dmt
 from ghs_pcm import simulate_negotiation
 
 FS = 2_208_000
@@ -14,7 +13,6 @@ GRID = FS / N
 PILOT_BIN = 64
 C_QUIET = 128
 R_WAIT = 128
-PILOT_TAIL = 512
 C_PILOT1_MAX = 4436
 R_QUIET2_MAX = 8000
 SEGUE = 10
@@ -73,10 +71,8 @@ def c_reverb_bins():
 
 
 def synthesize(bins, scale):
-    # IDFT of conjugate-symmetric bins; apply one uniform scale for the bench.
-    return tuple(scale * sum((z * complex(math.cos(math.tau * k * n / N),
-                                          math.sin(math.tau * k * n / N))).real
-                             for k, z in bins.items()) for n in range(N))
+    """IDFT of conjugate-symmetric bins with one uniform bench scale."""
+    return dmt.synthesize(bins, scale)
 
 
 def cutback_gain(n_pcb):
@@ -218,38 +214,6 @@ class Slicer:
                    for refs, r in zip(self.refs, self.ref)) / self.norm
 
 
-class Channel:
-    def __init__(self, delay, gain, noise, seed):
-        if delay < N:
-            raise ValueError("minimum bench path delay is one block")
-        self.queue = deque([0.0] * delay)
-        self.rng = random.Random(seed)
-        self.gain, self.noise = gain, noise
-
-    def read(self):
-        return [self.queue.popleft() for _ in range(N)]
-
-    def write(self, samples):
-        if self.noise:
-            self.queue.extend(self.gain * x + self.rng.gauss(0, self.noise) for x in samples)
-        else:
-            self.queue.extend(self.gain * x for x in samples)
-
-
-# Training schedules, in symbols from each side's synchronization point (10.4).
-# The ATU-C counts from its R-REVERB1 acquisition timer, the ATU-R from the
-# first symbol of R-REVERB1. C-ECT and R-ECT are vendor-defined: this FDM
-# bench keeps only the pilot in C-ECT and sends nothing in R-ECT.
-CENTRAL_SCHEDULE = ((512, "C-REVERB1", "reverb"), (1024, "C-PILOT2", "pilot"),
-                    (4096, "C-ECT", "pilot"), (4608, "C-REVERB2", "reverb"),
-                    (6144, "C-PILOT3", "pilot"), (6656, "C-REVERB3", "reverb"),
-                    (7680, "C-SEGUE1", "segue"), (7690, "C-RATES1 boundary", None))
-REMOTE_SCHEDULE = ((0, "R-REVERB1", "reverb"), (4096, "R-QUIET3", "quiet"),
-                   (6144, "R-ECT", "quiet"), (6656, "R-REVERB2", "reverb"),
-                   (6656 + R_REVERB2_DURATION, "R-SEGUE1", "segue"),
-                   (6656 + R_REVERB2_DURATION + SEGUE, "R-REVERB3 boundary", None))
-
-
 def train(selection, *, delay=774, reverse_delay=None, gain=1.0,
           reverse_gain=None, noise=0.0):
     """Run transceiver training from QUIET2 to the end of C-/R-SEGUE1.
@@ -259,95 +223,15 @@ def train(selection, *, delay=774, reverse_delay=None, gain=1.0,
     measured upstream acquisition, never on an event from the remote. Each
     side then follows its own schedule and detects the far SEGUE1 from the
     REVERB it has already received. All signals here have no cyclic prefix.
+    Returns the trace in 512-sample symbols and the cut-back measurements.
     """
-    if selection & (AnnexA.R_ACK1 | AnnexA.R_ACK2) != AnnexA.R_ACK2:
-        raise ValueError("only the R-ACK2 pilot sequence is modelled")
-    up = Channel(delay, gain, noise, 15)
-    down = Channel(delay if reverse_delay is None else reverse_delay,
-                   gain if reverse_gain is None else reverse_gain, noise, 72)
-    pilot_rx, reverb_rx, c_reverb_rx = Detector("pilot"), Detector("reverb"), Detector("c-reverb")
-    up_meter, down_meter = ToneMeter(CUTBACK_BINS), ToneMeter(C_BINS[::16])
-    remote_signals = {"reverb": r_reverb(), "segue": r_segue(), "quiet": SILENCE}
-    central_signals = None
-    remote_tx, central_tx = SILENCE, c_pilot()
-    remote_start = reverb_seen = c_reverb_seen = n_pcb = upstream_dbm = None
-    up_slicer = down_slicer = r_segue_seen = c_segue_seen = None
-    remote_step = central_step = 0
-    trace = [(0, "C-QUIET2"), (0, "R-QUIET2"), (C_QUIET, "C-PILOT1")]
-    symbol = 0
-    while (c_segue_seen is None or r_segue_seen is None
-           or remote_step < len(REMOTE_SCHEDULE) or central_step < len(CENTRAL_SCHEDULE)):
-        remote, central = down.read(), up.read()
-
-        # ATU-R: detect C-PILOT1, then follow its own schedule from R-REVERB1.
-        if remote_start is None:
-            if pilot_rx.push(remote):
-                trace.append((symbol, "detected C-PILOT1"))
-                remote_start = symbol + R_WAIT
-            elif symbol >= C_QUIET + R_QUIET2_MAX:
-                raise RuntimeError("R-QUIET2 timed out before C-PILOT1 detection")
-        elif symbol >= remote_start:
-            r_elapsed = symbol - remote_start
-            if remote_step < len(REMOTE_SCHEDULE) and r_elapsed == REMOTE_SCHEDULE[remote_step][0]:
-                _, name, key = REMOTE_SCHEDULE[remote_step]
-                trace.append((symbol, name))
-                remote_tx = SILENCE if key is None else remote_signals[key]
-                remote_step += 1
-            if c_reverb_seen is None:
-                if c_reverb_rx.push(remote):
-                    c_reverb_seen = symbol
-                    trace.append((symbol, "detected C-REVERB1"))
-                elif r_elapsed >= REMOTE_SCHEDULE[1][0]:
-                    raise RuntimeError("ATU-R did not acquire C-REVERB1 during R-REVERB1")
-            elif symbol - c_reverb_seen < 256:
-                down_meter.push(remote)  # Well inside C-REVERB1 at any delay.
-            elif r_elapsed >= REMOTE_SCHEDULE[-3][0] and c_segue_seen is None:
-                # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
-                down_slicer = down_slicer or Slicer(C_BINS[::16], down_meter.mean())
-                if down_slicer.score(remote) < -0.5:
-                    c_segue_seen = symbol
-                    trace.append((symbol, "detected C-SEGUE1"))
-                elif r_elapsed > REMOTE_SCHEDULE[-1][0] + SEGUE_WAIT:
-                    raise RuntimeError("ATU-R did not detect C-SEGUE1")
-
-        # ATU-C: acquire R-REVERB1, measure for cut-back, then follow its schedule.
-        if reverb_seen is None and symbol >= C_QUIET:
-            if reverb_rx.push(central):
-                reverb_seen = symbol
-                trace.append((symbol, "detected R-REVERB1"))
-            elif symbol >= C_QUIET + C_PILOT1_MAX:
-                raise RuntimeError("C-PILOT1 timed out before R-REVERB1 acquisition")
-        elif reverb_seen is not None:
-            elapsed = symbol - reverb_seen
-            if elapsed < CENTRAL_SCHEDULE[0][0]:
-                up_meter.push(central)
-            elif elapsed == CENTRAL_SCHEDULE[0][0]:
-                upstream_dbm = UP_PSD + 10 * math.log10(TONE_HZ) + 10 * math.log10(
-                    sum(up_meter.powers()) / UP_TONE_POWER)
-                n_pcb = power_cutback(upstream_dbm)
-                central_signals = {"reverb": c_reverb(n_pcb), "segue": c_segue(n_pcb),
-                                   "pilot": c_pilot(n_pcb)}
-            if central_step < len(CENTRAL_SCHEDULE) and elapsed == CENTRAL_SCHEDULE[central_step][0]:
-                _, name, key = CENTRAL_SCHEDULE[central_step]
-                trace.append((symbol, f"{name} (nPCB={n_pcb})" if central_step == 0 else name))
-                central_tx = SILENCE if key is None else central_signals[key]
-                central_step += 1
-            if elapsed >= CENTRAL_SCHEDULE[-3][0] and r_segue_seen is None:
-                # From C-REVERB3 on, watch for the R-REVERB2 to R-SEGUE1 reversal.
-                up_slicer = up_slicer or Slicer(CUTBACK_BINS, up_meter.mean())
-                if up_slicer.score(central) < -0.5:
-                    r_segue_seen = symbol
-                    trace.append((symbol, "detected R-SEGUE1"))
-                elif elapsed > CENTRAL_SCHEDULE[-1][0] + SEGUE_WAIT:
-                    raise RuntimeError("ATU-C did not detect R-SEGUE1")
-
-        up.write(remote_tx)
-        down.write(central_tx if symbol >= C_QUIET else SILENCE)
-        symbol += 1
-
-    mean_power = sum(down_meter.powers()) / len(down_meter.refs)
-    downstream_psd = DOWN_PSD + 10 * math.log10(mean_power / DOWN_TONE_POWER)
-    return sorted(trace, key=lambda e: e[0]), Measurements(upstream_dbm, n_pcb, downstream_psd)
+    from gdmt_init import initialize
+    result = initialize(selection, delay=delay, reverse_delay=reverse_delay, gain=gain,
+                        reverse_gain=reverse_gain, noise=noise, until="training")
+    names = {"C-RATES1": "C-RATES1 boundary", "R-REVERB3": "R-REVERB3 boundary"}
+    trace = [(sample // N, names.get(name, name)) for sample, name in result.trace
+             if not name.startswith("aligned")]
+    return trace, result.measurements
 
 
 def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None):

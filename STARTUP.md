@@ -54,7 +54,8 @@ MEDLEY, control the power budget, serialize CRC5 or train a G.dmt link.
 
 Run `python3 gdmt_training.py` to negotiate Annex A, clear G.hs, and run
 G.992.1 transceiver training (§§10.4–10.5) in a separate 2.208 MS/s epoch.
-The R-ACK2 path generates and detects the 276 kHz C-PILOT1, waits 128
+It stops where the cyclic prefix starts; `gdmt_init.py` continues to
+SHOWTIME. The R-ACK2 path generates and detects the 276 kHz C-PILOT1, waits 128
 symbols after detection before sending R-REVERB1, and starts the central's
 512-symbol timer when it acquires the repeating upstream waveform
 (§§10.4.1–2, 10.5.1–2, A.3.4–5).
@@ -90,5 +91,96 @@ gain is therefore a lossless loop, which puts 9.14 dBm on subcarriers 7–18
 and selects the full −52 dBm/Hz cut-back. Bench choices: subcarrier 33 as
 the downstream lower edge, a pilot-only C-ECT, a quiet R-ECT, and a
 1024-symbol R-REVERB2. Receivers assume nominal clocks. The bench does not
-recover loop timing, shorten the last R-QUIET3 symbol for frame alignment,
-or train equalizers.
+recover loop timing or shorten the last R-QUIET3 symbol for frame alignment.
+
+With R-ACK1 (§§10.4.3–4) the ATU-C sends C-PILOT1A, which can last at most
+4000 symbols. It goes to C-QUIET3A on the symbol after it acquires R-REVERB1
+and sends C-REVERB1 512 symbols after acquisition. It then sends C-QUIET5
+instead of C-PILOT3. To select it, run `python3 gdmt_init.py --r-ack1`. The
+remote then offers only R-ACK1 in CLR, while CL always offers both
+sequences.
+
+## Channel analysis and exchange
+
+Run `python3 gdmt_init.py` for the full initialization (§§10.6–10.9). Each
+transceiver is an independent pair of state machines. The transmitter
+emits one DMT symbol at a time. The receiver reads its own sample stream
+and sets its own framing. A small event scheduler interleaves the four
+machines in sample time. The paths carry only waveforms, so neither side
+reads the other's state.
+
+**Symbol alignment.** Before the prefix, each receiver reads 512-sample
+blocks on its own grid. From its REVERB tone mean, M_k = c_k·S_k·e^(−j2πkd/N),
+it takes the far symbol boundary d from the phase slope across adjacent
+tones. Removing that slope gives a one-tap equalizer for each tone. The
+scores of the two blocks around the SEGUE1 reversal place it within about
+a quarter of a block. The boundary then fixes it to the sample. From the
+first prefixed symbol, the receiver reads 544-sample symbols and starts its
+DFT window 16 samples into the prefix. It uses the same rounded boundary
+for framing and equalization. A rounding error therefore leaves only a
+window offset within the prefix, which costs nothing.
+
+**Signalling methods.** C-RATES1 through C-CRC2 (1072 symbols) and R-RATES1
+through R-CRC2 (464 symbols) send one bit per symbol: REVERB for 0 and
+SEGUE for 1. The receiver correlates each window with the REVERB waveform it
+expects. Every later message sends eight bits per symbol, two on each of
+four carriers, with the same bits repeated on backup carriers. Annex A uses
+subcarriers 43 and 91 downstream and 10 and 20 upstream (A.3.8, A.3.9). The
+receiver combines each carrier with its backup in proportion to tone power.
+Messages go least significant bit first. The CRC is c(D) = a(D)·D¹⁶ mod
+(D¹⁶ + D¹² + D⁵ + 1), with the first bit sent as the highest-order term.
+
+**Sequence.** The bench follows Figures 10-5 and 10-6:
+
+| ATU-C | ATU-R |
+| --- | --- |
+| C-RATES1, C-CRC1, C-MSG1, C-CRC2 | R-REVERB3 until C-CRC2, then 20 more symbols |
+| C-MEDLEY (16384) | R-SEGUE2, R-RATES1, R-CRC1, R-MSG1, R-CRC2 |
+| C-REVERB4 until R-CRC-RA2, then 80 more symbols (≤ 6000) | R-MEDLEY (16384), R-REVERB4 (128), R-SEGUE3 |
+| | R-MSG-RA, R-CRC-RA1, R-RATES-RA, R-CRC-RA2 |
+| C-SEGUE2, C-RATES-RA, C-CRC-RA1, C-MSG-RA, C-CRC-RA2 | R-REVERB-RA until C-CRC-RA2, then 64 more symbols |
+| C-REVERB-RA until R-CRC4, then 80 more symbols | R-SEGUE-RA, R-MSG2, R-CRC3, R-RATES2, R-CRC4 |
+| C-SEGUE-RA, C-MSG2, C-CRC3, C-RATES2, C-CRC4, C-B&G, C-CRC5 | R-REVERB5 until C-CRC5, then 64 more symbols |
+| C-REVERB5 until R-CRC5 | R-SEGUE4, R-B&G (510), R-CRC5 |
+| C-SEGUE3, C-SHOWTIME | R-REVERB6 until all ten C-SEGUE3 symbols, then R-SEGUE5, R-SHOWTIME |
+
+The MEDLEY data continues the PRD or PRU stream from symbol to symbol. Each
+receiver knows the sequence. It uses the first 512 MEDLEY symbols to
+estimate the gain and noise on every tone. From those it gets SNR, total
+received power and loop attenuation: 12.5 dBm upstream and 20.3 − 2·nPCB dBm
+downstream, less the received power (A.3.2, A.3.3). Bmax counts the bits
+the SNR supports at a 9.8 dB gap plus the required margin. A tone carries
+either no bits or 2 to Nmax bits (§7.9.1).
+
+**Rates.** The ATU-C offers four C-RATES1 options. Each carries AS0
+downstream and LS0 upstream in the interleaved buffer with S = 1. R-RATES-RA
+names the fastest option that the measured downstream Bmax supports.
+C-RATES-RA then offers 100%, 87.5%, 75% and 50% of both Bmax values. RS
+parity drops when it would take more than a quarter of a small symbol.
+R-RATES2 picks the downstream option and C-RATES2 adds the upstream one. The
+B&G tables carry exactly the selected bit counts: start from the full
+allocation and remove bits from the tones with the least SNR to spare. The
+downstream pilot entry is b = 0 and g = gsync. Each receiver checks the
+table it gets against the agreed rate and its constellation limits.
+
+**Resets.** A CRC or syntax error, a timeout in a REVERB wait, or a failed
+rate selection sends the transceiver to C-SILENT1 or R-SILENT0 (§10.1.4). It
+then goes silent and the far end times out. Tests inject single-bit faults
+with `Profile(faults={"R-B&G"})`. The simulation ends when both ends are in
+SHOWTIME or have reset.
+
+Bench choices and limits:
+
+- Upstream signals use the 2.208 MS/s grid with a 32-sample prefix. This
+  equals the 64-point IDFT with a 4-sample prefix followed by ideal
+  interpolation.
+- Noise is white and given in digital units. Upstream tones are about
+  21 dB smaller in those units, so the same `--noise` costs upstream SNR
+  roughly 19 dB more than downstream.
+- The bench has no trellis coding, dual latency, S = 1/2 or fine gain
+  adjustment. After C-SEGUE3, the C-SHOWTIME and R-SHOWTIME placeholders
+  send the sync-symbol pattern until the data path exists.
+- The text of G.992.1 (06/99) has two inconsistencies. A.2.3 starts the
+  upstream prefix at "C-REVERB3", but the bench follows §10.7.2 and starts
+  it at R-REVERB3. Table 10-9 puts NTR at R-MSG1 bit 11, while §10.7.6.5
+  says bit 4. The bench sends 0 in both positions.

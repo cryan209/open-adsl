@@ -30,6 +30,14 @@ document.
 | Capabilities and mode negotiation in `ghs_negotiation.py` | §§7 and 9, Transactions C and A (§10.1), Corrigendum 1 Table 11-1, and G.992.1 §§10.2–10.3 |
 | PCM session cleardown in `ghs_pcm.py` | §11.3 and Figure 18 |
 
+| Implementation area | G.992.1 (1999) reference |
+| --- | --- |
+| 512-point IDFT, cyclic prefix in `dmt.py` | §§7.11.2, 7.12, A.2.1, A.2.3 |
+| Training signals and detectors in `gdmt_training.py` | §§10.4–10.5, A.3.1, A.3.4–A.3.7, Table A.1 |
+| Channel analysis and exchange messages in `gdmt_messages.py` | §§10.6–10.9, Tables 10-5 to 10-19, A.3.8–A.3.9 |
+| Initialization to SHOWTIME in `gdmt_init.py` | §§10.1.4, 10.4–10.9, Figures 10-5 and 10-6, A.3.2–A.3.3 |
+| Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
+
 ## Related DSL recommendations
 
 | Edition | Subject | Official file |

@@ -99,8 +99,9 @@ class TrainingTests(unittest.TestCase):
             self.assertFalse(d.push(x), f"false lock in block {i}")
 
     def test_wrong_training_profile_is_rejected(self):
-        with self.assertRaisesRegex(ValueError, "R-ACK2"):
-            train(AnnexA.R_ACK1 | AnnexA.ATM)
+        for selection in (AnnexA.ATM, AnnexA.R_ACK1 | AnnexA.R_ACK2 | AnnexA.ATM):
+            with self.assertRaisesRegex(ValueError, "R-ACK1 and R-ACK2"):
+                train(selection)
 
     def test_negotiation_hands_off_to_training_with_asymmetric_path(self):
         log, m = run(8534, gain=-0.27, noise=0.05,

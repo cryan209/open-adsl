@@ -1,0 +1,1089 @@
+"""G.992.1 Annex A initialization from G.hs cleardown to SHOWTIME (§§10.4-10.9).
+
+The ATU-C and ATU-R are independent state machines joined only by sampled
+waveforms. Each has a transmitter that emits one DMT symbol at a time and a
+receiver that consumes its own input stream at its own framing: 512-sample
+blocks before the cyclic prefix, then prefixed 544-sample symbols aligned to
+the far transmitter's symbol boundary, which it recovers from the REVERB
+phase slope and the SEGUE1 reversal. Neither side reads the other's state.
+"""
+import argparse
+import cmath
+from dataclasses import dataclass, field
+from functools import lru_cache
+import math
+import random
+
+import bitloading
+from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
+from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
+                           R_MSG1, R_MSG2, R_MSG_CARRIERS, R_MSG_RA, Latency, MessageError,
+                           NO_SELECTION, RateOption, bits_of, bits_to_bytes, bytes_to_bits,
+                           check_crc, decode_c_rates, decode_r_rates1, encode_c_rates,
+                           encode_r_rates1, half_db, parse_pattern, prefixed, select_pattern,
+                           value_of, with_crc)
+from gdmt_training import (C_BINS, C_PILOT1_MAX, C_QUIET, CUTBACK_BINS, FS, R_QUIET2_MAX,
+                           R_REVERB2_DURATION, R_WAIT, DOWN_PSD, DOWN_TONE_POWER, PILOT_BIN,
+                           PILOT_LEVEL, R_BINS, SEGUE, SEGUE_WAIT, SILENCE, TONE_HZ, UP_PSD,
+                           UP_TONE_POWER, Detector, Measurements, c_pilot, c_reverb,
+                           c_reverb_bins, c_segue, cutback_gain, power_cutback, prd, pru,
+                           qam4_bins, r_reverb, r_reverb_bins, r_segue)
+from ghs_negotiation import AnnexA
+
+C_PILOT1A_MAX = 4000         # 10.4.3
+MEDLEY = 16384               # 10.6.6, 10.7.8
+R_REVERB3_MAX = 4000         # 10.7.2
+C_REVERB4_MAX = 6000         # 10.8.1
+REVERB_WAIT_MAX = 4000       # C-REVERB-RA, C-REVERB5, R-REVERB-RA/5/6
+SHOWTIME_WATCH = 4000        # Bench limit on R-SEGUE5 after C-SEGUE3.
+MEDLEY_WINDOW = 512          # Bench: MEDLEY symbols each receiver averages.
+IN_BAND_SNR = 10.0           # Bench: unloaded tones above this keep unity gain.
+UP_MAX_POWER = 12.5          # A.3.2, dBm
+DOWN_MAX_POWER = 20.3        # A.3.3, dBm before power cut-back
+QUIET_CP = (0.0,) * SYMBOL
+
+C_SCHEDULE = ((512, "C-REVERB1", "reverb"), (1024, "C-PILOT2", "pilot"),
+              (4096, "C-ECT", "pilot"), (4608, "C-REVERB2", "reverb"),
+              (6144, "C-PILOT3", "pilot"), (6656, "C-REVERB3", "reverb"),
+              (7680, "C-SEGUE1", "segue"), (7690, None, None))
+R_SCHEDULE = ((0, "R-REVERB1", "reverb"), (4096, "R-QUIET3", "quiet"),
+              (6144, "R-ECT", "quiet"), (6656, "R-REVERB2", "reverb"),
+              (6656 + R_REVERB2_DURATION, "R-SEGUE1", "segue"),
+              (6656 + R_REVERB2_DURATION + SEGUE, None, None))
+
+
+class InitReset(RuntimeError):
+    """Initialization fell back to C-SILENT1 or R-SILENT0 (10.1.4)."""
+
+
+# --- Bench configuration -----------------------------------------------------
+
+def option(as0, ls0, down=Latency(rsi=16, depth=32), up=Latency(rsi=8, depth=8)):
+    """A single-latency option: AS0 downstream and LS0 upstream, interleaved."""
+    bi = [0] * 10
+    bi[0], bi[7] = as0, ls0
+    return RateOption(bi=tuple(bi), down=down, up=up)
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Bench policy for the choices G.992.1 leaves to each transceiver."""
+    c_rates1: tuple = (option(192, 24), option(128, 16), option(64, 8), option(32, 4))
+    down_margin: int = 6          # C-MSG1 / C-MSG-RA bits 47-44.
+    up_margin: int = 6            # ATU-C's own upstream target.
+    min_margin: int = 0           # C-MSG-RA steady-state minimum.
+    max_margin: int = 31          # C-MSG-RA maximum.
+    n_down_max: int = 15          # C-MSG1 bits 3-0.
+    n_up_max: int = 15            # R-MSG1 bits 3-0.
+    framing: int = 3              # Reduced overhead, merged fast and sync bytes.
+    ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
+    faults: frozenset = frozenset()   # Message names whose first bit is flipped.
+
+
+# --- Prefixed signals --------------------------------------------------------
+
+def _scale_down(n_pcb):
+    return PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb)
+
+
+@lru_cache(maxsize=None)
+def down_signal(kind, n_pcb):
+    return with_prefix({"reverb": c_reverb, "segue": c_segue}[kind](n_pcb))
+
+
+@lru_cache(maxsize=None)
+def up_signal(kind):
+    return with_prefix({"reverb": r_reverb, "segue": r_segue}[kind]())
+
+
+@lru_cache(maxsize=None)
+def _prd_period():
+    return prd()[:511]
+
+
+@lru_cache(maxsize=None)
+def _pru_period():
+    return pru()[:63]
+
+
+@lru_cache(maxsize=1024)
+def medley_bins(direction, index):
+    """10.6.6 / 10.7.8: the PRD or PRU stream continues across symbols."""
+    if direction == "down":
+        period, width, bins = _prd_period(), N, C_BINS
+    else:
+        period, width, bins = _pru_period(), 64, R_BINS
+    start = width * index % len(period)
+    bits = [period[(start + i) % len(period)] for i in range(width)]
+    out = qam4_bins(bits, bins)
+    if direction == "down":
+        out[PILOT_BIN] = complex(1, 1)
+    return out
+
+
+@lru_cache(maxsize=None)
+def c_medley(index, n_pcb):
+    return with_prefix(synthesize(medley_bins("down", index % 511), _scale_down(n_pcb)))
+
+
+@lru_cache(maxsize=None)
+def r_medley(index):
+    return with_prefix(synthesize(medley_bins("up", index % 63), 1 / 64))
+
+
+def byte_bins(value, carriers):
+    """10.8.9: two bits per carrier, LSBs on n1 and n2, Table 7-13 labelling."""
+    bins = {}
+    for i in range(4):
+        x, y = (value >> 2 * i) & 1, (value >> 2 * i + 1) & 1
+        for base in carriers:
+            bins[base + i] = complex(1 - 2 * x, 1 - 2 * y)
+    return bins
+
+
+@lru_cache(maxsize=None)
+def c_byte(value, n_pcb):
+    bins = byte_bins(value, C_MSG_CARRIERS)
+    bins[PILOT_BIN] = complex(1, 1)
+    return with_prefix(synthesize(bins, _scale_down(n_pcb)))
+
+
+@lru_cache(maxsize=None)
+def r_byte(value):
+    return with_prefix(synthesize(byte_bins(value, R_MSG_CARRIERS), 1 / 64))
+
+
+# --- Waveform path -----------------------------------------------------------
+
+class Link:
+    """One direction of the loop: integer delay, flat gain and white noise.
+
+    Noise is drawn only for samples a receiver reads; skipped samples are
+    never observed, so the statistics of what is observed are unchanged.
+    """
+    def __init__(self, delay, gain, noise, seed):
+        if delay < 0:
+            raise ValueError("negative path delay")
+        self.buf = [0.0] * delay
+        self.pos = 0
+        self.rng = random.Random(seed)
+        self.gain, self.noise = gain, noise
+
+    def write(self, samples):
+        self.buf.extend(samples)
+
+    def _take(self, n):
+        if self.pos + n > len(self.buf):
+            raise RuntimeError("receiver overtook the transmitter")
+        out = self.buf[self.pos:self.pos + n]
+        self.pos += n
+        if self.pos > 1 << 20:
+            del self.buf[:self.pos]
+            self.pos = 0
+        return out
+
+    def read(self, n):
+        g, sigma, gauss = self.gain, self.noise, self.rng.gauss
+        if sigma:
+            return [g * x + gauss(0, sigma) for x in self._take(n)]
+        return [g * x for x in self._take(n)]
+
+    def skip(self, n):
+        self._take(n)
+
+
+# --- Receiver helpers --------------------------------------------------------
+
+class Equalizer:
+    """Frequency-domain equalizer and symbol timing from a REVERB tone mean.
+
+    On the unprefixed block grid the far REVERB reads M_k = c_k S_k e^{-j2πkd/N},
+    where d is the far symbol boundary within the block. The phase slope of
+    M_k/S_k across adjacent tones gives d; removing it leaves c_k.
+    """
+    def __init__(self, mean, sent, bins):
+        q = {k: mean[k] / sent[k] for k in bins}
+        lag = sum(q[k + 1] * q[k].conjugate() for k in bins if k + 1 in q)
+        self.boundary = round(-cmath.phase(lag) * N / (2 * math.pi)) % N
+        self.gain = {k: q[k] * rotation(k, self.boundary) for k in bins}
+        self.sent = sent
+        # The prefixed window starts WINDOW samples into a 544-sample symbol.
+        self.inverse = {k: 1 / (g * rotation(k, WINDOW - CP)) for k, g in self.gain.items()}
+        ref = {k: self.gain[k] * sent[k] * rotation(k, WINDOW - CP)
+               for k in bins if k != PILOT_BIN}
+        self.template = synthesize(ref, 1.0)
+        self.energy = sum(x * x for x in self.template)
+
+    def edge(self, block, before, after):
+        """Absolute sample of a SEGUE1 reversal first seen in `block`.
+
+        A block with REVERB on a fraction f of its samples scores about
+        2f - 1, so the two scores place the edge to within a fraction of a
+        block. The edge itself lies on the recovered symbol boundary.
+        """
+        estimate = (block - 1) * N + N * ((before + 1) + (after + 1)) / 2
+        return self.boundary + N * round((estimate - self.boundary) / N)
+
+    def score(self, symbol):
+        """+1 for prefixed REVERB, -1 for SEGUE, near 0 otherwise."""
+        window = symbol[WINDOW:WINDOW + N]
+        return sum(x * y for x, y in zip(window, self.template)) / self.energy
+
+    def equalize(self, symbol, bins):
+        coefficients = spectrum(symbol[WINDOW:WINDOW + N])
+        return {k: coefficients[k] * self.inverse[k] for k in bins}
+
+    def byte(self, symbol, carriers):
+        """Maximum-ratio combine each carrier with its backup, then slice."""
+        bins = [base + i for base in carriers for i in range(4)]
+        z = self.equalize(symbol, bins)
+        value = 0
+        for i in range(4):
+            weights = [abs(self.gain[base + i]) ** 2 for base in carriers]
+            v = sum(w * z[base + i] for w, base in zip(weights, carriers)) / sum(weights)
+            value |= (v.real < 0) << 2 * i | (v.imag < 0) << 2 * i + 1
+        return value
+
+
+def block_score(coefficients, reference):
+    """Projection of a block onto the received REVERB tone vector."""
+    norm = sum(abs(r) ** 2 for r in reference.values())
+    return sum((coefficients[k] * r.conjugate()).real for k, r in reference.items()) / norm
+
+
+class MedleyMeter:
+    """Per-tone channel and noise estimate from known MEDLEY symbols."""
+    def __init__(self, direction, bins):
+        self.direction, self.bins = direction, tuple(bins)
+        self.sum = dict.fromkeys(self.bins, 0j)
+        self.square = dict.fromkeys(self.bins, 0.0)
+        self.count = 0
+
+    def push(self, equalizer, symbol, index):
+        sent = medley_bins(self.direction, index)
+        coefficients = spectrum(symbol[WINDOW:WINDOW + N])
+        for k in self.bins:
+            x = sent.get(k)
+            if x is None:
+                x = complex(1, 1)  # Untransmitted tones: measure noise alone.
+            z = coefficients[k] / (x * rotation(k, WINDOW - CP))
+            self.sum[k] += z
+            self.square[k] += abs(z) ** 2
+        self.count += 1
+
+    def result(self):
+        """SNR in dB (None where nothing was received) and total power."""
+        snr, power = {}, 0.0
+        for k in self.bins:
+            mean = self.sum[k] / self.count
+            signal = abs(mean) ** 2
+            noise = max(self.square[k] / self.count - signal, 1e-30)
+            snr[k] = 10 * math.log10(signal / noise) if signal else None
+            power += signal  # |X|^2 = 2, so tone power |mean X|^2/2 = |mean|^2.
+        return snr, power
+
+
+def dbm(power, psd, tone_power):
+    return psd + 10 * math.log10(TONE_HZ) + 10 * math.log10(power / tone_power)
+
+
+def best_option(options, direction, bmax):
+    """Number of the highest-rate option this direction can carry, or None."""
+    fits = [i for i, o in enumerate(options, 1) if o.bits(direction) <= bmax]
+    return max(fits, key=lambda i: (options[i - 1].kbps(direction), -i), default=None)
+
+
+def flipped(bits, name, faults, at=0):
+    """Bench fault injection: corrupt one message bit after its CRC is formed."""
+    bits = list(bits)
+    if name in faults:
+        bits[at] ^= 1
+    return bits
+
+
+# --- Transceivers ------------------------------------------------------------
+
+class Endpoint:
+    side = ""
+
+    def __init__(self, profile, link_in, link_out, trace):
+        self.profile = profile
+        self.link_in, self.link_out = link_in, link_out
+        self.trace = trace
+        self.rx_pos = self.tx_time = 0
+        self.final = self.reason = None
+        self.done = False
+        self.cp_tx = False
+        self.far_segue1 = None
+        self.rates = {}
+
+    def log(self, time, text):
+        self.trace.append((time, text))
+
+    def reset(self, reason):
+        if self.final is None:
+            silent = "C-SILENT1" if self.side == "C" else "R-SILENT0"
+            self.final, self.reason, self.done = silent, reason, True
+            self.log(max(self.rx_pos, self.tx_time), f"{silent}: {reason}")
+
+    def read_symbols(self, count):
+        out = []
+        for _ in range(count):
+            out.append((yield ("read", SYMBOL)))
+        return out
+
+    def watch_segue(self, equalizer, name, limit=None):
+        """Wait, symbol by symbol, for the first SEGUE of a 10-symbol segment."""
+        waited = 0
+        while True:
+            start = self.rx_pos
+            symbol = yield ("read", SYMBOL)
+            if equalizer.score(symbol) < -0.5:
+                self.log(start, f"detected {name}")
+                return start
+            waited += 1
+            if limit is not None and waited > limit:
+                self.reset(f"did not detect {name}")
+                return None
+
+    def bits_1(self, equalizer, symbols):
+        return [int(equalizer.score(s) < 0) for s in symbols]
+
+    def bytes_8(self, equalizer, symbols, carriers):
+        return [bit for s in symbols for bit in bits_of(equalizer.byte(s, carriers), 8)]
+
+
+class Central(Endpoint):
+    side = "C"
+
+    def __init__(self, selection, *args):
+        super().__init__(*args)
+        self.ack1 = bool(selection & AnnexA.R_ACK1)
+        self.sync = self.n_pcb = self.upstream_dbm = None
+        self.eq = None
+        self.r_rates1 = self.r_msg1 = None
+        self.snr_up = self.power_up = None
+        self.r_ra = self.r_segue_ra = self.r_msg2 = self.r_bg = None
+        self.c_rates_ra = None
+
+    # ATU-C transmitter -------------------------------------------------------
+    def transmit(self):
+        for i in range(C_QUIET):
+            yield SILENCE, "C-QUIET2" if i == 0 else None
+        pilot = c_pilot()
+        name = "C-PILOT1A" if self.ack1 else "C-PILOT1"
+        first = True
+        while self.sync is None:
+            yield pilot, name if first else None
+            first = False
+        # Symbols from here are counted from the R-REVERB1 acquisition timer.
+        for elapsed in range(self.tx_time // N - self.sync, C_SCHEDULE[0][0]):
+            if self.ack1:
+                yield SILENCE, "C-QUIET3A" if elapsed == 1 else None
+            else:
+                yield pilot, None
+        for (start, name, kind), (end, _, _) in zip(C_SCHEDULE, C_SCHEDULE[1:]):
+            if name == "C-PILOT3" and self.ack1:
+                name, kind = "C-QUIET5", "quiet"
+            signal = {"reverb": c_reverb(self.n_pcb), "segue": c_segue(self.n_pcb),
+                      "pilot": c_pilot(self.n_pcb), "quiet": SILENCE}[kind]
+            if name == "C-REVERB1":
+                name = f"C-REVERB1 (nPCB={self.n_pcb})"
+            for i in range(start, end):
+                yield signal, name if i == start else None
+
+        # Channel analysis (10.6), the first prefixed signals.
+        self.cp_tx = True
+        reverb, segue = down_signal("reverb", self.n_pcb), down_signal("segue", self.n_pcb)
+        p = self.profile
+        msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.framing,
+                             psd=7 - self.n_pcb, max_bits=p.n_down_max)
+        bits = (flipped(prefixed(encode_c_rates(p.c_rates1)), "C-RATES1", p.faults, 32)
+                + flipped(with_crc(msg1), "C-MSG1", p.faults))
+        labels = {0: "C-RATES1", 992: "C-CRC1", 1008: "C-MSG1", 1056: "C-CRC2"}
+        for i, bit in enumerate(bits):
+            yield segue if bit else reverb, labels.get(i)
+        for i in range(MEDLEY):
+            yield c_medley(i, self.n_pcb), "C-MEDLEY" if i == 0 else None
+
+        # Exchange (10.8).
+        n = 0
+        while self.r_ra is None:
+            if self.final:
+                return
+            if n >= C_REVERB4_MAX:
+                self.reset("C-REVERB4 timed out before R-CRC-RA2")
+                return
+            yield reverb, "C-REVERB4" if n == 0 else None
+            n += 1
+        for _ in range(80):
+            yield reverb, None
+        for i in range(SEGUE):
+            yield segue, "C-SEGUE2" if i == 0 else None
+        self.c_rates_ra = self.rate_adaptive_options()
+        rates_ra = with_crc(bytes_to_bits(encode_c_rates(self.c_rates_ra, extended=True)))
+        msg_ra = with_crc(C_MSG_RA.encode(margin=p.down_margin, min_margin=p.min_margin,
+                                          max_margin=p.max_margin))
+        yield from self.send_bytes(
+            flipped(rates_ra, "C-RATES-RA", p.faults) + flipped(msg_ra, "C-MSG-RA", p.faults),
+            {0: "C-RATES-RA", 120: "C-CRC-RA1", 122: "C-MSG-RA", 128: "C-CRC-RA2"})
+
+        n = 0
+        while self.r_msg2 is None:
+            if self.final:
+                return
+            if self.r_segue_ra is None and n >= REVERB_WAIT_MAX:
+                self.reset("C-REVERB-RA timed out before R-SEGUE-RA")
+                return
+            yield reverb, "C-REVERB-RA" if n == 0 else None
+            n += 1
+        for _ in range(80):
+            yield reverb, None
+        for i in range(SEGUE):
+            yield segue, "C-SEGUE-RA" if i == 0 else None
+
+        down = self.r_msg2["option"]
+        bmax = bitloading.capacity(self.snr_up, margin_db=p.up_margin,
+                                   max_bits=self.r_msg1["max_bits"])
+        up = best_option(self.c_rates_ra, "up", bmax)
+        pattern = select_pattern(down, up) if up else FAIL
+        margin = 0
+        if up:
+            up_bits = self.c_rates_ra[up - 1].bits("up")
+            margin = round(bitloading.margin_for(self.snr_up, up_bits,
+                                                 max_bits=self.r_msg1["max_bits"]))
+        attenuation = UP_MAX_POWER - dbm(self.power_up, UP_PSD, UP_TONE_POWER)
+        msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
+                             bmax=min(511, bmax))
+        self.rates.update(up_bmax=bmax, up_attenuation=attenuation, up_margin=margin)
+        bits = (flipped(with_crc(msg2), "C-MSG2", p.faults)
+                + flipped(with_crc(bits_of(pattern, 8)), "C-RATES2", p.faults))
+        labels = {0: "C-MSG2", 4: "C-CRC3", 6: "C-RATES2", 7: "C-CRC4"}
+        if up:
+            self.rates.update(down_option=down, up_option=up,
+                              down_kbps=self.c_rates_ra[down - 1].kbps("down"),
+                              up_kbps=self.c_rates_ra[up - 1].kbps("up"))
+            self.up_table = bitloading.fit(
+                "c", self.snr_up, up_bits, margin_db=p.up_margin,
+                max_bits=self.r_msg1["max_bits"],
+                keep=[k for k, s in self.snr_up.items() if s is not None and s > IN_BAND_SNR])
+            bg = with_crc(bytes_to_bits(bitloading.encode("c", self.up_table)))
+            bits += flipped(bg, "C-B&G", p.faults)
+            labels.update({9: "C-B&G", 71: "C-CRC5"})
+        yield from self.send_bytes(bits, labels)
+        if not up:
+            self.reset("no upstream option in C-RATES-RA can be implemented")
+            return
+
+        n = 0
+        while self.r_bg is None:
+            if self.final:
+                return
+            if n >= REVERB_WAIT_MAX:
+                self.reset("C-REVERB5 timed out before R-B&G")
+                return
+            yield reverb, "C-REVERB5" if n == 0 else None
+            n += 1
+        for i in range(SEGUE):
+            yield segue, "C-SEGUE3" if i == 0 else None
+        self.final = "C-SHOWTIME"
+        first = True
+        while True:  # Bench placeholder until the data path exists: sync symbols.
+            yield reverb, "C-SHOWTIME" if first else None
+            first = False
+
+    def send_bytes(self, bits, labels):
+        for i in range(0, len(bits), 8):
+            yield c_byte(value_of(bits[i:i + 8]), self.n_pcb), labels.get(i // 8)
+
+    def rate_adaptive_options(self):
+        """Bench C-RATES-RA policy: fractions of both measured Bmax values.
+
+        Each direction keeps the C-RATES1 parity unless that would take more
+        than a quarter of a small symbol, and keeps K + R <= 255 for S = 1.
+        """
+        template = self.profile.c_rates1[0]
+        bmax_up = bitloading.capacity(self.snr_up, margin_db=self.profile.up_margin,
+                                      max_bits=self.r_msg1["max_bits"])
+
+        def size(bmax, fraction, latency):
+            total = int(fraction * bmax / 8)            # Bytes per DMT symbol.
+            rsi = min(latency.rsi, 2 * (total // 8))    # RS parity stays even.
+            payload = max(1, min(254 - rsi, total - 1 - rsi))
+            return payload, Latency(latency.rsf, rsi, latency.s, latency.depth)
+
+        out = []
+        for fraction in self.profile.ra_fractions:
+            as0, down = size(self.r_ra["bmax"], fraction, template.down)
+            ls0, up = size(bmax_up, fraction, template.up)
+            out.append(option(as0, ls0, down, up))
+        return tuple(out)
+
+    # ATU-C receiver ----------------------------------------------------------
+    def receive(self):
+        yield ("skip", C_QUIET * N)
+        detector = Detector("reverb")
+        limit = C_PILOT1A_MAX if self.ack1 else C_PILOT1_MAX
+        while True:
+            block = self.rx_pos // N
+            if detector.push((yield ("read", N))):
+                self.sync = block
+                self.log(block * N, "detected R-REVERB1")
+                break
+            if block >= C_QUIET + limit:
+                self.reset("C-PILOT1 timed out before R-REVERB1 acquisition")
+                return
+
+        # 512-symbol timer: measure R-REVERB1 for cut-back and timing.
+        sums = [0j] * 32
+        for _ in range(C_SCHEDULE[0][0] - 1):
+            coefficients = spectrum((yield ("read", N)))
+            for k in range(1, 32):
+                sums[k] += coefficients[k]
+        mean = {k: sums[k] / (C_SCHEDULE[0][0] - 1) for k in range(1, 32)}
+        power = sum(abs(mean[k]) ** 2 / 2 for k in CUTBACK_BINS)
+        self.upstream_dbm = dbm(power, UP_PSD, UP_TONE_POWER)
+        self.n_pcb = power_cutback(self.upstream_dbm)
+        self.eq = Equalizer(mean, r_reverb_bins(), R_BINS)
+
+        # From C-REVERB3 on, watch for the R-REVERB2 to R-SEGUE1 reversal.
+        yield ("skip", (self.sync + C_SCHEDULE[-3][0]) * N - self.rx_pos)
+        reference = {k: mean[k] for k in CUTBACK_BINS}
+        before = 1.0
+        while True:
+            block = self.rx_pos // N
+            score = block_score(spectrum((yield ("read", N))), reference)
+            if score < -0.5:
+                self.far_segue1 = block
+                self.log(block * N, "detected R-SEGUE1")
+                break
+            if block - self.sync > C_SCHEDULE[-1][0] + SEGUE_WAIT:
+                self.reset("ATU-C did not detect R-SEGUE1")
+                return
+            before = score
+        edge = self.eq.edge(block, before, score)
+        yield ("skip", edge + SEGUE * N - self.rx_pos)
+        self.log(self.rx_pos, "aligned to R-REVERB3 cyclic prefix")
+
+        # R-REVERB3 (indefinite), then R-SEGUE2 and the 1-bit messages.
+        eq = self.eq
+        if (yield from self.watch_segue(eq, "R-SEGUE2")) is None:
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bits_1(eq, (yield from self.read_symbols(464)))
+        try:
+            if bits_to_bytes(bits[:32]) != PREFIX:
+                raise MessageError("R-RATES1 prefix error")
+            self.r_rates1 = decode_r_rates1(bits_to_bytes(check_crc(bits[32:400], "R-CRC1")))
+            self.r_msg1 = R_MSG1.decode(check_crc(bits[400:], "R-CRC2"), "R-MSG1")
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        self.log(self.rx_pos, f"received R-RATES1/R-MSG1 (Nupmax={self.r_msg1['max_bits']})")
+
+        # R-MEDLEY: estimate upstream SNR on the first MEDLEY_WINDOW symbols.
+        meter = MedleyMeter("up", range(1, 32))
+        for i in range(MEDLEY_WINDOW):
+            meter.push(eq, (yield ("read", SYMBOL)), i)
+        self.snr_up, self.power_up = meter.result()
+        yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
+
+        # R-REVERB4, R-SEGUE3, R-MSG-RA .. R-CRC-RA2.
+        if (yield from self.watch_segue(eq, "R-SEGUE3")) is None:
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(15)), R_MSG_CARRIERS)
+        try:
+            ra = R_MSG_RA.decode(check_crc(bits[:96], "R-CRC-RA1"), "R-MSG-RA")
+            ra["option"] = parse_pattern(value_of(check_crc(bits[96:], "R-CRC-RA2")),
+                                         allow_none=True)
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        self.r_ra = ra
+        self.log(self.rx_pos, f"received R-MSG-RA (Bmax={ra['bmax']}) / R-RATES-RA ({ra['option']})")
+
+        start = yield from self.watch_segue(eq, "R-SEGUE-RA")
+        if start is None:
+            return
+        self.r_segue_ra = start
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), R_MSG_CARRIERS)
+        try:
+            msg2 = R_MSG2.decode(check_crc(bits[:48], "R-CRC3"), "R-MSG2")
+            msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "R-CRC4")))
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        if msg2["option"] is None:
+            self.reset("R-RATES2 reports that all options fail")
+            return
+        self.r_msg2 = msg2
+        self.log(self.rx_pos, f"received R-MSG2 / R-RATES2 (option {msg2['option']})")
+
+        if (yield from self.watch_segue(eq, "R-SEGUE4")) is None:
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(512)), R_MSG_CARRIERS)
+        try:
+            table = bitloading.decode("r", bits_to_bytes(check_crc(bits, "R-CRC5")))
+            self.check_down_table(table)
+        except (MessageError, ValueError) as exc:
+            self.reset(str(exc))
+            return
+        self.down_table = table
+        self.r_bg = self.rx_pos
+        self.log(self.rx_pos, "received R-B&G")
+
+        found = yield from self.watch_segue(eq, "R-SEGUE5", SHOWTIME_WATCH)
+        self.done = True
+
+    def check_down_table(self, table):
+        loaded = [e for e in table if e.bits]
+        target = self.c_rates_ra[self.r_msg2["option"] - 1].bits("down")
+        if sum(e.bits for e in table) != target:
+            raise MessageError("R-B&G does not carry the selected downstream rate")
+        if any(e.bits == 1 or e.bits > self.profile.n_down_max for e in table):
+            raise MessageError("R-B&G exceeds the downstream constellation limits")
+        gsync = round(sum(e.gain for e in loaded) / len(loaded))
+        if table[PILOT_BIN - 1] != bitloading.Entry(0, gsync):
+            raise MessageError("R-B&G pilot entry must be b=0, g=gsync")
+
+
+class Remote(Endpoint):
+    side = "R"
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.start = self.c_reverb_seen = self.eq = None
+        self.downstream_psd = None
+        self.c_rates1 = self.c_msg1 = None
+        self.snr_down = self.power_down = None
+        self.c_ra = self.c_msg_ra = self.c_rates_ra = None
+        self.c_msg2 = self.c_bg = self.c_segue3 = None
+        self.fail = None
+
+    # ATU-R transmitter -------------------------------------------------------
+    def transmit(self):
+        first = True
+        while self.start is None or self.tx_time // N < self.start:
+            yield SILENCE, "R-QUIET2" if first else None
+            first = False
+        for (start, name, kind), (end, _, _) in zip(R_SCHEDULE, R_SCHEDULE[1:]):
+            signal = {"reverb": r_reverb(), "segue": r_segue(), "quiet": SILENCE}[kind]
+            for i in range(start, end):
+                yield signal, name if i == start else None
+
+        self.cp_tx = True
+        reverb, segue = up_signal("reverb"), up_signal("segue")
+        p = self.profile
+        n = 0
+        while self.c_msg1 is None:
+            if self.final:
+                return
+            if n >= R_REVERB3_MAX:
+                self.reset("R-REVERB3 timed out before C-CRC2")
+                return
+            yield reverb, "R-REVERB3" if n == 0 else None
+            n += 1
+        for _ in range(20):
+            yield reverb, None
+        for i in range(SEGUE):
+            yield segue, "R-SEGUE2" if i == 0 else None
+        msg1 = with_crc(R_MSG1.encode(framing=p.framing, max_bits=p.n_up_max))
+        bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
+                + flipped(msg1, "R-MSG1", p.faults))
+        labels = {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"}
+        for i, bit in enumerate(bits):
+            yield segue if bit else reverb, labels.get(i)
+        for i in range(MEDLEY):
+            yield r_medley(i), "R-MEDLEY" if i == 0 else None
+        for i in range(128):
+            yield reverb, "R-REVERB4" if i == 0 else None
+        for i in range(SEGUE):
+            yield segue, "R-SEGUE3" if i == 0 else None
+
+        # R-MSG-RA from the downstream analysis, against the C-MSG1 margin.
+        if self.snr_down is None:
+            raise RuntimeError("downstream analysis is not complete")
+        margin = self.c_msg1["margin"]
+        bmax = 8 * (self.capacity(margin) // 8)
+        rsi = self.c_rates1[0].down.rsi
+        choice = best_option(self.c_rates1, "down", bmax)
+        selected = 0
+        if choice:
+            selected = round(bitloading.margin_for(
+                self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down"),
+                max_bits=self.c_msg1["max_bits"]))
+        loaded = sum(1 for s in self.snr_without_pilot().values()
+                     if bitloading.tone_bits(s, margin, max_bits=self.c_msg1["max_bits"]))
+        k = max(0, bmax // 8 - rsi)
+        attenuation = (DOWN_MAX_POWER - 2 * self.c_msg1["n_pcb"]
+                       - dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
+        self.rates.update(down_attenuation=attenuation)
+        msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
+                                 attenuation=half_db(attenuation, 7), margin=min(31, selected),
+                                 bmax=min(4095, bmax))
+        pattern = select_pattern(choice) if choice else NO_SELECTION
+        bits = (flipped(with_crc(msg_ra), "R-MSG-RA", p.faults)
+                + flipped(with_crc(bits_of(pattern, 8)), "R-RATES-RA", p.faults))
+        yield from self.send_bytes(bits, {0: "R-MSG-RA", 10: "R-CRC-RA1",
+                                          12: "R-RATES-RA", 13: "R-CRC-RA2"})
+
+        if not (yield from self.wait(lambda: self.c_ra, "R-REVERB-RA", "C-CRC-RA2", 64)):
+            return
+        for i in range(SEGUE):
+            yield segue, "R-SEGUE-RA" if i == 0 else None
+
+        margin = self.c_msg_ra["margin"]
+        bmax = self.capacity(margin)
+        choice = best_option(self.c_rates_ra, "down", bmax)
+        selected = 0
+        if choice:
+            down_bits = self.c_rates_ra[choice - 1].bits("down")
+            selected = round(bitloading.margin_for(self.snr_without_pilot(), down_bits,
+                                                   max_bits=self.c_msg1["max_bits"]))
+        msg2 = R_MSG2.encode(attenuation=half_db(attenuation, 7), margin=min(31, selected),
+                             bmax=min(4095, bmax))
+        self.rates.update(down_bmax=bmax, down_margin=selected)
+        bits = (flipped(with_crc(msg2), "R-MSG2", p.faults)
+                + flipped(with_crc(bits_of(select_pattern(choice), 8)), "R-RATES2", p.faults))
+        yield from self.send_bytes(bits, {0: "R-MSG2", 4: "R-CRC3", 6: "R-RATES2", 7: "R-CRC4"})
+        if not choice:
+            self.reset("no downstream option in C-RATES-RA can be implemented")
+            return
+        self.down_option = choice
+
+        if not (yield from self.wait(lambda: self.c_bg or self.fail, "R-REVERB5", "C-CRC5", 64)):
+            return
+        if self.fail:
+            self.reset(self.fail)
+            return
+        for i in range(SEGUE):
+            yield segue, "R-SEGUE4" if i == 0 else None
+        self.down_table = bitloading.fit(
+            "r", self.snr_without_pilot(), down_bits, margin_db=margin,
+            max_bits=self.c_msg1["max_bits"], pilots={PILOT_BIN: bitloading.UNITY},
+            keep=[k for k, s in self.snr_without_pilot().items()
+                  if s is not None and s > IN_BAND_SNR])
+        bg = with_crc(bytes_to_bits(bitloading.encode("r", self.down_table)))
+        yield from self.send_bytes(flipped(bg, "R-B&G", p.faults), {0: "R-B&G", 510: "R-CRC5"})
+
+        if not (yield from self.wait(lambda: self.c_segue3, "R-REVERB6", "C-SEGUE3", 0)):
+            return
+        for i in range(SEGUE):
+            yield segue, "R-SEGUE5" if i == 0 else None
+        self.final, self.done = "R-SHOWTIME", True
+        first = True
+        while True:
+            yield reverb, "R-SHOWTIME" if first else None
+            first = False
+
+    def wait(self, ready, name, awaited, extra):
+        """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
+        reverb = up_signal("reverb")
+        n = 0
+        while not ready():
+            if self.final:
+                return False
+            if n >= REVERB_WAIT_MAX:
+                self.reset(f"{name} timed out before {awaited}")
+                return False
+            yield reverb, name if n == 0 else None
+            n += 1
+        for _ in range(extra):
+            yield reverb, name if n == 0 else None
+            n += 1
+        return True
+
+    def send_bytes(self, bits, labels):
+        for i in range(0, len(bits), 8):
+            yield r_byte(value_of(bits[i:i + 8])), labels.get(i // 8)
+
+    def snr_without_pilot(self):
+        return {k: s for k, s in self.snr_down.items() if k != PILOT_BIN}
+
+    def capacity(self, margin):
+        return bitloading.capacity(self.snr_without_pilot(), margin_db=margin,
+                                   max_bits=self.c_msg1["max_bits"])
+
+    # ATU-R receiver ----------------------------------------------------------
+    def receive(self):
+        pilot = Detector("pilot")
+        while True:
+            block = self.rx_pos // N
+            if pilot.push((yield ("read", N))):
+                self.log(block * N, "detected C-PILOT1")
+                self.start = block + R_WAIT
+                break
+            if block >= C_QUIET + R_QUIET2_MAX:
+                self.reset("R-QUIET2 timed out before C-PILOT1 detection")
+                return
+        yield ("skip", self.start * N - self.rx_pos)
+        detector = Detector("c-reverb")
+        while True:
+            block = self.rx_pos // N
+            if detector.push((yield ("read", N))):
+                self.c_reverb_seen = block
+                self.log(block * N, "detected C-REVERB1")
+                break
+            if block - self.start >= R_SCHEDULE[1][0]:
+                self.reset("ATU-R did not acquire C-REVERB1 during R-REVERB1")
+                return
+
+        # 255 blocks well inside C-REVERB1 at any delay: level, timing, FEQ.
+        sums = [0j] * 256
+        for _ in range(255):
+            coefficients = spectrum((yield ("read", N)))
+            for k in range(1, 256):
+                sums[k] += coefficients[k]
+        mean = {k: sums[k] / 255 for k in range(1, 256)}
+        probe = C_BINS[::16]
+        power = sum(abs(mean[k]) ** 2 / 2 for k in probe) / len(probe)
+        self.downstream_psd = DOWN_PSD + 10 * math.log10(power / DOWN_TONE_POWER)
+        self.eq = Equalizer(mean, c_reverb_bins(), C_BINS)
+
+        # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
+        yield ("skip", (self.start + R_SCHEDULE[-3][0]) * N - self.rx_pos)
+        reference = {k: mean[k] for k in probe}
+        before = 1.0
+        while True:
+            block = self.rx_pos // N
+            score = block_score(spectrum((yield ("read", N))), reference)
+            if score < -0.5:
+                self.far_segue1 = block
+                self.log(block * N, "detected C-SEGUE1")
+                break
+            if block - self.start > R_SCHEDULE[-1][0] + SEGUE_WAIT:
+                self.reset("ATU-R did not detect C-SEGUE1")
+                return
+            before = score
+        edge = self.eq.edge(block, before, score)
+        yield ("skip", edge + SEGUE * N - self.rx_pos)
+        self.log(self.rx_pos, "aligned to C-RATES1 cyclic prefix")
+
+        eq = self.eq
+        bits = self.bits_1(eq, (yield from self.read_symbols(1072)))
+        try:
+            if bits_to_bytes(bits[:32]) != PREFIX:
+                raise MessageError("C-RATES1 prefix error")
+            self.c_rates1 = decode_c_rates(bits_to_bytes(check_crc(bits[32:1008], "C-CRC1")))
+            msg1 = C_MSG1.decode(check_crc(bits[1008:], "C-CRC2"), "C-MSG1")
+            if msg1["psd"] not in range(1, 8):
+                raise MessageError("C-MSG1 reserved transmit PSD code")
+            msg1["n_pcb"] = 7 - msg1["psd"]
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        self.c_msg1 = msg1
+        self.log(self.rx_pos, f"received C-RATES1/C-MSG1 (PSD -{40 + 2 * msg1['n_pcb']} dBm/Hz, "
+                              f"margin {msg1['margin']} dB)")
+
+        meter = MedleyMeter("down", range(1, 256))
+        for i in range(MEDLEY_WINDOW):
+            meter.push(eq, (yield ("read", SYMBOL)), i)
+        self.snr_down, self.power_down = meter.result()
+        yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
+
+        # C-REVERB4 runs until the ATU-C has our R-CRC-RA2; then C-SEGUE2.
+        if (yield from self.watch_segue(eq, "C-SEGUE2")) is None:
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(130)), C_MSG_CARRIERS)
+        try:
+            rates = decode_c_rates(bits_to_bytes(check_crc(bits[:976], "C-CRC-RA1")),
+                                   extended=True)
+            msg_ra = C_MSG_RA.decode(check_crc(bits[976:], "C-CRC-RA2"), "C-MSG-RA")
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        self.c_rates_ra, self.c_msg_ra = rates, msg_ra
+        self.c_ra = self.rx_pos
+        self.log(self.rx_pos, "received C-RATES-RA/C-MSG-RA")
+
+        if (yield from self.watch_segue(eq, "C-SEGUE-RA")) is None:
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), C_MSG_CARRIERS)
+        try:
+            msg2 = C_MSG2.decode(check_crc(bits[:48], "C-CRC3"), "C-MSG2")
+            msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "C-CRC4")),
+                                           combined=True)
+        except MessageError as exc:
+            self.reset(str(exc))
+            return
+        if msg2["option"] is None:
+            self.fail = "C-RATES2 reports that all options fail"
+            self.log(self.rx_pos, "received C-RATES2: all options fail")
+            return
+        if msg2["option"][0] != self.down_option:
+            self.reset("C-RATES2 changed the downstream option")
+            return
+        self.c_msg2 = msg2
+        bits = self.bytes_8(eq, (yield from self.read_symbols(64)), C_MSG_CARRIERS)
+        try:
+            table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")))
+            up = self.c_rates_ra[msg2["option"][1] - 1].bits("up")
+            if sum(e.bits for e in table) != up:
+                raise MessageError("C-B&G does not carry the selected upstream rate")
+            if any(e.bits == 1 or e.bits > self.profile.n_up_max for e in table):
+                raise MessageError("C-B&G exceeds the upstream constellation limits")
+        except (MessageError, ValueError) as exc:
+            self.reset(str(exc))
+            return
+        self.up_table = table
+        self.c_bg = self.rx_pos
+        self.log(self.rx_pos, f"received C-MSG2/C-RATES2 {msg2['option']}/C-B&G")
+
+        # C-SEGUE3: all ten symbols must be seen before R-SEGUE5.
+        if (yield from self.watch_segue(eq, "C-SEGUE3")) is None:
+            return
+        for _ in range(SEGUE - 1):
+            if eq.score((yield ("read", SYMBOL))) >= -0.5:
+                self.reset("C-SEGUE3 shorter than ten symbols")
+                return
+        self.c_segue3 = self.rx_pos
+        self.log(self.rx_pos, "received all of C-SEGUE3")
+
+
+# --- Simulation --------------------------------------------------------------
+
+@dataclass
+class Result:
+    trace: list
+    central: str
+    remote: str
+    central_reason: str = None
+    remote_reason: str = None
+    measurements: Measurements = None
+    rates: dict = field(default_factory=dict)
+    down_table: tuple = None   # (ATU-C view, ATU-R view)
+    up_table: tuple = None
+
+    @property
+    def showtime(self):
+        return self.central == "C-SHOWTIME" and self.remote == "R-SHOWTIME"
+
+
+def _simulate(c, r, stop, limit):
+    rx = {c: c.receive(), r: r.receive()}
+    tx = {c: c.transmit(), r: r.transmit()}
+    pending = {e: next(rx[e]) for e in (c, r)}
+    idle = ("skip", 64 * N)
+    while not stop():
+        events = []
+        for order, e in enumerate((c, r)):
+            events.append((e.rx_pos + pending[e][1], 0, order, e))
+            events.append((e.tx_time, 1, order, e))
+        time, kind, _, e = min(events)
+        if time > limit:
+            raise RuntimeError("bench time limit reached")
+        if kind == 0:
+            request, n = pending[e]
+            data = e.link_in.read(n) if request == "read" else e.link_in.skip(n)
+            e.rx_pos += n
+            if e.final in ("C-SILENT1", "R-SILENT0"):
+                pending[e] = idle
+                continue
+            try:
+                pending[e] = rx[e].send(data)
+            except StopIteration:
+                pending[e] = idle
+        else:
+            samples, label = None, None
+            if e.final not in ("C-SILENT1", "R-SILENT0"):
+                try:
+                    samples, label = next(tx[e])
+                except StopIteration:
+                    pass
+            if samples is None:
+                samples = QUIET_CP if e.cp_tx else SILENCE
+            if label:
+                e.log(e.tx_time, label)
+            e.link_out.write(samples)
+            e.tx_time += len(samples)
+
+
+def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
+               gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime"):
+    """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
+
+    `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
+    reverse_ values the downstream path. With until="training" the run stops
+    at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
+    """
+    training = selection & (AnnexA.R_ACK1 | AnnexA.R_ACK2)
+    if training not in (AnnexA.R_ACK1, AnnexA.R_ACK2):
+        raise ValueError("select exactly one of R-ACK1 and R-ACK2")
+    trace = []
+    up = Link(delay, gain, noise, 15)
+    down = Link(delay if reverse_delay is None else reverse_delay,
+                gain if reverse_gain is None else reverse_gain, noise, 72)
+    c = Central(selection, profile, up, down, trace)
+    r = Remote(profile, down, up, trace)
+    if until == "training":
+        def stop():
+            if c.reason or r.reason:
+                raise InitReset(c.reason or r.reason)
+            return c.cp_tx and r.cp_tx and c.far_segue1 is not None and r.far_segue1 is not None
+        limit = 12_000 * N
+    elif until == "showtime":
+        stop = lambda: c.done and r.done
+        limit = 80_000 * SYMBOL
+    else:
+        raise ValueError("until must be 'training' or 'showtime'")
+    _simulate(c, r, stop, limit)
+    trace.sort(key=lambda event: event[0])
+    measured = Measurements(c.upstream_dbm, c.n_pcb, r.downstream_psd)
+    result = Result(trace, c.final or "incomplete", r.final or "incomplete",
+                    c.reason, r.reason, measured, {**r.rates, **c.rates})
+    if result.showtime:
+        result.down_table = (c.down_table, r.down_table)
+        result.up_table = (c.up_table, r.up_table)
+    return result
+
+
+def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None,
+        *, remote_capabilities=None, **options):
+    """Negotiate over G.hs PCM, then initialize in a 2.208 MS/s epoch.
+
+    The ATU-C always offers both training sequences in CL (10.2.1); limit
+    remote_capabilities to R_ACK1 to have the ATU-R select it.
+    """
+    from ghs_negotiation import DEFAULT_CAPABILITIES
+    from ghs_pcm import simulate_negotiation
+    caps = DEFAULT_CAPABILITIES if remote_capabilities is None else remote_capabilities
+    r, c = simulate_negotiation(delay_samples, gain, noise, reverse_gain, reverse_delay,
+                                remote_capabilities=caps)
+    if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
+        raise RuntimeError("no agreed post-cleardown handoff")
+    return initialize(c.negotiation.selection, delay=2 * delay_samples,
+                      reverse_delay=None if reverse_delay is None else 2 * reverse_delay,
+                      gain=gain, reverse_gain=reverse_gain, noise=noise, **options)
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--delay-samples", type=int, default=387, help="G.hs path samples")
+    p.add_argument("--gain", type=float, default=1.0, help="upstream path gain")
+    p.add_argument("--reverse-gain", type=float, default=None, help="downstream path gain")
+    p.add_argument("--noise", type=float, default=0.005)
+    p.add_argument("--r-ack1", action="store_true", help="negotiate the R-ACK1 sequence")
+    a = p.parse_args()
+    caps = (AnnexA.R_ACK1 | AnnexA.ATM) if a.r_ack1 else None
+    result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps)
+    for sample, event in result.trace:
+        print(f"{sample / FS * 1000:9.2f} ms  {event}")
+    if not result.showtime:
+        p.exit(1, f"{result.central}: {result.central_reason}\n"
+                  f"{result.remote}: {result.remote_reason}\n")
+    m, rates = result.measurements, result.rates
+    print(f"nPCB={m.n_pcb}; downstream {rates['down_kbps']} kbit/s "
+          f"(option {rates['down_option']}, margin {rates['down_margin']} dB, "
+          f"attenuation {rates['down_attenuation']:.1f} dB); upstream {rates['up_kbps']} kbit/s "
+          f"(option {rates['up_option']}, margin {rates['up_margin']} dB, "
+          f"attenuation {rates['up_attenuation']:.1f} dB)")
+
+
+if __name__ == "__main__":
+    main()

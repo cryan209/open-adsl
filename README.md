@@ -13,6 +13,8 @@ python3 -m unittest -v
 python3 ghs_startup.py
 python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
 python3 gdmt_training.py --gain=-0.27 --noise 0.05
+python3 gdmt_init.py
+python3 gdmt_init.py --r-ack1 --gain=-0.5 --reverse-gain 0.42 --noise 0.005
 ```
 
 The startup sequencer shows the remote-initiated duplex exchange. The PCM
@@ -50,15 +52,23 @@ details, and a guide to the sections used by the bench. To download and
 verify the collection locally, run `sh specs/fetch.sh`. Use
 `sh specs/fetch.sh --check` to verify an existing copy.
 
+`gdmt_init.py` runs the whole G.992.1 initialization after G.hs:
+transceiver training, channel analysis and exchange, ending when both ends
+enter SHOWTIME with agreed rates and bits-and-gains tables. See the
+[startup notes](STARTUP.md#channel-analysis-and-exchange) for details.
+
 ## Implementation roadmap
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Continue G.dmt initialization with cyclic-prefix symbols, channel
-   analysis (C-RATES1 through C-MEDLEY and R-MEDLEY), and exchange.
-3. Add the DMT data path and verify it with an independent peer.
+2. Add the DMT data path: framing, Reed-Solomon, interleaving and the
+   constellation encoder, driven by the SHOWTIME tables. Verify it with an
+   independent peer.
+3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
-mode selection, and G.dmt transceiver training through C-SEGUE1 and R-SEGUE1,
-including C-REVERB1 power cut-back. Channel analysis, exchange and hardware
-interoperability are still pending.
+mode selection, and G.992.1 Annex A initialization through C-SHOWTIME and
+R-SHOWTIME for both the R-ACK1 and R-ACK2 sequences. That includes power
+cut-back, cyclic-prefix alignment, every control message and its CRC, MEDLEY
+SNR estimation, rate adaptation, and the resets that CRC errors, timeouts
+and failed options cause. Hardware interoperability is still pending.

@@ -1,0 +1,194 @@
+import math
+import random
+import unittest
+
+from dmt import N, SYMBOL, spectrum, with_prefix
+from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
+                       initialize, medley_bins, option, run)
+from gdmt_messages import C_MSG_CARRIERS
+from gdmt_training import (C_BINS, PILOT_BIN, PILOT_LEVEL, c_reverb, c_reverb_bins,
+                           c_segue, train)
+from ghs_negotiation import AnnexA
+
+
+def first(trace):
+    """Sample time of the first event with each name (nPCB suffix dropped)."""
+    out = {}
+    for sample, name in trace:
+        out.setdefault(name.split(" (")[0].split(":")[0], sample)
+    return out
+
+
+class SignalTests(unittest.TestCase):
+    def test_medley_data_continues_across_symbols(self):
+        # Symbol 0 uses d1..d512, which is exactly the C-REVERB1 pattern.
+        self.assertEqual(medley_bins("down", 0), c_reverb_bins())
+        self.assertNotEqual(medley_bins("down", 1), medley_bins("down", 0))
+        self.assertEqual(medley_bins("down", 511), medley_bins("down", 0))
+        self.assertEqual(medley_bins("up", 63), medley_bins("up", 0))
+        self.assertNotEqual(medley_bins("up", 1), medley_bins("up", 0))
+        self.assertTrue(all(medley_bins("down", i)[PILOT_BIN] == 1 + 1j for i in range(9)))
+        s = spectrum(c_medley(5, 2)[32:])
+        self.assertAlmostEqual(s[100], medley_bins("down", 5)[100] * PILOT_LEVEL / math.sqrt(2)
+                               * 10 ** (-2 / 10))
+
+    def test_eight_bit_symbols_use_both_carrier_sets(self):
+        bins = byte_bins(0b11100100, C_MSG_CARRIERS)
+        self.assertEqual([bins[43 + i] for i in range(4)], [1 + 1j, -1 + 1j, 1 - 1j, -1 - 1j])
+        self.assertEqual([bins[91 + i] for i in range(4)], [bins[43 + i] for i in range(4)])
+        s = spectrum(c_byte(0x5A, 0)[32:])
+        self.assertAlmostEqual(abs(s[PILOT_BIN]), PILOT_LEVEL)
+        self.assertAlmostEqual(abs(s[50]), 0)
+
+    def test_equalizer_recovers_timing_and_decodes(self):
+        rng = random.Random(8)
+        reverb, segue = c_reverb(0), c_segue(0)
+        for delay, gain in ((774, 1.0), (6302, -0.42), (1999, 0.7), (511, 0.3)):
+            stream = [0.0] * delay + list(reverb) * 40 + list(segue) * 10
+            stream += [x for v in (0x00, 0x3C, 0xFF, 0xA5) for x in c_byte(v, 0)]
+            stream = [gain * x + rng.gauss(0, 0.01) for x in stream]
+            sums = [0j] * 256
+            for b in range(16, 32):
+                s = spectrum(stream[b * N:(b + 1) * N])
+                for k in range(1, 256):
+                    sums[k] += s[k]
+            eq = Equalizer({k: sums[k] / 16 for k in range(1, 256)}, c_reverb_bins(), C_BINS)
+            self.assertEqual(eq.boundary, delay % N)
+            edge = delay + 40 * N
+            for block in range(edge // N, edge // N + 2):
+                f = (edge - (block - 1) * N) / N   # Fraction of REVERB in two blocks.
+                before, after = min(1, 2 * f - 1), max(-1, 2 * f - 3)
+                self.assertEqual(eq.edge(block, before, after), edge, (delay, block))
+            start = edge + 10 * N
+            symbols = [stream[start + i * SYMBOL:start + (i + 1) * SYMBOL] for i in range(4)]
+            self.assertEqual([eq.byte(s, C_MSG_CARRIERS) for s in symbols],
+                             [0x00, 0x3C, 0xFF, 0xA5])
+            reverb_cp = [gain * x for x in with_prefix(reverb)]
+            self.assertAlmostEqual(eq.score(reverb_cp), 1, delta=0.05)
+
+    def test_best_option_prefers_the_highest_rate(self):
+        options = (option(64, 8), option(192, 24), option(32, 4), option(128, 16))
+        self.assertEqual(best_option(options, "down", 8 * 209), 2)
+        self.assertEqual(best_option(options, "down", 8 * 145), 4)
+        self.assertEqual(best_option(options, "up", 8 * 13), 3)   # 4 + 1 + 8 bytes.
+        self.assertIsNone(best_option(options, "up", 8 * 13 - 1))
+
+
+class ShowtimeTests(unittest.TestCase):
+    """G.hs handoff, then initialization over an inverted asymmetric loop."""
+    UP_DELAY, DOWN_DELAY = 17068, 6302
+
+    @classmethod
+    def setUpClass(cls):
+        cls.result = run(8534, gain=-0.5, noise=0.005, reverse_gain=0.42, reverse_delay=3151)
+        cls.t = first(cls.result.trace)
+
+    def symbols(self, a, b, size=SYMBOL):
+        span = self.t[b] - self.t[a]
+        self.assertEqual(span % size, 0, (a, b))
+        return span // size
+
+    def test_both_ends_reach_showtime_with_agreed_tables(self):
+        r = self.result
+        self.assertTrue(r.showtime, (r.central_reason, r.remote_reason))
+        self.assertEqual(r.down_table[0], r.down_table[1])
+        self.assertEqual(r.up_table[0], r.up_table[1])
+        down = sum(e.bits for e in r.down_table[0])
+        self.assertEqual(down, 8 * (r.rates["down_kbps"] // 32 + 1 + 16))
+        self.assertEqual(r.down_table[0][PILOT_BIN - 1].bits, 0)
+        self.assertFalse(any(e.bits == 1 for e in r.down_table[0] + r.up_table[0]))
+        self.assertGreaterEqual(r.rates["down_margin"], 6)
+        self.assertGreaterEqual(r.rates["up_margin"], 6)
+        # Attenuation is maximum transmit power less received power (A.3.2, A.3.3).
+        self.assertAlmostEqual(r.rates["down_attenuation"], 0.47 - 20 * math.log10(0.42),
+                               delta=0.3)
+        self.assertAlmostEqual(r.rates["up_attenuation"], 0.17 - 20 * math.log10(0.5),
+                               delta=0.3)
+        self.assertLess(self.t["R-SHOWTIME"] / FS, 11.3)
+
+    def test_fixed_durations_from_figures_10_5_and_10_6(self):
+        self.assertEqual(self.symbols("C-SEGUE1", "C-RATES1", N), 10)
+        self.assertEqual(self.symbols("R-SEGUE1", "R-REVERB3", N), 10)
+        fixed = (("C-RATES1", "C-CRC1", 992), ("C-CRC1", "C-MSG1", 16),
+                 ("C-MSG1", "C-CRC2", 48), ("C-CRC2", "C-MEDLEY", 16),
+                 ("C-MEDLEY", "C-REVERB4", 16384), ("C-SEGUE2", "C-RATES-RA", 10),
+                 ("C-RATES-RA", "C-MSG-RA", 122), ("C-MSG-RA", "C-REVERB-RA", 8),
+                 ("C-SEGUE-RA", "C-MSG2", 10), ("C-MSG2", "C-RATES2", 6),
+                 ("C-RATES2", "C-B&G", 3), ("C-B&G", "C-REVERB5", 64),
+                 ("C-SEGUE3", "C-SHOWTIME", 10),
+                 ("R-SEGUE2", "R-RATES1", 10), ("R-RATES1", "R-MSG1", 400),
+                 ("R-MSG1", "R-MEDLEY", 64), ("R-MEDLEY", "R-REVERB4", 16384),
+                 ("R-REVERB4", "R-SEGUE3", 128), ("R-SEGUE3", "R-MSG-RA", 10),
+                 ("R-MSG-RA", "R-RATES-RA", 12), ("R-RATES-RA", "R-REVERB-RA", 3),
+                 ("R-SEGUE-RA", "R-MSG2", 10), ("R-MSG2", "R-REVERB5", 9),
+                 ("R-SEGUE4", "R-B&G", 10), ("R-B&G", "R-REVERB6", 512),
+                 ("R-SEGUE5", "R-SHOWTIME", 10))
+        for a, b, count in fixed:
+            self.assertEqual(self.symbols(a, b), count, (a, b))
+
+    def test_interactive_waits(self):
+        # Each side continues REVERB for a fixed count after the far CRC.
+        waits = (("received C-RATES1/C-MSG1", "R-SEGUE2", 20),
+                 ("received R-MSG-RA", "C-SEGUE2", 80),
+                 ("received C-RATES-RA/C-MSG-RA", "R-SEGUE-RA", 64),
+                 ("received R-MSG2 / R-RATES2", "C-SEGUE-RA", 80),
+                 ("received C-MSG2/C-RATES2", "R-SEGUE4", 64),
+                 ("received R-B&G", "C-SEGUE3", 0),
+                 ("received all of C-SEGUE3", "R-SEGUE5", 0))
+        for seen, sent, count in waits:
+            gap = self.t[sent] - self.t[seen]
+            self.assertTrue(count * SYMBOL <= gap < (count + 1) * SYMBOL, (seen, sent, gap))
+        bounds = (("R-REVERB3", "R-SEGUE2", 1092, 4000), ("C-REVERB4", "C-SEGUE2", 727, 6000),
+                  ("R-REVERB-RA", "R-SEGUE-RA", 288, 4000),
+                  ("C-REVERB-RA", "C-SEGUE-RA", 163, 4000),
+                  ("R-REVERB5", "R-SEGUE4", 227, 4000), ("C-REVERB5", "C-SEGUE3", 586, 4000),
+                  ("R-REVERB6", "R-SEGUE5", 0, 4000))
+        for a, b, low, high in bounds:
+            self.assertTrue(low <= self.symbols(a, b) <= high, (a, b, self.symbols(a, b)))
+
+    def test_receivers_align_to_the_far_cyclic_prefix(self):
+        t = self.t
+        self.assertEqual(t["aligned to C-RATES1 cyclic prefix"] - t["C-RATES1"], self.DOWN_DELAY)
+        self.assertEqual(t["aligned to R-REVERB3 cyclic prefix"] - t["R-REVERB3"], self.UP_DELAY)
+        for name, delay in (("C-SEGUE2", self.DOWN_DELAY), ("C-SEGUE-RA", self.DOWN_DELAY),
+                            ("C-SEGUE3", self.DOWN_DELAY), ("R-SEGUE2", self.UP_DELAY),
+                            ("R-SEGUE3", self.UP_DELAY), ("R-SEGUE-RA", self.UP_DELAY),
+                            ("R-SEGUE4", self.UP_DELAY), ("R-SEGUE5", self.UP_DELAY)):
+            self.assertEqual(t[f"detected {name}"] - t[name], delay, name)
+
+
+class ResetTests(unittest.TestCase):
+    def test_r_ack1_training_sequence(self):
+        log, m = train(AnnexA.R_ACK1 | AnnexA.ATM, gain=0.658, noise=0.05)
+        t = {name.split(" (")[0]: n for n, name in log}
+        self.assertEqual(t["C-PILOT1A"], 128)
+        self.assertEqual(t["C-QUIET3A"] - t["detected R-REVERB1"], 1)       # Within 16.
+        self.assertEqual(t["C-REVERB1"] - t["detected R-REVERB1"], 512)     # 512 to 516.
+        self.assertEqual(t["C-QUIET5"] - t["detected R-REVERB1"], 6144)
+        self.assertNotIn("C-PILOT3", t)
+        self.assertEqual(m.n_pcb, 3)
+        with self.assertRaisesRegex(ValueError, "R-ACK1 and R-ACK2"):
+            train(AnnexA.R_ACK1 | AnnexA.R_ACK2 | AnnexA.ATM)
+
+    def test_crc_error_resets_both_ends(self):
+        result = initialize(noise=0.005, profile=Profile(faults=frozenset({"R-B&G"})))
+        self.assertEqual((result.central, result.central_reason), ("C-SILENT1", "R-CRC5 CRC error"))
+        self.assertEqual((result.remote, result.remote_reason),
+                         ("R-SILENT0", "R-REVERB6 timed out before C-SEGUE3"))
+        t = first(result.trace)
+        self.assertEqual(self.symbols(t, "R-REVERB6", "R-SILENT0"), 4000)
+
+    def symbols(self, t, a, b):
+        return (t[b] - t[a]) // SYMBOL
+
+    def test_all_options_fail_on_a_weak_upstream(self):
+        result = initialize(gain=0.1, reverse_gain=1.0, noise=0.005)
+        self.assertEqual(result.central, "C-SILENT1")
+        self.assertIn("no upstream option", result.central_reason)
+        self.assertEqual((result.remote, result.remote_reason),
+                         ("R-SILENT0", "C-RATES2 reports that all options fail"))
+        self.assertEqual(result.rates["up_bmax"], 0)
+
+
+if __name__ == "__main__":
+    unittest.main()
