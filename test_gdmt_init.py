@@ -7,7 +7,7 @@ import oam
 from dmt import N, SYMBOL, spectrum, with_prefix
 from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
                        dual, initialize, medley_bins, option, run)
-from gdmt_messages import C_MSG_CARRIERS
+from gdmt_messages import C_MSG_CARRIERS, Latency
 from gdmt_training import (C_BINS, PILOT_BIN, PILOT_LEVEL, c_reverb, c_reverb_bins,
                            c_segue, train)
 from ghs_negotiation import AnnexA
@@ -232,6 +232,27 @@ class OamTests(unittest.TestCase):
         self.assertEqual(self.c["near"].get("crc_i"), self.r["far"].get("febe_i"))
         self.assertEqual(self.r["near"].get("crc_i"), self.c["far"].get("febe_i"))
         self.assertEqual(self.result.downstream["damaged_cells"], 0)
+
+    def test_near_end_test_parameters(self):
+        """9.5.1: ATN near the trained value, SNR margin near the target."""
+        for side, direction in (("C", "up"), ("R", "down")):
+            test = self.result.oam[side]["test"]
+            self.assertAlmostEqual(test["attenuation"],
+                                   self.result.rates[f"{direction}_attenuation"], delta=0.5)
+            self.assertGreater(test["margin"], 3)
+
+
+class MultiFrameCodewordShowtimeTests(unittest.TestCase):
+    def test_upstream_codeword_over_four_symbols(self):
+        options = (option(192, 12, up=Latency(rsi=2, s=4, depth=8)),) + Profile.c_rates1[1:]
+        result = initialize(noise=0.005, profile=Profile(c_rates1=options,
+                                                         showtime_superframes=4))
+        self.assertTrue(result.showtime)
+        self.assertEqual(result.oam["R"]["registers"][8][27:29], bytes([2, 4]))  # RSI, S.
+        for counts in (result.downstream, result.upstream):
+            self.assertEqual(counts["crc_errors"], 0)
+            self.assertEqual(counts["damaged_cells"], 0)
+            self.assertEqual(counts["cell_state"], "SYNC")
 
 
 class LineFaultTests(unittest.TestCase):

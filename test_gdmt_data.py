@@ -2,6 +2,7 @@ import random
 import unittest
 
 import atm
+import gdmt_data
 import rs
 from bitloading import Entry, UNITY
 from gdmt_data import (FRAMES, NO_SYNC_ACTION, SYNC_AOC, Deframer, Deinterleaver, Framer,
@@ -116,6 +117,40 @@ class CodingTests(unittest.TestCase):
                 got += rx.push(tx.push(w))
             self.assertEqual(got, words[:len(got)])
             self.assertGreaterEqual(len(got), 60 - depth)
+
+
+class MultiFrameCodewordTests(unittest.TestCase):
+    """S > 1: one RS codeword over S mux data frames (7.4.1.2.2, Table 7-7)."""
+
+    def test_buffer_sizes(self):
+        config = gdmt_data.framing(3, [0] * 7, [30] + [0] * 6, 4, 0, 4, 8, 2)
+        b = config.interleaved
+        self.assertEqual((b.k, b.parity, b.n, b.codeword), (31, 8, 35, 70))
+        self.assertEqual(config.bytes, 35)
+
+    def test_invalid_s(self):
+        with self.assertRaises(ValueError):
+            gdmt_data.Buffer((10,), 8, 1, s=3)
+        with self.assertRaises(ValueError):
+            gdmt_data.Buffer((10,), 6, 1, s=4)          # RI not a multiple of S.
+
+    def test_round_trip_with_errors(self):
+        for s, rsi, depth, k in ((2, 4, 4, 30), (4, 2, 16, 17), (16, 1, 2, 6)):
+            config = gdmt_data.framing(3, [0] * 7, [k] + [0] * 6, 4, 0, rsi, depth, s)
+            framer, deframer = gdmt_data.Framer(config), gdmt_data.Deframer(config)
+            rng = random.Random(s)
+            sent, got = [], []
+            for i in range(250):
+                payload = bytes(rng.randrange(256) for _ in range(k))
+                sent.append(payload)
+                line = bytearray(framer.push(interleaved=payload))
+                if i % 37 == 5:
+                    line[1] ^= 0x55
+                got += [r.bearer for r in deframer.push(bytes(line))]
+            self.assertGreater(len(got), 150)       # Less the S x D frame delay.
+            self.assertEqual(got, sent[:len(got)])
+            self.assertGreater(deframer.count("corrected"), 0)
+            self.assertEqual(deframer.count("crc_errors"), 0)
 
 
 class FramingTests(unittest.TestCase):

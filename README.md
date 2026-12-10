@@ -85,9 +85,9 @@ superframe. See [SHOWTIME maintenance](STARTUP.md#showtime-maintenance).
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Extend the data path with S > 1, synchronization control and the
-   remaining EOC procedures (self test results, REQTPU timing). Verify the
-   data path and maintenance with an independent peer.
+2. Add the optional S = 1/2 downstream mode (§7.6.4) and STM
+   synchronization control. Verify the data path and maintenance with an
+   independent peer.
 3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
@@ -100,7 +100,8 @@ both directions in SHOWTIME, with the constellations checked against
 Figures 7-17 to 7-20 and the trellis encoder against Figure 7-16 and
 Table 7-11. Delivery is checked for every framing structure, for
 fast-only and dual-latency options, and with trellis coding on and off.
-In SHOWTIME the tests also cover EOC register reads and writes, CRC
+In SHOWTIME the tests also cover RS codewords that span S = 2 to 16
+symbols, near-end ATN and SNR margin with REQTPU and SLFTST, EOC register reads and writes, CRC
 corruption reported as far-end FEBE, a dying gasp followed by LOS and
 SEF, and a bit swap that moves bits off an interfered tone without errors.
 Hardware interoperability is still pending.

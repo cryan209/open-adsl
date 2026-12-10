@@ -88,7 +88,8 @@ def scaled(template, budgets, mode):
     """Option with the template's channel split and latency in `budgets` bits.
 
     `budgets` maps direction to data bits per symbol. Parity is trimmed to
-    at most a quarter of a small symbol; returns None if nothing fits.
+    at most a quarter of a small symbol. S is halved while an S-frame RS
+    codeword would exceed 255 bytes. Returns None if nothing fits.
     """
     rows = {"bf": list(template.bf), "bi": list(template.bi)}
     latencies = {}
@@ -109,16 +110,29 @@ def scaled(template, budgets, mode):
                 shares[j] += 1
             for (name, i), share in zip(cells, shares):
                 rows[name][i] = share
-            try:
-                trial = RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"],
-                                   latencies["up"])
-                if trial.bits(direction, mode) <= budgets[direction]:
-                    break
-            except ValueError:
-                pass
+            trial = _fit_s(rows, latencies, direction, mode)
+            if trial and trial.bits(direction, mode) <= budgets[direction]:
+                break
         else:
             return None
     return RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"], latencies["up"])
+
+
+def _fit_s(rows, latencies, direction, mode):
+    """Option for `rows` with the largest S <= the template's that frames."""
+    latency = latencies[direction]
+    s = latency.s
+    while s >= 1:
+        latencies[direction] = Latency(latency.rsf, latency.rsi, s, latency.depth)
+        try:
+            trial = RateOption(tuple(rows["bf"]), tuple(rows["bi"]), latencies["down"],
+                               latencies["up"])
+            trial.framing(direction, mode)
+            return trial
+        except ValueError:
+            s //= 2
+    latencies[direction] = latency
+    return None
 
 
 @dataclass(frozen=True)
@@ -775,7 +789,8 @@ class Central(Endpoint):
         return maintenance.Maintenance(
             "C", eoc_script=p.eoc_script, target_margin=p.up_margin, coded=self.coded,
             gap_db=bitloading.coding(self.coded)["gap_db"],
-            tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap)
+            tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap,
+            attenuation=self.rates.get("up_attenuation", 0.0))
 
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
@@ -1114,7 +1129,8 @@ class Remote(Endpoint):
         return maintenance.Maintenance(
             "R", registers=registers, target_margin=self.c_msg_ra["margin"],
             coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
-            rx_max=self.c_msg1["max_bits"], swap=p.bit_swap)
+            rx_max=self.c_msg1["max_bits"], swap=p.bit_swap,
+            attenuation=self.rates.get("down_attenuation", 0.0))
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):

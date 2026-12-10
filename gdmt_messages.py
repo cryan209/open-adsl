@@ -121,10 +121,13 @@ class RateOption:
         span, latency, asx = ((slice(0, 7), self.down, 4) if direction == "down"
                               else (slice(7, 10), self.up, 0))
         bf, bi = self.bf[span], self.bi[span]
-        if any(bi) and latency.s != 1:
-            raise ValueError("the bench models S = 1 only")
-        layout = gdmt_data.framing(mode, bf, bi, asx, latency.rsf, latency.rsi, latency.depth)
-        if layout.fast.n > 255 or layout.interleaved.n > 255:
+        if not any(bi) and latency.s not in (0, 1):
+            raise ValueError("S applies to the interleaved buffer only")
+        if latency.s == 0:
+            raise ValueError("S = 1/2 (7.6.4) is not modelled")
+        layout = gdmt_data.framing(mode, bf, bi, asx, latency.rsf, latency.rsi, latency.depth,
+                                   latency.s if any(bi) else 1)
+        if layout.fast.codeword > 255 or layout.interleaved.codeword > 255:
             raise ValueError("Reed-Solomon codeword longer than 255 bytes")
         return layout
 

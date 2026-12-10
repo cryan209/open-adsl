@@ -280,13 +280,20 @@ def overhead_role(frame):
 
 @dataclass(frozen=True)
 class Buffer:
-    """One data buffer of one direction (Figures 7-8 and 7-9, S = 1)."""
+    """One data buffer of one direction (Figures 7-8 and 7-9)."""
     bearers: tuple = ()     # Bytes per frame of each bearer channel it carries.
-    parity: int = 0         # RF or RI.
+    parity: int = 0         # RF or RI: parity bytes per RS codeword.
     depth: int = 1          # Interleave depth (1 for the fast buffer).
     aex: bool = False
     lex: bool = False
     overhead: bool = True   # Fast byte or sync byte present.
+    s: int = 1              # Mux data frames (DMT symbols) per RS codeword.
+
+    def __post_init__(self):
+        if self.s not in (1, 2, 4, 8, 16):
+            raise ValueError("S must be 1, 2, 4, 8 or 16 (Table 7-7)")
+        if self.parity % self.s:
+            raise ValueError("RI must be a multiple of S (Table 7-7, note 2)")
 
     @property
     def payload(self):
@@ -298,7 +305,13 @@ class Buffer:
 
     @property
     def n(self):
-        return self.k + self.parity
+        """FEC output bytes per DMT symbol: NF, or NI = (S x KI + RI)/S (7-7)."""
+        return self.k + self.parity // self.s
+
+    @property
+    def codeword(self):
+        """RS codeword length S x K + R."""
+        return self.s * self.k + self.parity
 
 
 @dataclass(frozen=True)
@@ -314,7 +327,7 @@ class Framing:
         return self.fast.n + self.interleaved.n
 
 
-def framing(mode, bf, bi, asx, rsf, rsi, depth):
+def framing(mode, bf, bi, asx, rsf, rsi, depth, s=1):
     """Buffer layout for per-channel byte counts bf and bi (7.4.1.2, 7.4.3).
 
     The first `asx` channels are ASx channels, which bring the AEX byte in
@@ -322,6 +335,8 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth):
     keeps separate fast and sync bytes; mode 3 merges them and allows only
     one buffer. Framing structures 0 and 1 have the same frame layout and
     differ only in how STM byte boundaries are carried (7.1.5, 7.2.4).
+    rsf and rsi are parity bytes per symbol, as C-RATES carries them, so
+    the interleaved codeword has RI = S x rsi parity bytes over S frames.
     """
     if mode not in (0, 1, 2, 3):
         raise ValueError("framing structure must be 0-3")
@@ -332,13 +347,14 @@ def framing(mode, bf, bi, asx, rsf, rsi, depth):
         raise ValueError("merged fast and sync bytes need single latency (7.4.3.2)")
     full = mode in (0, 1)
 
-    def buffer(counts, used, parity, d):
+    def buffer(counts, used, parity, d, s):
         if not used:
             return Buffer(overhead=mode != 3)
-        return Buffer(tuple(counts), parity, d, aex=full and any(counts[:asx]), lex=full)
+        return Buffer(tuple(counts), parity * s, d, aex=full and any(counts[:asx]), lex=full,
+                      s=s)
 
-    return Framing(mode, buffer(bf, fast_used, rsf, 1),
-                   buffer(bi, interleaved_used, rsi, depth))
+    return Framing(mode, buffer(bf, fast_used, rsf, 1, 1),
+                   buffer(bi, interleaved_used, rsi, depth, s))
 
 
 def roles(config, name, position):
@@ -382,12 +398,21 @@ class Overhead:
 
 
 class _Transmit:
+    """Mux frames to FEC output frames of one buffer.
+
+    With S > 1 an RS codeword closes only after S mux frames, so the FEC
+    output starts with (S - 1) x N fill bytes; each line frame then carries
+    N bytes of the codeword stream (7.4.1.2.2).
+    """
+
     def __init__(self, buffer, interleave):
         self.buffer = buffer
         self.scrambler = Scrambler()
-        self.interleaver = Interleaver(buffer.n, buffer.depth) if interleave else None
+        self.interleaver = Interleaver(buffer.codeword, buffer.depth) if interleave else None
         self.crc_bytes = bytearray()
         self.last_crc = 0
+        self.message = bytearray()
+        self.output = bytearray((buffer.s - 1) * buffer.n)
 
     def push(self, position, sync, lex, payload, corrupt):
         b = self.buffer
@@ -401,9 +426,14 @@ class _Transmit:
         tail = bytes([AEX_IDLE] * b.aex) + (bytes([lex]) if b.lex else b"")
         mux = head + bytes(payload) + tail
         self.crc_bytes += mux[len(head):] if position == 0 else mux
-        scrambled = self.scrambler(mux)
-        codeword = scrambled + rs.encode(scrambled, b.parity)
-        return self.interleaver.push(codeword) if self.interleaver else codeword
+        self.message += self.scrambler(mux)
+        if len(self.message) == b.s * b.k:
+            codeword = bytes(self.message) + rs.encode(self.message, b.parity)
+            self.message = bytearray()
+            self.output += self.interleaver.push(codeword) if self.interleaver else codeword
+        out = bytes(self.output[:b.n])
+        del self.output[:b.n]
+        return out
 
 
 class Framer:
@@ -466,18 +496,31 @@ class FrameReport:
 class _Receive:
     def __init__(self, name, buffer, interleave):
         self.name, self.buffer = name, buffer
-        self.deinterleaver = Deinterleaver(buffer.n, buffer.depth) if interleave else None
+        self.deinterleaver = (Deinterleaver(buffer.codeword, buffer.depth)
+                              if interleave else None)
         self.descrambler = Scrambler(descramble=True)
         self.frame = 0
         self.crc_bytes = bytearray()
         self.corrected = self.uncorrectable = 0
         self.crc_checked = self.crc_errors = 0
+        self.fill = (buffer.s - 1) * buffer.n      # Transmitter's start-up fill.
+        self.stream = bytearray()
 
     def push(self, line):
         b = self.buffer
         if not b.k:
             return []
-        words = self.deinterleaver.push(line) if self.deinterleaver else [line]
+        if self.fill:
+            drop = min(self.fill, len(line))
+            line, self.fill = line[drop:], self.fill - drop
+        if self.deinterleaver:
+            words = self.deinterleaver.push(line)
+        else:
+            self.stream += line
+            words = []
+            while len(self.stream) >= b.codeword:
+                words.append(bytes(self.stream[:b.codeword]))
+                del self.stream[:b.codeword]
         reports = []
         for codeword in words:
             failed = False
@@ -485,24 +528,30 @@ class _Receive:
                 message, fixed = rs.decode(codeword, b.parity)
                 self.corrected += fixed
             except rs.DecodeFailure:
-                message, fixed, failed = codeword[:b.k], 0, True
+                message, fixed, failed = codeword[:b.s * b.k], 0, True
                 self.uncorrectable += 1
-            mux = self.descrambler(message)
-            position = self.frame % FRAMES
-            head = 1 if b.overhead else 0
-            crc_error = None
-            if position == 0 and self.frame and head:
-                self.crc_checked += 1
-                crc_error = crc8(self.crc_bytes) != mux[0]
-                self.crc_errors += crc_error
-                self.crc_bytes = bytearray()
-            self.crc_bytes += mux[head:] if position == 0 else mux
-            reports.append(FrameReport(self.name, self.frame, mux[head:head + b.payload],
-                                       mux[0] if head else None, fixed,
-                                       mux[-1] if b.lex else None, crc_error,
-                                       len(message) != b.k or failed))
-            self.frame += 1
+            for part in range(b.s):
+                reports.append(self._frame(message[part * b.k:(part + 1) * b.k],
+                                           fixed if part == b.s - 1 else 0, failed))
         return reports
+
+    def _frame(self, message, fixed, failed):
+        b = self.buffer
+        mux = self.descrambler(message)
+        position = self.frame % FRAMES
+        head = 1 if b.overhead else 0
+        crc_error = None
+        if position == 0 and self.frame and head:
+            self.crc_checked += 1
+            crc_error = crc8(self.crc_bytes) != mux[0]
+            self.crc_errors += crc_error
+            self.crc_bytes = bytearray()
+        self.crc_bytes += mux[head:] if position == 0 else mux
+        report = FrameReport(self.name, self.frame, mux[head:head + b.payload],
+                             mux[0] if head else None, fixed,
+                             mux[-1] if b.lex else None, crc_error, failed)
+        self.frame += 1
+        return report
 
 
 class Deframer:

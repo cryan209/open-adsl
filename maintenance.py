@@ -13,6 +13,8 @@ import atm
 import bitloading
 import gdmt_data
 import oam
+import rs
+import trellis
 
 FRAMES = gdmt_data.FRAMES
 LOS_WINDOW = 6          # Superframes in 0.1 s (6 x 69 symbols ~ 0.1035 s).
@@ -21,11 +23,13 @@ SEF_SCORE = 0.5         # Sync symbol correlation below this does not match.
 SWAP_TRIGGER_DB = 3.0   # Request a bit swap when a tone falls this far below target.
 SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
 SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
+TEST_WINDOW = 58        # Superframes in 1 s, the ATN averaging period (9.5.1).
 
 
 class Maintenance(gdmt_data.Overhead):
     def __init__(self, side, *, eoc_script=(), registers=None, target_margin=6.0,
-                 gap_db=bitloading.GAP_DB, coded=False, tx_max=15, rx_max=15, swap=True):
+                 gap_db=bitloading.GAP_DB, coded=False, tx_max=15, rx_max=15, swap=True,
+                 attenuation=0.0):
         self.side = side
         if side == "C":
             self.eoc_endpoint = oam.EocMaster(eoc_script)
@@ -35,6 +39,10 @@ class Maintenance(gdmt_data.Overhead):
         self.target_margin, self.gap_db, self.coded = target_margin, gap_db, coded
         self.tx_max, self.rx_max = tx_max, rx_max     # Nmax of each direction.
         self.swap = swap
+        self.trained_attenuation = attenuation    # ATN measured in initialization.
+        self.test = {}                            # Near-end ATN and SNR margin (9.5.1).
+        self._gain = deque(maxlen=TEST_WINDOW)    # Received / nominal data power.
+        self._rx_power = self._nominal_power = 0.0
         self.near = {}                  # Counts of near-end anomalies and defects.
         self.far = {}                   # Counts of far-end indicators seen active.
         self.reported = {}              # Conditions the next indicator bits carry.
@@ -60,12 +68,46 @@ class Maintenance(gdmt_data.Overhead):
         self.corrupt_notified = False
         if side == "R":
             self.eoc_endpoint.on_update = self._update_registers
+            self.eoc_endpoint.on_self_test = self.self_test
 
     def _update_registers(self, registers):
-        """REQTPU: refresh the SNR margin register (9.5.1, signed 0.5 dB)."""
-        if self.margins:
-            margin = sum(self.margins.values()) / len(self.margins)
-            registers[7] = bytearray([max(-128, min(127, round(2 * margin))) & 0xFF])
+        """REQTPU: load the current near-end test parameters (9.2.4, 9.5.2).
+
+        The bench updates at once, well inside the 10 s the spec allows.
+        ATN is unsigned 0.5 dB steps (0-127), SNR margin signed 0.5 dB.
+        """
+        if "attenuation" in self.test:
+            registers[6] = bytearray([max(0, min(127, round(2 * self.test["attenuation"])))])
+        if "margin" in self.test:
+            registers[7] = bytearray([max(-128, min(127, round(2 * self.test["margin"]))) & 0xFF])
+
+    @staticmethod
+    def self_test():
+        """SLFTST: bench self test of the data path blocks (register 3).
+
+        Register 3 is vendor discretionary (Table 9-3). The bench writes one
+        byte: 0x00 when every check passes, otherwise bit 0 RS, bit 1 CRC,
+        bit 2 scrambler, bit 3 trellis for each check that failed.
+        """
+        failed = 0
+        message = bytes(range(1, 40))
+        word = bytearray(message + rs.encode(message, 8))
+        word[3] ^= 0xA5
+        word[20] ^= 0x0F
+        try:
+            failed |= (rs.decode(bytes(word), 8)[0] != message) << 0
+        except rs.DecodeFailure:
+            failed |= 1
+        failed |= (gdmt_data.crc8(b"\x00" * 4) != 0 or gdmt_data.crc8(message) == 0) << 1
+        tx, rx = gdmt_data.Scrambler(), gdmt_data.Scrambler(descramble=True)
+        failed |= (rx(tx(message)) != message) << 2
+        bits = [0] * 6 + [2, 4, 6, 8] * 8 + [5]          # 144 data bits after trellis.
+        table = tuple(bitloading.Entry(b, 512) for b in bits)
+        data = trellis.data_bits({k: b for k, b in enumerate(bits, 1)})
+        frame = bytes((i * 37) & 0xFF for i in range(data // 8))
+        failed |= (trellis.decode(trellis.encode(frame, table), table)[:len(frame)]
+                   != frame) << 3
+        return bytes([failed])
 
     # Transmitter side (gdmt_data.Overhead) -----------------------------------
     @property
@@ -126,10 +168,19 @@ class Maintenance(gdmt_data.Overhead):
         return self.rx_table
 
     def observe_symbol(self, points, decided, pilot=None):
-        """Decision errors per tone and received power for LOS (9.3.1.3)."""
+        """Decision errors per tone and received power for LOS (9.3.1.3).
+
+        The data tones' received power against that of the decided points
+        tracks any change in loop loss since training, for ATN (9.5.1).
+        """
         for k, z in decided.items():
-            e = points[k] - z
+            if k == pilot:
+                continue
+            y = points[k]
+            e = y - z
             self._mse[k] = self._mse.get(k, 0.0) + (e.real * e.real + e.imag * e.imag)
+            self._rx_power += y.real * y.real + y.imag * y.imag
+            self._nominal_power += z.real * z.real + z.imag * z.imag
         self._symbols += 1
         if pilot is not None:
             power = abs(points[pilot]) ** 2
@@ -165,7 +216,15 @@ class Maintenance(gdmt_data.Overhead):
         if self._symbols:
             mse = {k: v / self._symbols for k, v in self._mse.items()}
             self.margins = oam.tone_margins(mse, self.rx_table, self.gap_db)
+        if self._nominal_power and not self.defects["los"]:
+            self._gain.append(self._rx_power / self._nominal_power)
+            gain = sum(self._gain) / len(self._gain)
+            self.test["attenuation"] = self.trained_attenuation - 10 * math.log10(gain)
+        if self.margins:
+            # The tone margins' mean in dB; every loaded tone shares the target BER.
+            self.test["margin"] = sum(self.margins.values()) / len(self.margins)
         self._mse, self._symbols = {}, 0
+        self._rx_power = self._nominal_power = 0.0
         if self.swap and not (self.defects["los"] or self.defects["sef"]):
             self._maybe_request()
         self.rx_superframe += 1
@@ -357,7 +416,8 @@ class Maintenance(gdmt_data.Overhead):
 
     def report(self):
         out = {"near": dict(self.near), "far": dict(self.far),
-               "defects": dict(self.defects), "swaps": list(self.swaps)}
+               "defects": dict(self.defects), "swaps": list(self.swaps),
+               "test": {k: round(v, 1) for k, v in self.test.items()}}
         if self.side == "C":
             out.update(eoc=list(self.eoc_endpoint.results), lpr=self.eoc_endpoint.lpr, gasps=self.eoc_endpoint.gasps,
                        autonomous=bytes(self.eoc_endpoint.autonomous))

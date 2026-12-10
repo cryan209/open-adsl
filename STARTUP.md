@@ -199,7 +199,8 @@ After C-SEGUE3 and R-SEGUE5 each transmitter sends superframes: data frames
 0 to 67, then a synchronization symbol (§7.4.1.1). Every bearer channel
 with bytes in the selected option carries its own numbered ATM cell
 stream, in the fast buffer, the interleaved buffer or both (dual latency).
-S = 1 throughout. Each step is in `gdmt_data.py` unless noted:
+The interleaved buffer may span S = 1, 2, 4, 8 or 16 symbols per RS
+codeword. Each step is in `gdmt_data.py` unless noted:
 
 | Step | Spec | Bench |
 | --- | --- | --- |
@@ -209,6 +210,7 @@ S = 1 throughout. Each step is in `gdmt_data.py` unless noted:
 | CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe of each buffer, sent in frame 0 with crc_i in bit i. |
 | Scrambler | §7.5 | d'n = dn ⊕ d'n-18 ⊕ d'n-23, LSB first, continuous across frames. |
 | Reed-Solomon | §7.6.1 | `rs.py`: GF(256) from x^8+x^4+x^3+x^2+1, roots α^0..α^(R-1). Corrects up to R/2 byte errors. |
+| S > 1 | §7.4.1.2.2, eq. 7-7, Table 7-7 | One interleaved codeword holds S mux frames and RI = S × RSI parity bytes, so each symbol carries NI = (S·KI + RI)/S bytes. C-RATES and R-MSG-RA carry RSI, parity per symbol. The codeword closes only after its last mux frame, so the transmitter's FEC output starts with (S − 1)·NI fill bytes and the receiver drops them. Rate adaptation halves S while S·KI + RI would exceed 255. S = 1/2 (§7.6.4, optional) is not modelled. |
 | Interleaver | §7.6.3 | Byte i is delayed by (D-1)·i. A dummy byte is added when N is even. |
 | Tone ordering | §7.7 | Fast bytes, then interleaved bytes, go LSB first to tones sorted by bit count, then by tone index. |
 | Trellis code | §7.8.1-7.8.3 | `trellis.py`: Wei's 16-state 4-D code over pairs of ordered tones. A leading (0, y) pair is used when an odd number of tones is loaded, and the last two pairs return the encoder to state 0. The receiver is a 16-state Viterbi decoder. |
@@ -246,6 +248,8 @@ The two ends share no state, so everything crosses the line.
 | EOC message | §9.2.2, Table 9-1, Figure 7-6 | 13 bits: address, data/opcode, odd/even, autonomous/protocol, 8 information bits. eoc6-1 go in the even-frame byte and eoc13-7 in the odd-frame byte, with bit 0 = 1. |
 | EOC protocol | §9.2.4-9.2.5, Figures 9-1 and 9-2 | The ATU-C `EocMaster` runs a script, keeps at most 3 messages outstanding and needs 3 identical consecutive answers. The ATU-R `EocSlave` acts on the third identical message: it echoes it, holds latched REQCOR/NOTCOR, reads registers with NEXT (odd/even alternating, then EOD) and writes registers 4-5. Reads of registers 9-F answer UTC. |
 | Registers | §9.2.6, Table 9-3 | Vendor ID, version, serial number, self test, two vendor registers, attenuation and SNR margin from initialization, and the 30-byte configuration register (BF/BI, RSF, RSI, S, D). |
+| Test parameters | §§9.2.4, 9.5 | Each end keeps near-end ATN and SNR margin. ATN is the trained attenuation corrected by the change in received data-tone power over the last 1 s (58 superframes). SNR margin is the mean of the per-tone margins. REQTPU loads both into registers 6 and 7 (0.5 dB steps: ATN unsigned, margin signed). |
+| Self test | §9.2.4, Table 9-3 | SLFTST runs RS, CRC, scrambler and trellis checks. Register 3, which the spec leaves to the vendor, holds 0x00 for pass or a bit per failed check. |
 | CRC corruption | §9.2.5.3 | REQCOR: the ATU-R inverts its transmitted CRC until REQEND or RTN. NOTCOR: the ATU-C does the same downstream until NOTEND. Each receiver counts CRC anomalies, and its far end sees FEBE. |
 | Dying gasp | §9.2.5.4 | The ATU-R sends 6 autonomous DGASP messages, then goes quiet. The ATU-C declares far-end LPR when 4 of the last 6 slots (12 EOC bytes) carry it. |
 | AOC | §11.1 | `00` stuffing. Each message is sent 5 times back to back, with at least 20 stuffing bytes between messages. The receiver acts on 3 identical copies. |

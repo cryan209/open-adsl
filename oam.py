@@ -85,6 +85,7 @@ class EocSlave:
         self.gasps = 0
         self.executed = []
         self.on_update = None          # Callback for REQTPU.
+        self.on_self_test = None       # Callback for SLFTST: returns register 3.
 
     def receive(self, m):
         if not m.protocol:
@@ -187,7 +188,8 @@ class EocSlave:
         elif op == NOTEND:
             self.latched.discard("NOTCOR")
         elif op == SLFTST:
-            self.registers[3] = bytearray([0x00])       # Self test passed.
+            result = self.on_self_test() if self.on_self_test else b"\x00"
+            self.registers[3] = bytearray(result)
         elif op == REQTPU and self.on_update:
             self.on_update(self.registers)
 

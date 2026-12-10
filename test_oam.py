@@ -104,6 +104,19 @@ class EocProtocolTests(unittest.TestCase):
         self.assertTrue(master.lpr)
 
 
+class TestParameterTests(unittest.TestCase):
+    def test_reqtpu_and_self_test_registers(self):
+        import maintenance
+        m = maintenance.Maintenance("R", registers=REGISTERS)
+        m.test = {"attenuation": 12.3, "margin": -1.5}
+        master, slave = run([("command", "REQTPU"), ("read", 6), ("read", 7),
+                             ("command", "SLFTST"), ("read", 3)], slave=m.eoc_endpoint)
+        results = [r[1] for r in master.results]
+        self.assertEqual(results[1], bytes([25]))            # 12.5 dB in 0.5 dB steps.
+        self.assertEqual(results[2], bytes([(-3) & 0xFF]))   # Signed: -1.5 dB.
+        self.assertEqual(results[4], b"\x00")                # Self test passed.
+
+
 class IndicatorTests(unittest.TestCase):
     def test_idle_is_all_ones(self):
         self.assertEqual(oam.indicator_bytes({}), (0xFF, 0xFF, 0xFF))
