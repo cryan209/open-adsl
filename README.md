@@ -1,0 +1,64 @@
+# Open ADSL bench
+
+Open ADSL is a software bench for bringing up an ADSL link one layer at a
+time. The first target is the A43 signalling family in the 1999 edition of
+ITU-T G.994.1 (G.hs), followed by G.992.1 Annex A (G.dmt over POTS).
+
+## Run the bench
+
+The bench uses Python 3 and the standard library.
+
+```sh
+python3 -m unittest -v
+python3 ghs_startup.py
+python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
+python3 gdmt_training.py --gain=-0.27 --noise 0.05
+```
+
+The startup sequencer shows the remote-initiated duplex exchange. The PCM
+bench continues through capability exchange and mode selection. Both endpoints
+report `G.dmt Annex A (R-ACK2, ATM)` under the default capabilities after
+G.hs cleardown. Use `python3 ghs_pcm.py --startup-only` to stop at the first
+transaction boundary. See the [startup notes](STARTUP.md) for the message flow
+and channel assumptions.
+
+### Generate and inspect WAV vectors
+
+`r` is the remote endpoint and `c` is the central endpoint. With no
+`--signal`, the startup vector defaults to R-TONES-REQ for `r` and C-TONES
+for `c`. The other choices are R-TONE1, C-GALF1, R-FLAG1, and C-FLAG1.
+
+```sh
+python3 ghs.py generate r /tmp/ghs-r.wav
+python3 ghs.py inspect r /tmp/ghs-r.wav
+python3 ghs.py generate c /tmp/ghs-galf.wav --signal C-GALF1
+python3 ghs.py inspect c /tmp/ghs-galf.wav --signal C-GALF1
+python3 ghs.py encode c /tmp/ghs-frame.wav --hex 7e7d1234
+python3 ghs.py decode c /tmp/ghs-frame.wav
+```
+
+The final command prints `7e7d1234`. WAV vectors use mono signed 16-bit PCM
+at 1,104,000 samples/s and uncalibrated levels. They are intended for offline
+analysis. The WAV receiver starts at sample zero by default and accepts a
+known onset via `--offset`. Isolated DBPSK vectors include a bench reference
+symbol so each can be decoded independently.
+
+## ITU-T specifications
+
+The [standards index](specs/README.md) provides official PDFs, edition
+details, and a guide to the sections used by the bench. To download and
+verify the collection locally, run `sh specs/fetch.sh`. Use
+`sh specs/fetch.sh --check` to verify an existing copy.
+
+## Implementation roadmap
+
+1. Extend the G.hs receiver to track sample-clock drift and recover from
+   damaged transactions.
+2. Continue G.dmt initialization from the C-ECT boundary through the rest of
+   training, channel analysis, and exchange.
+3. Add the DMT data path and verify it with an independent peer.
+
+Current verification covers offline G.hs startup, streaming frames, Annex A
+mode selection, and G.dmt training through C-REVERB1 power cut-back and
+C-PILOT2. Echo-canceller training, channel analysis, exchange and hardware
+interoperability are still pending.

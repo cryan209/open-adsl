@@ -1,0 +1,49 @@
+# ITU-T ADSL specifications
+
+The collection pins English editions for offline development and includes
+the original G.hs and G.dmt corrigenda. ITU retains copyright. The PDFs are
+stored in the Git-ignored `specs/pdfs/` directory. The catalogue links below
+list the available amendments and corrections by recommendation.
+
+```sh
+sh specs/fetch.sh
+sh specs/fetch.sh --check
+```
+
+The fetch script uses `curl`, `unzip`, and `shasum`. It checks each PDF
+against the recorded SHA-256 digest before installing it. G.992.3 and
+G.992.5 each come as an archive containing a core document and an Annex C
+document.
+
+## Implementation references
+
+| Edition | Where it applies | Official files |
+| --- | --- | --- |
+| [G.994.1 (1999)](https://www.itu.int/rec/T-REC-G.994.1-199907-S/en) | G.hs handshake used by this bench. The PDF says 06/99 and the catalogue says 07/99. | [Base PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.994.1-199907-S%21%21PDF-E&lang=e&type=items), [Corrigendum 1](https://www.itu.int/rec/dologin.asp?id=T-REC-G.994.1-200004-S%21Cor1%21PDF-E&lang=e&type=items) |
+| [G.992.1 (1999)](https://www.itu.int/rec/T-REC-G.992.1/en) | G.dmt. Annex A is the planned target for ADSL over POTS. | [Base PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items), [Corrigendum 1](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200111-I%21Cor1%21PDF-E&lang=e&type=items), [Corrigendum 2](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200207-I%21Cor2%21PDF-E&lang=e&type=items) |
+
+| Implementation area | G.994.1 (1999) reference |
+| --- | --- |
+| A43 carriers and DBPSK in `ghs.py` | §6.1.1, Table 1, and §6.2 |
+| Frame flags, FCS, and octet transparency in `ghs.py` | §8.2 through §8.4 |
+| R-TONES-REQ through C-FLAG1 in `ghs_startup.py` and `ghs_pcm.py` | §3.4 for GALF and §11.1.1, Figure 14, for duplex startup |
+| Capabilities and mode negotiation in `ghs_negotiation.py` | §§7 and 9, Transactions C and A (§10.1), Corrigendum 1 Table 11-1, and G.992.1 §§10.2–10.3 |
+| PCM session cleardown in `ghs_pcm.py` | §11.3 and Figure 18 |
+
+## Related DSL recommendations
+
+| Edition | Subject | Official file |
+| --- | --- | --- |
+| [G.992.2 (1999)](https://www.itu.int/rec/T-REC-G.992.2/en) | Splitterless ADSL (G.lite) | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.2-199907-I%21%21PDF-E&lang=e&type=items) |
+| [G.992.3 (2009)](https://www.itu.int/rec/T-REC-G.992.3/en) | ADSL2 | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.3-200904-I%21%21ZPF-E&lang=e&type=items) |
+| [G.992.4 (2002)](https://www.itu.int/rec/T-REC-G.992.4/en) | Splitterless ADSL2 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.4-200207-I%21%21PDF-E&lang=e&type=items) |
+| [G.992.5 (2009)](https://www.itu.int/rec/T-REC-G.992.5/en) | ADSL2+ | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.5-200901-I%21%21ZPF-E&lang=e&type=items) |
+| [G.996.1 (2001)](https://www.itu.int/rec/T-REC-G.996.1/en) | DSL transceiver testing | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.996.1-200102-I%21%21PDF-E&lang=e&type=items) |
+| [G.997.1 (2019)](https://www.itu.int/rec/T-REC-G.997.1/en) | Physical layer management | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.997.1-201902-I%21%21PDF-E&lang=e&type=items) |
+| [G.998.4 (2018)](https://www.itu.int/rec/T-REC-G.998.4/en) | Impulse noise protection | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.998.4-201811-I%21%21PDF-E&lang=e&type=items) |
+| [G-series Supplement 50 (2011)](https://www.itu.int/rec/T-REC-G.Sup50/en) | Overview of the DSL standards family | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.Sup50-201109-I%21%21PDF-E&lang=e&type=items) |
+
+The [G.994.1 catalogue](https://www.itu.int/rec/T-REC-G.994.1/en) also
+lists later handshake editions and amendments. See the
+[ITU copyright notice](https://www.itu.int/itudoc/about/copyrght.htm)
+for the terms covering ITU documents.
