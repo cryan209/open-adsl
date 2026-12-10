@@ -1,0 +1,361 @@
+"""G.992.1 SHOWTIME data path for single-latency interleaved transport.
+
+Transmitter (7.4-7.11): mux data frame with the merged sync byte (7.4.3.2),
+superframe CRC-8 (7.4.1.5), scrambler (7.5), Reed-Solomon (7.6.1),
+convolutional interleaver (7.6.3), tone ordering (7.7), constellation
+encoder without trellis (7.8.4, 7.9) and gain scaling (7.10). The receiver
+inverts each step. The upstream path (8.4-8.10) uses the same algorithms.
+"""
+from dataclasses import dataclass
+from functools import lru_cache
+import math
+
+import rs
+
+FRAMES = 68                 # Data frames per superframe (7.4.1.1).
+NO_SYNC_ACTION = 0b00001100  # Table 7-3/7-4: sc5,sc4 = 00, sc3,sc2 = 11, sc0 = 0.
+AOC_IDLE = 0x00
+INDICATORS_IDLE = 0xFF      # Indicator bits are active low (Table 7-2).
+CRC8_POLY = 0x1D            # G(D) = D^8 + D^4 + D^3 + D^2 + 1 (7-13).
+
+
+# --- Constellation encoder (7.8.4) ------------------------------------------
+
+_TOP_BITS = {  # Table 7-12: v(b-1)..v(b-5) -> (Xc Xc-1, Yc Yc-1)
+    0b00000: (0b00, 0b00), 0b00001: (0b00, 0b00), 0b00010: (0b00, 0b00), 0b00011: (0b00, 0b00),
+    0b00100: (0b00, 0b11), 0b00101: (0b00, 0b11), 0b00110: (0b00, 0b11), 0b00111: (0b00, 0b11),
+    0b01000: (0b11, 0b00), 0b01001: (0b11, 0b00), 0b01010: (0b11, 0b00), 0b01011: (0b11, 0b00),
+    0b01100: (0b11, 0b11), 0b01101: (0b11, 0b11), 0b01110: (0b11, 0b11), 0b01111: (0b11, 0b11),
+    0b10000: (0b01, 0b00), 0b10001: (0b01, 0b00), 0b10010: (0b10, 0b00), 0b10011: (0b10, 0b00),
+    0b10100: (0b00, 0b01), 0b10101: (0b00, 0b10), 0b10110: (0b00, 0b01), 0b10111: (0b00, 0b10),
+    0b11000: (0b11, 0b01), 0b11001: (0b11, 0b10), 0b11010: (0b11, 0b01), 0b11011: (0b11, 0b10),
+    0b11100: (0b01, 0b11), 0b11101: (0b01, 0b11), 0b11110: (0b10, 0b11), 0b11111: (0b10, 0b11),
+}
+_B3 = {0: (1, 1), 1: (1, -1), 2: (-1, 1), 3: (-1, -1),   # Figure 7-19.
+       4: (-3, 1), 5: (1, 3), 6: (-1, -3), 7: (3, -1)}
+
+
+def _signed(bits):
+    """Two's complement value of a bit list, most significant bit first."""
+    value = 0
+    for bit in bits:
+        value = value << 1 | bit
+    return value - (1 << len(bits)) if bits[0] else value
+
+
+def point(label, b):
+    """Odd-integer (X, Y) for a b-bit label {v(b-1)..v0}."""
+    if not 2 <= b <= 15 or not 0 <= label < 1 << b:
+        raise ValueError("label outside a 2..15-bit constellation")
+    v = [(label >> i) & 1 for i in range(b)]
+    if b % 2 == 0:
+        x = [v[i] for i in range(b - 1, 0, -2)] + [1]       # v(b-1), v(b-3), ..., v1, 1
+        y = [v[i] for i in range(b - 2, -1, -2)] + [1]      # v(b-2), v(b-4), ..., v0, 1
+        return _signed(x), _signed(y)
+    if b == 3:
+        return _B3[label]
+    top = label >> (b - 5)
+    xc, yc = _TOP_BITS[top]
+    x = [xc >> 1, xc & 1] + [v[i] for i in range(b - 4, 0, -2)] + [1]
+    y = [yc >> 1, yc & 1] + [v[i] for i in range(b - 5, -1, -2)] + [1]
+    return _signed(x), _signed(y)
+
+
+@lru_cache(maxsize=None)
+def constellation(b):
+    """Label -> point map, its inverse, and the RMS scale to unit 4-QAM power."""
+    points = {label: point(label, b) for label in range(1 << b)}
+    inverse = {p: label for label, p in points.items()}
+    if len(inverse) != len(points):
+        raise AssertionError(f"{b}-bit constellation labels collide")
+    energy = sum(x * x + y * y for x, y in points.values()) / len(points)
+    limit = max(max(abs(x), abs(y)) for x, y in points.values())
+    return points, inverse, math.sqrt(2 / energy), limit
+
+
+def modulate(label, b):
+    """Constellation point scaled to the MEDLEY 4-QAM power (|X+jY|^2 = 2)."""
+    points, _, scale, _ = constellation(b)
+    x, y = points[label]
+    return complex(x, y) * scale
+
+
+def demodulate(z, b):
+    """Nearest label for a received point in the same scaling."""
+    _, inverse, scale, limit = constellation(b)
+    u, w = z.real / scale, z.imag / scale
+
+    def odd(v):
+        return max(-limit, min(limit, 2 * math.floor(v / 2) + 1))
+    x0, y0 = odd(u), odd(w)
+    best = None
+    for dx in (0, -2, 2, -4, 4):
+        for dy in (0, -2, 2, -4, 4):
+            p = (x0 + dx, y0 + dy)
+            if p in inverse:
+                d = (p[0] - u) ** 2 + (p[1] - w) ** 2
+                if best is None or d < best[0]:
+                    best = (d, inverse[p])
+    if best is None:
+        raise ValueError("no constellation point near the received value")
+    return best[1]
+
+
+# --- Tone ordering (7.7) ----------------------------------------------------
+
+def tone_order(bits):
+    """Tones in extraction order: by bit count, then by tone index (7.7).
+
+    `bits` maps tone -> b. Tones carrying no bits are left out.
+    """
+    return [k for b in range(16) for k in sorted(t for t, n in bits.items() if n == b) if b]
+
+
+def map_frame(frame, table):
+    """Split a constellation-encoder input frame across the ordered tones.
+
+    `table` is the B&G table (tuple of Entry, tone i at index i-1). Bits are
+    taken least significant first; the first bit extracted is v0 (7.9.1).
+    Returns {tone: complex point including g_i}.
+    """
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    stream = int.from_bytes(frame, "little")
+    total = sum(bits.values())
+    if total != 8 * len(frame):
+        raise ValueError(f"frame has {8 * len(frame)} bits, table carries {total}")
+    out = {}
+    for k in tone_order(bits):
+        b = bits[k]
+        label = stream & ((1 << b) - 1)
+        stream >>= b
+        out[k] = modulate(label, b) * table[k - 1].gain / 512
+    return out
+
+
+def unmap_frame(points, table):
+    """Inverse of map_frame for equalized received points."""
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    stream, shift = 0, 0
+    for k in tone_order(bits):
+        b = bits[k]
+        gain = table[k - 1].gain / 512
+        stream |= demodulate(points[k] / gain, b) << shift
+        shift += b
+    return stream.to_bytes(shift // 8, "little")
+
+
+# --- Scrambler (7.5) and superframe CRC (7.4.1.5) ----------------------------
+
+class Scrambler:
+    """d'n = dn ⊕ d'n-18 ⊕ d'n-23 on the LSB-first bit stream of a buffer."""
+
+    def __init__(self, descramble=False):
+        self.state = 0          # Last 23 scrambled bits, most recent in bit 0.
+        self.descramble = descramble
+
+    def __call__(self, data):
+        out = bytearray()
+        state = self.state
+        for byte in data:
+            result = 0
+            for i in range(8):
+                bit = (byte >> i) & 1
+                feedback = ((state >> 17) ^ (state >> 22)) & 1   # d'n-18, d'n-23
+                result |= (bit ^ feedback) << i
+                line = bit if self.descramble else bit ^ feedback  # The scrambled bit.
+                state = ((state << 1) | line) & ((1 << 23) - 1)
+            out.append(result)
+        self.state = state
+        return bytes(out)
+
+
+def crc8(data):
+    """crc(D) = M(D)·D^8 mod G(D), bytes clocked in LSB first.
+
+    Returns the sync-byte value: crc7 in the MSB down to crc0 in the LSB,
+    where c0 is the D^7 coefficient (Figure 7-6).
+    """
+    register = 0
+    for byte in data:
+        for i in range(8):
+            feedback = ((register >> 7) ^ (byte >> i)) & 1
+            register = (register << 1) & 0xFF
+            if feedback:
+                register ^= CRC8_POLY
+    # register bit 7 holds c0 ... bit 0 holds c7; the byte wants c_i in bit i.
+    return int(f"{register:08b}"[::-1], 2)
+
+
+# --- Convolutional interleaver (7.6.3) ----------------------------------------
+
+class Interleaver:
+    """Byte i of each codeword is delayed by (D-1)·i bytes.
+
+    An even codeword length gets a leading dummy byte, which is interleaved
+    with no delay and removed from the output (7.6.3).
+    """
+
+    def __init__(self, n, depth):
+        if depth & (depth - 1) or depth < 1:
+            raise ValueError("interleave depth must be a power of 2")
+        self.n, self.depth = n, depth
+        self.dummy = n % 2 == 0
+        self.width = n + self.dummy            # Odd interleaver codeword length.
+        self.slots = {}
+        self.codeword = 0
+        self.next_slot = 0
+
+    def push(self, codeword):
+        """Interleave one codeword; return the n bytes now due on the line."""
+        if len(codeword) != self.n:
+            raise ValueError("wrong codeword length")
+        word = ([0] if self.dummy else []) + list(codeword)
+        base = self.codeword * self.width
+        for i, byte in enumerate(word):
+            self.slots[base + self.depth * i] = byte
+        self.codeword += 1
+        out = bytearray()
+        for t in range(self.next_slot, self.codeword * self.width):
+            if self.dummy and t % self.width == 0:
+                self.slots.pop(t, None)
+                continue
+            out.append(self.slots.pop(t, 0))
+        self.next_slot = self.codeword * self.width
+        return bytes(out)
+
+
+class Deinterleaver:
+    def __init__(self, n, depth):
+        self.n, self.depth = n, depth
+        self.dummy = n % 2 == 0
+        self.width = n + self.dummy
+        self.inverse_depth = pow(depth, -1, self.width)
+        self.pending = {}
+        self.next_slot = 0
+        self.next_codeword = 0
+
+    def push(self, data):
+        """Accept line bytes; return the codewords that are now complete."""
+        for byte in data:
+            if self.dummy and self.next_slot % self.width == 0:
+                self._place(self.next_slot, 0)
+                self.next_slot += 1
+            self._place(self.next_slot, byte)
+            self.next_slot += 1
+        done = []
+        while True:
+            # Codeword j is complete once its last byte's slot has arrived.
+            last = self.next_codeword * self.width + self.depth * (self.width - 1)
+            if self.next_slot <= last:
+                break
+            word = self.pending.pop(self.next_codeword)
+            done.append(bytes(word[self.dummy:]))
+            self.next_codeword += 1
+        return done
+
+    def _place(self, t, byte):
+        i = t * self.inverse_depth % self.width
+        j = (t - self.depth * i) // self.width
+        if j < self.next_codeword:
+            return                        # Fill from before the first codeword.
+        self.pending.setdefault(j, [0] * self.width)[i] = byte
+
+
+# --- Framing (7.4.1, 7.4.3.2) -----------------------------------------------
+
+def overhead_role(frame):
+    """Table 7-6 role of the merged sync byte in data frame 0..67."""
+    if frame == 0:
+        return "crc"
+    if frame in (1, 34, 35):
+        return "ib"
+    if frame % 4 in (2, 3):
+        return "eoc"
+    return "aoc"
+
+
+@dataclass(frozen=True)
+class PathConfig:
+    """One direction's single-latency interleaved path (S = 1)."""
+    payload: int     # Bearer bytes per frame: BI(AS0) down, BI(LS0) up.
+    parity: int      # RI (= RSI with S = 1).
+    depth: int       # Interleave depth D.
+
+    @property
+    def k(self):
+        return 1 + self.payload        # KI: sync byte plus bearer bytes.
+
+    @property
+    def n(self):
+        return self.k + self.parity    # NI bytes per DMT symbol.
+
+
+class Framer:
+    """Transmit side from bearer bytes to constellation-encoder input frames."""
+
+    def __init__(self, config):
+        self.config = config
+        self.scrambler = Scrambler()
+        self.interleaver = Interleaver(config.n, config.depth)
+        self.frame = 0
+        self.crc_bytes = bytearray()
+        self.last_crc = 0
+
+    def push(self, bearer):
+        """Build data frame `self.frame` from one frame's bearer bytes."""
+        if len(bearer) != self.config.payload:
+            raise ValueError("wrong bearer byte count")
+        position = self.frame % FRAMES
+        if position == 0 and self.frame:
+            self.last_crc = crc8(self.crc_bytes)
+            self.crc_bytes = bytearray()
+        role = overhead_role(position)
+        sync = {"crc": self.last_crc, "ib": INDICATORS_IDLE, "eoc": NO_SYNC_ACTION,
+                "aoc": AOC_IDLE}[role]
+        mux = bytes([sync]) + bytes(bearer)
+        self.crc_bytes += mux[1:] if position == 0 else mux
+        self.frame += 1
+        scrambled = self.scrambler(mux)
+        codeword = scrambled + rs.encode(scrambled, self.config.parity)
+        return self.interleaver.push(codeword)
+
+
+@dataclass
+class FrameReport:
+    frame: int
+    bearer: bytes
+    sync: int
+    corrected: int
+
+
+class Deframer:
+    """Receive side: line frames back to bearer bytes, with RS and CRC counts."""
+
+    def __init__(self, config):
+        self.config = config
+        self.deinterleaver = Deinterleaver(config.n, config.depth)
+        self.descrambler = Scrambler(descramble=True)
+        self.frame = 0
+        self.crc_bytes = bytearray()
+        self.corrected = self.uncorrectable = 0
+        self.crc_checked = self.crc_errors = 0
+
+    def push(self, line):
+        reports = []
+        for codeword in self.deinterleaver.push(line):
+            try:
+                message, fixed = rs.decode(codeword, self.config.parity)
+                self.corrected += fixed
+            except rs.DecodeFailure:
+                message, fixed = codeword[:self.config.k], 0
+                self.uncorrectable += 1
+            mux = self.descrambler(message)
+            position = self.frame % FRAMES
+            if position == 0 and self.frame:
+                self.crc_checked += 1
+                self.crc_errors += crc8(self.crc_bytes) != mux[0]
+                self.crc_bytes = bytearray()
+            self.crc_bytes += mux[1:] if position == 0 else mux
+            reports.append(FrameReport(self.frame, mux[1:], mux[0], fixed))
+            self.frame += 1
+        return reports

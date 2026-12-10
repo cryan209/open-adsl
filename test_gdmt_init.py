@@ -106,6 +106,18 @@ class ShowtimeTests(unittest.TestCase):
                                delta=0.3)
         self.assertLess(self.t["R-SHOWTIME"] / FS, 11.3)
 
+    def test_showtime_carries_atm_cells_error_free_both_ways(self):
+        for name, counts in (("downstream", self.result.downstream),
+                             ("upstream", self.result.upstream)):
+            with self.subTest(name):
+                self.assertIsNotNone(counts)
+                self.assertEqual(counts["cell_state"], "SYNC")
+                self.assertGreater(counts["cells"], 10)
+                self.assertGreaterEqual(counts["crc_checked"], 2)
+                for key in ("uncorrectable", "crc_errors", "hec_errors", "damaged_cells",
+                            "sequence_gaps"):
+                    self.assertEqual(counts[key], 0, key)
+
     def test_fixed_durations_from_figures_10_5_and_10_6(self):
         self.assertEqual(self.symbols("C-SEGUE1", "C-RATES1", N), 10)
         self.assertEqual(self.symbols("R-SEGUE1", "R-REVERB3", N), 10)

@@ -57,13 +57,21 @@ transceiver training, channel analysis and exchange, ending when both ends
 enter SHOWTIME with agreed rates and bits-and-gains tables. See the
 [startup notes](STARTUP.md#channel-analysis-and-exchange) for details.
 
+In SHOWTIME both ends carry ATM cells over the G.992.1 data path in
+`gdmt_data.py`, `rs.py` and `atm.py`. The path covers reduced-overhead
+framing with a merged sync byte, superframe CRC-8, scrambling,
+Reed-Solomon coding, convolutional interleaving, tone ordering and the
+constellation encoder. Each receiver demodulates the first superframes and
+reports RS corrections, CRC and HEC errors and lost or damaged cells. See
+[SHOWTIME data path](STARTUP.md#showtime-data-path).
+
 ## Implementation roadmap
 
 1. Extend the G.hs receiver to track sample-clock drift and recover from
    damaged transactions.
-2. Add the DMT data path: framing, Reed-Solomon, interleaving and the
-   constellation encoder, driven by the SHOWTIME tables. Verify it with an
-   independent peer.
+2. Extend the data path with the fast buffer, the remaining bearers, full
+   overhead framing, EOC/AOC messaging, bit swap and trellis coding. Verify
+   it with an independent peer.
 3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 
 Current verification covers offline G.hs startup, streaming frames, Annex A
@@ -71,4 +79,6 @@ mode selection, and G.992.1 Annex A initialization through C-SHOWTIME and
 R-SHOWTIME for both the R-ACK1 and R-ACK2 sequences. That includes power
 cut-back, cyclic-prefix alignment, every control message and its CRC, MEDLEY
 SNR estimation, rate adaptation, and the resets that CRC errors, timeouts
-and failed options cause. Hardware interoperability is still pending.
+and failed options cause. It also covers error-free ATM cell delivery in
+both directions in SHOWTIME, with the constellations checked against
+Figures 7-17 to 7-20. Hardware interoperability is still pending.

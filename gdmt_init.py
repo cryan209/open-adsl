@@ -14,7 +14,9 @@ from functools import lru_cache
 import math
 import random
 
+import atm
 import bitloading
+import gdmt_data
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
 from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
                            R_MSG1, R_MSG2, R_MSG_CARRIERS, R_MSG_RA, Latency, MessageError,
@@ -78,6 +80,7 @@ class Profile:
     framing: int = 3              # Reduced overhead, merged fast and sync bytes.
     ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
     faults: frozenset = frozenset()   # Message names whose first bit is flipped.
+    showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -293,6 +296,18 @@ def best_option(options, direction, bmax):
     return max(fits, key=lambda i: (options[i - 1].kbps(direction), -i), default=None)
 
 
+def test_payload(sequence):
+    """Bench cell payload: a 32-bit sequence number and a derived pattern."""
+    return sequence.to_bytes(4, "big") + bytes((sequence * 7 + i) & 0xFF for i in range(44))
+
+
+def path(option, direction):
+    """Single-latency interleaved path of a selected rate option."""
+    if direction == "down":
+        return gdmt_data.PathConfig(sum(option.bi[:7]), option.down.rsi, option.down.depth)
+    return gdmt_data.PathConfig(sum(option.bi[7:]), option.up.rsi, option.up.depth)
+
+
 def flipped(bits, name, faults, at=0):
     """Bench fault injection: corrupt one message bit after its CRC is formed."""
     bits = list(bits)
@@ -351,6 +366,50 @@ class Endpoint:
 
     def bytes_8(self, equalizer, symbols, carriers):
         return [bit for s in symbols for bit in bits_of(equalizer.byte(s, carriers), 8)]
+
+    # SHOWTIME (7.4-7.11, 8.4-8.11) -------------------------------------------
+    def send_data(self, config, table, scale, sync, vci, pilot=None):
+        """Data frames 0..67 then the sync symbol, superframe after superframe."""
+        framer = gdmt_data.Framer(config)
+        source = atm.CellSource(lead_in=8)
+        sequence = 0
+        frame = 0
+        while True:
+            for _ in range(gdmt_data.FRAMES):
+                while len(source.queue) < config.payload // atm.CELL + 2:
+                    source.submit(atm.header(0, vci), test_payload(sequence))
+                    sequence += 1
+                bins = gdmt_data.map_frame(framer.push(source.take(config.payload)), table)
+                if pilot is not None:
+                    bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
+                yield with_prefix(synthesize(bins, scale)), \
+                    f"{self.side}-SHOWTIME" if frame == 0 else None
+                frame += 1
+            yield sync, None
+
+    def receive_data(self, equalizer, config, table, superframes):
+        """Demodulate SHOWTIME and run the receive data path."""
+        loaded = [k for k, e in enumerate(table, 1) if e.bits]
+        deframer = gdmt_data.Deframer(config)
+        cells = atm.Delineator()
+        for _ in range(superframes):
+            for _ in range(gdmt_data.FRAMES):
+                symbol = yield ("read", SYMBOL)
+                line = gdmt_data.unmap_frame(equalizer.equalize(symbol, loaded), table)
+                for report in deframer.push(line):
+                    cells.push(report.bearer)
+            yield ("skip", SYMBOL)                     # Synchronization symbol.
+        sequences = [int.from_bytes(c[5:9], "big") for c in cells.cells]
+        damaged = sum(c[5:] != test_payload(q) for c, q in zip(cells.cells, sequences))
+        gaps = sum(b != a + 1 for a, b in zip(sequences, sequences[1:]))
+        self.data = dict(frames=deframer.frame, corrected=deframer.corrected,
+                         uncorrectable=deframer.uncorrectable, crc_checked=deframer.crc_checked,
+                         crc_errors=deframer.crc_errors, cells=len(cells.cells),
+                         idle_cells=cells.idle, hec_errors=cells.hec_errors,
+                         cell_state=cells.state, damaged_cells=damaged, sequence_gaps=gaps)
+        self.log(self.rx_pos, f"checked {superframes} SHOWTIME superframes: "
+                              f"{len(cells.cells)} cells, {deframer.crc_errors} CRC errors")
+        self.done = True
 
 
 class Central(Endpoint):
@@ -460,6 +519,7 @@ class Central(Endpoint):
                 + flipped(with_crc(bits_of(pattern, 8)), "C-RATES2", p.faults))
         labels = {0: "C-MSG2", 4: "C-CRC3", 6: "C-RATES2", 7: "C-CRC4"}
         if up:
+            self.r_msg2_up = up
             self.rates.update(down_option=down, up_option=up,
                               down_kbps=self.c_rates_ra[down - 1].kbps("down"),
                               up_kbps=self.c_rates_ra[up - 1].kbps("up"))
@@ -487,10 +547,8 @@ class Central(Endpoint):
         for i in range(SEGUE):
             yield segue, "C-SEGUE3" if i == 0 else None
         self.final = "C-SHOWTIME"
-        first = True
-        while True:  # Bench placeholder until the data path exists: sync symbols.
-            yield reverb, "C-SHOWTIME" if first else None
-            first = False
+        yield from self.send_data(path(self.c_rates_ra[down - 1], "down"), self.down_table,
+                                  _scale_down(self.n_pcb), reverb, 35, pilot=PILOT_BIN)
 
     def send_bytes(self, bits, labels):
         for i in range(0, len(bits), 8):
@@ -635,8 +693,13 @@ class Central(Endpoint):
         self.r_bg = self.rx_pos
         self.log(self.rx_pos, "received R-B&G")
 
-        found = yield from self.watch_segue(eq, "R-SEGUE5", SHOWTIME_WATCH)
-        self.done = True
+        if (yield from self.watch_segue(eq, "R-SEGUE5", SHOWTIME_WATCH)) is None:
+            self.done = True
+            return
+        yield ("skip", (SEGUE - 1) * SYMBOL)
+        option = self.c_rates_ra[self.r_msg2_up - 1]
+        yield from self.receive_data(eq, path(option, "up"), self.up_table,
+                                     self.profile.showtime_superframes)
 
     def check_down_table(self, table):
         loaded = [e for e in table if e.bits]
@@ -773,11 +836,9 @@ class Remote(Endpoint):
             return
         for i in range(SEGUE):
             yield segue, "R-SEGUE5" if i == 0 else None
-        self.final, self.done = "R-SHOWTIME", True
-        first = True
-        while True:
-            yield reverb, "R-SHOWTIME" if first else None
-            first = False
+        self.final = "R-SHOWTIME"
+        option = self.c_rates_ra[self.c_msg2["option"][1] - 1]
+        yield from self.send_data(path(option, "up"), self.up_table, 1 / 64, reverb, 36)
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
@@ -944,6 +1005,9 @@ class Remote(Endpoint):
                 return
         self.c_segue3 = self.rx_pos
         self.log(self.rx_pos, "received all of C-SEGUE3")
+        option = self.c_rates_ra[self.down_option - 1]
+        yield from self.receive_data(eq, path(option, "down"), self.down_table,
+                                     self.profile.showtime_superframes)
 
 
 # --- Simulation --------------------------------------------------------------
@@ -959,6 +1023,8 @@ class Result:
     rates: dict = field(default_factory=dict)
     down_table: tuple = None   # (ATU-C view, ATU-R view)
     up_table: tuple = None
+    downstream: dict = None    # SHOWTIME receive counts at the ATU-R.
+    upstream: dict = None      # SHOWTIME receive counts at the ATU-C.
 
     @property
     def showtime(self):
@@ -1029,7 +1095,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         limit = 12_000 * N
     elif until == "showtime":
         stop = lambda: c.done and r.done
-        limit = 80_000 * SYMBOL
+        limit = (80_000 + 69 * profile.showtime_superframes) * SYMBOL
     else:
         raise ValueError("until must be 'training' or 'showtime'")
     _simulate(c, r, stop, limit)
@@ -1040,6 +1106,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     if result.showtime:
         result.down_table = (c.down_table, r.down_table)
         result.up_table = (c.up_table, r.up_table)
+        result.downstream = getattr(r, "data", None)
+        result.upstream = getattr(c, "data", None)
     return result
 
 
@@ -1083,6 +1151,12 @@ def main():
           f"attenuation {rates['down_attenuation']:.1f} dB); upstream {rates['up_kbps']} kbit/s "
           f"(option {rates['up_option']}, margin {rates['up_margin']} dB, "
           f"attenuation {rates['up_attenuation']:.1f} dB)")
+    for name, counts in (("downstream", result.downstream), ("upstream", result.upstream)):
+        if counts:
+            print(f"{name} SHOWTIME: {counts['frames']} frames, {counts['cells']} cells, "
+                  f"{counts['corrected']} RS corrections, {counts['uncorrectable']} uncorrectable, "
+                  f"{counts['crc_errors']}/{counts['crc_checked']} CRC errors, "
+                  f"{counts['hec_errors']} HEC errors, {counts['damaged_cells']} damaged cells")
 
 
 if __name__ == "__main__":

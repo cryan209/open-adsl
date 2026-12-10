@@ -178,9 +178,35 @@ Bench choices and limits:
   21 dB smaller in those units, so the same `--noise` costs upstream SNR
   roughly 19 dB more than downstream.
 - The bench has no trellis coding, dual latency, S = 1/2 or fine gain
-  adjustment. After C-SEGUE3, the C-SHOWTIME and R-SHOWTIME placeholders
-  send the sync-symbol pattern until the data path exists.
+  adjustment. After C-SEGUE3 and R-SEGUE5 both ends send SHOWTIME data
+  symbols (see below).
 - The text of G.992.1 (06/99) has two inconsistencies. A.2.3 starts the
   upstream prefix at "C-REVERB3", but the bench follows §10.7.2 and starts
   it at R-REVERB3. Table 10-9 puts NTR at R-MSG1 bit 11, while §10.7.6.5
   says bit 4. The bench sends 0 in both positions.
+
+## SHOWTIME data path
+
+After C-SEGUE3 and R-SEGUE5 each transmitter sends superframes: data frames
+0 to 67, then a synchronization symbol (§7.4.1.1). The bench uses one
+latency path, the interleaved buffer, with AS0 downstream and LS0
+upstream, S = 1 and framing structure 3 (§7.4.3.2). Each step is in
+`gdmt_data.py` unless noted:
+
+| Step | Spec | Bench |
+| --- | --- | --- |
+| Merged sync byte | Table 7-6 | Frame 0 carries the CRC. Frames 1, 34 and 35 carry indicator bits, all 1 (inactive). Frames 4n+2 and 4n+3 carry "no sync action" (`00001100`). Frames 4n and 4n+1 carry AOC idle `00`. |
+| CRC-8 | §7.4.1.5 | G(D) = D^8+D^4+D^3+D^2+1 over the previous superframe, sent in frame 0 with crc_i in bit i. |
+| Scrambler | §7.5 | d'n = dn ⊕ d'n-18 ⊕ d'n-23, LSB first, continuous across frames. |
+| Reed-Solomon | §7.6.1 | `rs.py`: GF(256) from x^8+x^4+x^3+x^2+1, roots α^0..α^(R-1). Corrects up to R/2 byte errors. |
+| Interleaver | §7.6.3 | Byte i is delayed by (D-1)·i. A dummy byte is added when N is even. |
+| Tone ordering | §7.7 | Bits go LSB first to tones sorted by bit count, then by tone index. |
+| Constellation | §§7.8.4, 7.9 | Even b, b = 3 (Figure 7-19), odd b > 3 (Table 7-12). Points are scaled to the MEDLEY 4-QAM power and by g_i. |
+| ATM TC | §7.2.3 | `atm.py`: HEC with the 0x55 coset, idle cells, x^43+1 payload scrambling, and HUNT/PRESYNC/SYNC delineation (ALPHA 7, DELTA 6). |
+
+The downstream pilot (tone 64) keeps the fixed (+1, +1) point. The sync
+symbol is the REVERB pattern without gain scaling (§7.10). Receivers
+reuse the training FEQ, check `Profile.showtime_superframes` superframes
+(default 3) and report the counts in `Result.downstream` and
+`Result.upstream`. The test cells carry a sequence number, so lost,
+repeated and damaged cells are counted as well as RS, CRC and HEC errors.
