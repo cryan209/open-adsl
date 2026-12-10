@@ -103,4 +103,3 @@ if __name__ == "__main__":
     for endpoint in simulate():
         for ms, tx, state in endpoint.trace:
             print(f"{endpoint.side} {ms:4d} ms  {tx:12s}  {state}")
-
