@@ -76,6 +76,7 @@ class Maintenance(gdmt_data.Overhead):
         self._symbols = 0
         self._power = deque(maxlen=LOS_WINDOW)
         self._power_sum = 0.0
+        self._power_symbols = 0
         self._reference = None
         self._los_history = []
         self._sync_misses = self._sync_hits = 0
@@ -226,11 +227,17 @@ class Maintenance(gdmt_data.Overhead):
             self._rx_power += y.real * y.real + y.imag * y.imag
             self._nominal_power += z.real * z.real + z.imag * z.imag
         self._symbols += 1
+        self.observe_power(points, decided, pilot)
+
+    def observe_power(self, points, loaded, pilot=None):
+        """Received power for LOS (9.3.1.3): the pilot downstream, the mean
+        over loaded tones upstream. Alone, for symbols that are not decoded."""
         if pilot is not None:
             power = abs(points[pilot]) ** 2
         else:
-            power = sum(abs(points[k]) ** 2 for k in decided) / max(1, len(decided))
+            power = sum(abs(points[k]) ** 2 for k in loaded) / max(1, len(loaded))
         self._power_sum += power
+        self._power_symbols += 1
 
     def sync_symbol(self, score):
         """End of a received superframe: SEF, LOS, margins and bit swap."""
@@ -244,8 +251,8 @@ class Maintenance(gdmt_data.Overhead):
         elif self._sync_hits >= 2:
             self.defects["sef"] = False
         # LOS: 0.1 s average against the first 0.1 s of SHOWTIME, less 6 dB.
-        self._power.append(self._power_sum / max(1, self._symbols))
-        self._power_sum = 0.0
+        self._power.append(self._power_sum / max(1, self._power_symbols))
+        self._power_sum, self._power_symbols = 0.0, 0
         if self._reference is None and len(self._power) == LOS_WINDOW:
             self._reference = sum(self._power) / LOS_WINDOW
         if self._reference is not None:

@@ -35,6 +35,7 @@ class Failure:
         self.count = 0              # Failure count: declarations so far.
         self.present_s = 0.0
         self.absent_s = 0.0
+        self.persist_s = 0.0        # Active with the condition still present (Annex D).
 
     def update(self, condition, dt, declare=None, clear=None):
         if condition:
@@ -49,6 +50,10 @@ class Failure:
         elif self.active and (self.absent_s >= CLEAR_S - 1e-9 or clear):
             self.active = False
             self.present_s = 0.0
+        elif self.active and condition:
+            self.persist_s += dt
+        if not (self.active and condition):
+            self.persist_s = 0.0
 
 
 @dataclass
@@ -154,12 +159,38 @@ class Monitor:
             for name in ("NCD", "LCD", "NCD-FE", "LCD-FE"):
                 self.failures[name] = Failure()
         self._lpr_fe_seen = False
+        self.stopped = False
+
+    def persistent(self):
+        """G.992.1 D.2.2/D.2.3: 2.5 s of LOS (LOF) failure with the LOS (SEF)
+        defect still present. Returns "LOS", "LOF" or None."""
+        for name in ("LOS", "LOF"):
+            if self.failures[name].persist_s >= DECLARE_S - 1e-9:
+                return name
+        return None
+
+    def stop_showtime(self):
+        """The receiver stops processing SHOWTIME symbols to re-initialize
+        (7.2.1.1.5, 7.2.1.2.5): the line is unavailable from the start of
+        any contiguous SES run, near-end and far-end alike."""
+        if self.stopped:
+            return
+        if self._elapsed_ms > self.seconds * 1000:
+            self._close()
+        for end in (self.near, self.far):
+            if not end.unavailable and end.run:
+                end.counts[end.uas] += len(end.run)
+                end.run = []
+            end.unavailable = True
+        self.stopped = True
 
     def superframe(self, *, crc=0, fec=0, los=False, sef=False, lpr=False,
                    febe=0, ffec=0, los_fe=False, rdi=False, lpr_fe=False,
                    ncd=False, lcd=False, ncd_fe=False, lcd_fe=False,
                    channel=None, atm=None):
         """Primitives of one received superframe (17 ms)."""
+        if self.stopped:
+            return
         s = self.second
         s.crc += crc
         s.fec += fec
@@ -223,7 +254,7 @@ class Monitor:
         """Counters over the closed seconds, plus the open second as if it
         closed now (the current interval as a management read sees it)."""
         saved = self.second, self.seconds, _copy(self.near), _copy(self.far)
-        if self._elapsed_ms > self.seconds * 1000:
+        if self._elapsed_ms > self.seconds * 1000 and not self.stopped:
             self._close()
         counts = {**self.near.provisional(), **self.far.provisional()}
         self.second, self.seconds, self.near, self.far = saved
