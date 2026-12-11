@@ -55,6 +55,8 @@ symbol so each can be decoded independently.
 
 [Interesting ADSL facts](docs/ADSL-FACTS.md) compares one G.dmt tone with
 V.34 and explains the constellation, symbol timing and trellis coding.
+[G.dmt bench notes](docs/ADSL-BENCH-NOTES.md) describe the offline echo and
+multipath experiments and show how to reproduce them.
 
 The [standards index](specs/README.md) provides official PDFs, edition
 details, and a guide to the sections used by the bench. To download and
