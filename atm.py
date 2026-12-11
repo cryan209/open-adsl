@@ -97,6 +97,11 @@ class Delineator:
         self.delineated = 0         # Cells through HEC while in SYNC (G.997.1 CD-P).
         self.idle_bit_errors = 0    # Bit errors in idle cell payloads (IBE-P).
 
+    def lose_alignment(self):
+        """Discard a partial cell when line bytes are missing."""
+        self.buffer.clear()
+        self.state, self.count = "HUNT", 0
+
     def push(self, data):
         self.buffer += data
         while True:

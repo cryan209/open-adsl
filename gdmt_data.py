@@ -247,11 +247,16 @@ class Deinterleaver:
         self.width, self.pads = interleaver_width(self.lengths)
         self.inverse_depth = pow(depth, -1, self.width)
         self.pending = {}
+        self.erased = set()
         self.next_slot = 0
         self.next_codeword = 0
 
     def push(self, data):
         """Accept line bytes; return the codewords that are now complete."""
+        return [word for word, _ in self.push_with_erasures(data)]
+
+    def push_with_erasures(self, data, erased=False):
+        """Return completed codewords with a flag for missing line bytes."""
         data = iter(data)
         while True:
             t = self.next_slot
@@ -265,6 +270,8 @@ class Deinterleaver:
                 break
             if j >= self.next_codeword:
                 self.pending.setdefault(j, [0] * self.width)[i] = byte
+                if erased:
+                    self.erased.add(j)
             self.next_slot += 1
         done = []
         while True:
@@ -274,7 +281,8 @@ class Deinterleaver:
                 break
             pad = self.pads[self.next_codeword % len(self.pads)]
             word = self.pending.pop(self.next_codeword, [0] * self.width)
-            done.append(bytes(word[pad:]))
+            done.append((bytes(word[pad:]), self.next_codeword in self.erased))
+            self.erased.discard(self.next_codeword)
             self.next_codeword += 1
         return done
 
@@ -612,6 +620,7 @@ class FrameReport:
     uncorrectable: bool = False
     aex: int = None
     corrected_codewords: int = 0
+    erased: bool = False
 
 
 class _Receive:
@@ -623,12 +632,14 @@ class _Receive:
         self.descrambler = Scrambler(descramble=True)
         self.frame = 0
         self.crc_bytes = bytearray()
+        self.crc_erased = False
         self.corrected = self.uncorrectable = 0
         self.crc_checked = self.crc_errors = 0
         self.fill = max(0, buffer.s - 1) * buffer.n    # Transmitter's start-up fill.
         self.stream = bytearray()
+        self.stream_erasures = bytearray()
 
-    def push(self, line):
+    def push(self, line, erased=False):
         b = self.buffer
         if not b.k:
             return []
@@ -636,53 +647,62 @@ class _Receive:
             drop = min(self.fill, len(line))
             line, self.fill = line[drop:], self.fill - drop
         if self.deinterleaver:
-            words = self.deinterleaver.push(line)
+            words = self.deinterleaver.push_with_erasures(line, erased)
         else:
             self.stream += line
+            self.stream_erasures += bytes([erased]) * len(line)
             words = []
             while len(self.stream) >= b.codeword:
-                words.append(bytes(self.stream[:b.codeword]))
+                words.append((bytes(self.stream[:b.codeword]),
+                              any(self.stream_erasures[:b.codeword])))
                 del self.stream[:b.codeword]
+                del self.stream_erasures[:b.codeword]
         reports = []
-        for codeword in words:
-            failed = False
-            try:
-                message, fixed = rs.decode(codeword, b.parity)
-                self.corrected += fixed
-            except rs.DecodeFailure:
-                message, fixed, failed = codeword[:len(codeword) - b.parity], 0, True
+        for codeword, missing in words:
+            failed = missing
+            if not missing:
+                try:
+                    message, fixed = rs.decode(codeword, b.parity)
+                    self.corrected += fixed
+                except rs.DecodeFailure:
+                    failed = True
+            if failed:
+                message, fixed = codeword[:len(codeword) - b.parity], 0
                 self.uncorrectable += 1
             if b.s == 0:
-                self.halves.append((message, fixed, failed))
+                self.halves.append((message, fixed, failed, missing))
                 if len(self.halves) < 2:
                     continue
-                (m1, f1, x1), (m2, f2, x2) = self.halves
+                (m1, f1, x1, e1), (m2, f2, x2, e2) = self.halves
                 self.halves = []
                 reports.append(self._frame(m1 + m2, f1 + f2, x1 or x2,
-                                           int(f1 > 0) + int(f2 > 0)))
+                                           int(f1 > 0) + int(f2 > 0), e1 or e2))
                 continue
             for part in range(b.s):
                 corrections = fixed if part == b.s - 1 else 0
                 reports.append(self._frame(message[part * b.k:(part + 1) * b.k],
-                                           corrections, failed, int(corrections > 0)))
+                                           corrections, failed, int(corrections > 0), missing))
         return reports
 
-    def _frame(self, message, fixed, failed, corrected_codewords):
+    def _frame(self, message, fixed, failed, corrected_codewords, erased):
         b = self.buffer
         mux = self.descrambler(message)
         position = self.frame % FRAMES
         head = 1 if b.overhead else 0
         crc_error = None
         if position == 0 and self.frame and head:
-            self.crc_checked += 1
-            crc_error = crc8(self.crc_bytes) != mux[0]
-            self.crc_errors += crc_error
+            if not (self.crc_erased or erased):
+                self.crc_checked += 1
+                crc_error = crc8(self.crc_bytes) != mux[0]
+                self.crc_errors += crc_error
             self.crc_bytes = bytearray()
+            self.crc_erased = False
+        self.crc_erased |= erased
         self.crc_bytes += mux[head:] if position == 0 else mux
         report = FrameReport(self.name, self.frame, mux[head:head + b.payload],
                              mux[0] if head else None, fixed,
                              mux[-1] if b.lex else None, crc_error, failed,
-                             mux[head + b.payload] if b.aex else None, corrected_codewords)
+                             mux[head + b.payload] if b.aex else None, corrected_codewords, erased)
         self.frame += 1
         return report
 
@@ -695,12 +715,16 @@ class Deframer:
         self.buffers = {"fast": _Receive("fast", config.fast, False),
                         "interleaved": _Receive("interleaved", config.interleaved, True)}
 
-    def push(self, line):
+    def push(self, line, *, erased=False):
         if len(line) != self.config.bytes:
             raise ValueError("wrong line frame length")
         fast = self.config.fast.n
-        return (self.buffers["fast"].push(line[:fast])
-                + self.buffers["interleaved"].push(line[fast:]))
+        return (self.buffers["fast"].push(line[:fast], erased)
+                + self.buffers["interleaved"].push(line[fast:], erased))
+
+    def erase(self):
+        """Advance by one lost line symbol, propagating erasures through the interleaver."""
+        return self.push(bytes(self.config.bytes), erased=True)
 
     def count(self, key):
         return sum(getattr(b, key) for b in self.buffers.values())

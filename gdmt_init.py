@@ -719,22 +719,24 @@ class Endpoint:
             table = m.rx_superframe_start()
             loaded = [k for k, e in enumerate(table, 1) if e.bits]
             bins = loaded + ([pilot] if pilot else [])
-            # Under LOS nothing decodes. Measure power on one symbol per
-            # superframe and give the deframer empty frames: the frame count
-            # stays right without demodulating noise.
+            # Under LOS, measure power on one symbol and advance the
+            # deframer with erasures so it retains interleaver timing.
             blind = m.defects["los"]
-            frame_bytes = table_data_bits(table, coded) // 8
-            for frame in range(gdmt_data.FRAMES):
-                if blind and frame and sampler is None:
-                    yield ("skip", SYMBOL)          # Unobserved: no noise drawn.
+            if blind:
+                if timing:
+                    timing.phase = 0.0
+                symbol = yield read_symbol()
+                m.observe_power(equalizer.equalize(symbol, bins), loaded, pilot)
+                remaining = (gdmt_data.FRAMES - 1) * SYMBOL
+                if sampler:
+                    yield ("clock-skip", remaining, 0.0, timing.rate if timing else 0.0)
                 else:
-                    symbol = yield read_symbol()
-                if blind:
-                    if frame == 0:
-                        m.observe_power(equalizer.equalize(symbol, bins), loaded, pilot)
-                    for report in deframer.push(bytes(frame_bytes)):
+                    yield ("skip", remaining)
+                for _ in range(gdmt_data.FRAMES):
+                    for report in deframer.erase():
                         m.receive_report(report)
-                    continue
+            for _ in range(0 if blind else gdmt_data.FRAMES):
+                symbol = yield read_symbol()
                 points = equalizer.equalize(symbol, bins)
                 if timing and pilot:
                     reference = {pilot: complex(1, 1) * table[pilot - 1].gain / 512}
@@ -752,7 +754,7 @@ class Endpoint:
                 m.observe_symbol(points, decided, pilot)
                 for report in deframer.push(line):
                     m.receive_report(report)
-                    if demux:
+                    if demux and not report.erased:
                         demux.push(report)
             expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
             symbol = yield read_symbol()
@@ -1524,7 +1526,7 @@ def _simulate(c, r, stop, limit):
         events = []
         for order, e in enumerate((c, r)):
             request, n, *steering = pending[e]
-            clocked = request == "clock" or e.link_in.clock_training
+            clocked = bool(steering) or e.link_in.clock_training
             count, lookahead = n, 0
             if clocked:
                 phase, rate = steering or (0.0, e.training_rate)
@@ -1538,9 +1540,9 @@ def _simulate(c, r, stop, limit):
         if kind == 0:
             request, n, *steering = pending[e]
             link = e.link_in
-            if request == "clock" or link.clock_training:
+            if steering or link.clock_training:
                 phase, rate = steering or (0.0, e.training_rate)
-                if request == "skip":
+                if request in ("skip", "clock-skip"):
                     data = link.skip_clocked(n, rate)
                 else:
                     data = link.read_clocked(n, phase, rate, fft_only=request == "clock")

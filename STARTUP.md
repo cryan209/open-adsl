@@ -342,9 +342,10 @@ C-SILENT1 or R-SILENT0 (10.1.4). Its transmitter falls quiet, and
 `Result.showtime_exit` records the time, state and reason.
 
 While LOS is present the receiver measures power on one symbol per
-superframe and hands the deframer empty frames. Nothing decodes under
-LOS, so this keeps the frame count without demodulating noise. The
-5-second scenario takes about two minutes, so it runs only with
+superframe and advances the deframer with erasures. Codewords affected
+by missing bytes carry no bearer or overhead data to the receive path.
+The clock loop retains its rate estimate until a signal returns. The
+persistent-failure scenario runs with
 `OPEN_ADSL_LONG_TESTS=1`.
 
 Bench faults for these tests come from `Profile`: `interference` adds a

@@ -365,6 +365,19 @@ class Maintenance(gdmt_data.Overhead):
         position = report.frame % FRAMES
         if position == 0 and report.frame and state is not None:
             self._close_buffer(name, state, report.crc_error)
+        role, lex_role = gdmt_data.roles(self.config, name, position)
+        if report.erased:
+            for (buffer_name, _), delineator in self.cells.items():
+                if buffer_name == name:
+                    delineator.lose_alignment()
+            if state is not None:
+                state["ocd"] |= state["synced"]
+            self._ib = [None, None, None]
+            self._ib_damaged = role != "ib2"
+            self._eoc_half = None
+            self.aoc_rx.current.clear()
+            self.aoc_rx.recent.clear()
+            return
         for i, count in enumerate(buffer.bearers if not self.stm else ()):
             if count:
                 d = self.cells[name, i]
@@ -384,7 +397,6 @@ class Maintenance(gdmt_data.Overhead):
             channel = self._pm["channel"]
             key = "FEC-I" if name == "interleaved" else "FEC-F"
             channel[key] = channel.get(key, 0) + report.corrected_codewords
-        role, lex_role = gdmt_data.roles(self.config, name, position)
         if report.uncorrectable:
             self._ib_damaged = True
             if role == "eoc1":

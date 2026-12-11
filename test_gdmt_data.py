@@ -193,6 +193,24 @@ class HalfSTests(unittest.TestCase):
 
 
 class FramingTests(unittest.TestCase):
+    def test_missing_line_symbols_follow_interleaving_and_skip_crc(self):
+        for s in (0, 1, 2):
+            with self.subTest(symbols_per_codeword=s):
+                config = framing(3, [0], [40], 0, 0, 8, 8, s=s)
+                framer, deframer = Framer(config), Deframer(config)
+                reports = []
+                for i in range(4 * FRAMES):
+                    line = framer.push(interleaved=bytes([i % 256]) * 40)
+                    reports.extend(deframer.erase() if FRAMES <= i < 2 * FRAMES
+                                   else deframer.push(line))
+                self.assertEqual([r.frame for r in reports], list(range(len(reports))))
+                lost = [r for r in reports if r.erased]
+                self.assertGreaterEqual(len(lost), FRAMES)
+                self.assertTrue(all(r.uncorrectable and r.crc_error is None for r in lost))
+                self.assertEqual(reports[-1].bearer, bytes([reports[-1].frame % 256]) * 40)
+                self.assertEqual(deframer.count("crc_errors"), 0)
+                self.assertGreater(deframer.count("crc_checked"), 0)
+
     def test_merged_sync_byte_roles_follow_table_7_6(self):
         roles = [overhead_role(f) for f in range(FRAMES)]
         self.assertEqual(roles[:6], ["crc", "ib", "eoc", "eoc", "aoc", "aoc"])

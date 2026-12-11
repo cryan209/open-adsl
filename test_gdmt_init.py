@@ -2,6 +2,7 @@ import math
 import os
 import random
 import unittest
+from unittest.mock import patch
 
 import oam
 import psd
@@ -353,14 +354,29 @@ class LineFaultTests(unittest.TestCase):
         """Under LOS the receiver decodes nothing; once the signal returns the
         defects clear and cells delineate again (9.3.1.3, Annex D)."""
         result = initialize(noise=0.005, profile=Profile(showtime_superframes=45,
+                                                         clock_ppm=50, clock_start="showtime",
                                                          outage=(("down", 2, 20),)))
         r = result.oam["R"]
         self.assertEqual(result.showtime_exit, {})
         self.assertGreater(r["near"].get("los", 0), 0)
         self.assertFalse(any(r["defects"].values()), r["defects"])
         self.assertEqual(result.downstream["cell_state"], "SYNC")
+        self.assertGreater(result.downstream["uncorrectable"], 0)
+        self.assertAlmostEqual(result.downstream["clock"]["estimated_ppm"], 50, delta=4)
         self.assertEqual(r["pm"]["UAS-L"], 0)
         self.assertFalse(r["pm"]["failures"]["LOS"])           # Under 2.5 s.
+
+    def test_one_way_los_propagates_when_the_first_atu_goes_quiet(self):
+        # Shorten the persistence timers to exercise the cascade in the
+        # regular suite. The opt-in test uses the nominal 2.5 s timers.
+        profile = Profile(showtime_superframes=64, outage=(("down", 2, 64),))
+        with patch("performance.DECLARE_S", 0.15):
+            result = initialize(noise=0.005, profile=profile)
+        remote, central = result.showtime_exit["R"], result.showtime_exit["C"]
+        self.assertEqual(remote[1:], ("R-SILENT0", "persistent LOS"))
+        self.assertEqual(central[1:], ("C-SILENT1", "persistent LOS"))
+        self.assertLess(remote[0], central[0])
+        self.assertGreater(result.oam["C"]["far"].get("rdi", 0), 0)
 
     @unittest.skipUnless(os.environ.get("OPEN_ADSL_LONG_TESTS"), "about 100 s; set OPEN_ADSL_LONG_TESTS=1")
     def test_persistent_los_leaves_showtime(self):
@@ -376,8 +392,8 @@ class LineFaultTests(unittest.TestCase):
             pm = result.oam[side]["pm"]
             self.assertAlmostEqual(pm["seconds"], 5.15, delta=0.2)
             self.assertEqual((pm["SES-L"], pm["ES-L"]), (0, 0))
-            self.assertEqual(pm["UAS-L"], pm["UAS-LFE"])
             self.assertGreaterEqual(pm["UAS-L"], 5)
+            self.assertEqual(pm["UAS-LFE"], 0)                # The reverse indicators were lost.
             self.assertTrue(pm["failures"]["LOS"])
 
     def test_dying_gasp_then_loss_of_signal(self):
