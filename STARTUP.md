@@ -283,6 +283,30 @@ on a 2.208 MS/s sample grid. Hardware measurements through the analogue
 front end and splitter, including the POTS-band and 1 MHz sliding-window
 limits, are outside the simulation.
 
+### Overlapped spectrum and echo cancelling (§§10.1.2, 10.4.7, 10.5.4)
+
+By default the bench separates the directions by FDM: upstream on tones
+7-31 and downstream on 33-255. `Profile.hybrid_echo` adds a near-end
+echo path at each ATU, made of (delay, gain) taps from its own transmit
+samples into its own receiver. With FDM, the downstream echo still leaks
+into the upstream band and costs upstream capacity.
+
+`c_echo_canceller` and `r_echo_canceller` set C-MSG1/R-MSG1 bit 16. An
+ATU-C with a canceller sends C-REVERB, C-SEGUE and C-MEDLEY from tone 7
+(the lowest tone i in A.1.2.3.1 is vendor discretionary). C-ECT and R-ECT
+are vendor defined. The bench sends REVERB during them, so the near end
+can fit a 24-tap least-squares FIR (`echo_cancel.Canceller`) over 8
+blocks while the far end is quiet (R-QUIET3) or sends only its pilot
+(C-PILOT3). From then on the near end subtracts the canceller output from
+every read.
+
+The ATU-R trains its equalizer on C-REVERB1, which comes before R-ECT and
+arrives under the echo of its own R-REVERB1. Tones below 33 therefore
+take their equalizer gain from C-MEDLEY. The ATU-R measures SNR from
+tone 7 and loads whatever those tones support, so an ATU-R without a
+canceller loads fewer low tones. The sync symbol uses every tone with a
+nonzero gain.
+
 ## SHOWTIME maintenance
 
 `gdmt_data.roles()` names the job of every overhead byte (Tables 7-5

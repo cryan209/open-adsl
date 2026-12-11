@@ -42,6 +42,7 @@ document.
 | Failures and performance monitoring in `performance.py` | G.992.1 §§9.3–9.4, G.997.1 §§7.1–7.2 |
 | Payload transfer delay check in `gdmt_init.py` | §§7.1.4, 7.2.2, 8.1, 8.2 |
 | Clear EOC and the G.997.1 HDLC data link in `clear_eoc.py`, `oam.py` | §§9.1, 9.2.3.4, G.994.1 Table 11-a, G.997.1 §§6.1, 6.3, 6.4.1 |
+| Overlapped spectrum, hybrid echo and echo canceller in `echo_cancel.py`, `gdmt_init.py` | §§10.1.2, 10.4.7, 10.5.4, 10.6.4, 10.7.6, A.1.2.3.1 |
 | ATU state diagrams and persistent LOS/LOF in `lifecycle.py`, `performance.py` | Annex D (Figures D.1–D.2, Tables D.1–D.2), G.997.1 §7.2.1.1.5 |
 | Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
 

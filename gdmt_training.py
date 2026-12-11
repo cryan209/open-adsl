@@ -20,6 +20,7 @@ SEGUE_WAIT = 64              # Bench limit on the far SEGUE1 after our own.
 SILENCE = (0.0,) * N
 R_BINS = tuple(range(7, 32))   # Bench choice of usable upstream lower edge.
 C_BINS = tuple(range(33, 256))  # Bench FDM choice: downstream above upstream.
+C_LOW_FDM, C_LOW_OVERLAP = 33, 7   # Lowest downstream tone without / with echo cancelling.
 CUTBACK_BINS = tuple(range(7, 19))  # A.3.1 measures subcarriers 7-18.
 PILOT_LEVEL = 0.25            # Normalised digital units; not a physical PSD.
 
@@ -63,8 +64,9 @@ def r_reverb_bins():
     return qam4_bins(pru(), R_BINS)
 
 
-def c_reverb_bins():
-    bins = qam4_bins(prd(), C_BINS)
+def c_reverb_bins(low=C_LOW_FDM):
+    """C-REVERB tones i..255 (A.1.2.3.1; i is vendor discretionary)."""
+    bins = qam4_bins(prd(), range(low, 256))
     bins[PILOT_BIN] = complex(1, 1)  # Bits 129 and 130 are overwritten by {0,0}.
     return bins
 
@@ -94,15 +96,15 @@ def r_segue():
 
 
 @lru_cache(maxsize=None)
-def c_reverb(n_pcb=0):
+def c_reverb(n_pcb=0, low=C_LOW_FDM):
     """C-REVERB1 with every tone at the C-PILOT1 per-subcarrier level."""
-    return synthesize(c_reverb_bins(), PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
+    return synthesize(c_reverb_bins(low), PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
 
 
 @lru_cache(maxsize=None)
-def c_segue(n_pcb=0):
+def c_segue(n_pcb=0, low=C_LOW_FDM):
     """10.6.1: C-REVERB1 with every tone except the pilot reversed."""
-    bins = {k: (z if k == PILOT_BIN else -z) for k, z in c_reverb_bins().items()}
+    bins = {k: (z if k == PILOT_BIN else -z) for k, z in c_reverb_bins(low).items()}
     return synthesize(bins, PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
 
 

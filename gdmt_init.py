@@ -18,6 +18,7 @@ import random
 import atm
 import bitloading
 import clock_recovery
+import echo_cancel
 import gdmt_data
 import maintenance
 import psd
@@ -31,7 +32,7 @@ from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFI
                            check_crc, decode_c_rates, decode_r_rates1, encode_c_rates,
                            encode_r_rates1, half_db, parse_pattern, prefixed, select_pattern,
                            value_of, with_crc)
-from gdmt_training import (C_BINS, C_PILOT1_MAX, C_QUIET, CUTBACK_BINS, FS, R_QUIET2_MAX,
+from gdmt_training import (C_BINS, C_LOW_FDM, C_LOW_OVERLAP, C_PILOT1_MAX, C_QUIET, CUTBACK_BINS, FS, R_QUIET2_MAX,
                            R_REVERB2_DURATION, R_WAIT, DOWN_PSD, DOWN_TONE_POWER, PILOT_BIN,
                            PILOT_LEVEL, R_BINS, SEGUE, SEGUE_WAIT, SILENCE, TONE_HZ, UP_PSD,
                            UP_TONE_POWER, Detector, Measurements, c_pilot, c_reverb,
@@ -50,6 +51,7 @@ IN_BAND_SNR = 10.0           # Bench: unloaded tones above this keep unity gain.
 UP_MAX_POWER = 12.5          # A.3.2, dBm
 DOWN_MAX_POWER = 20.3        # A.3.3, dBm before power cut-back
 QUIET_CP = (0.0,) * SYMBOL
+EC_MARGIN, EC_BLOCKS = 64, 8    # Echo canceller training window inside C-ECT / R-ECT.
 BENCH_VENDOR_ID = b"\xff\xffOADS\x00\x01"   # Not a registered G.994.1 vendor ID.
 
 C_SCHEDULE = ((512, "C-REVERB1", "reverb"), (1024, "C-PILOT2", "pilot"),
@@ -183,6 +185,9 @@ class Profile:
     r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
     tx_clip_db: float = None          # Bench D/A headroom: clip this far above data rms (7.13).
     c_reduced_next: bool = False      # Check downstream against Figure A.2 (A.1.3).
+    hybrid_echo: tuple = ()           # Bench near-end echo: ((delay samples, gain), ...) each side.
+    c_echo_canceller: bool = False    # ATU-C cancels echo and overlaps downstream (10.1.2).
+    r_echo_canceller: bool = False    # ATU-R cancels echo (C-MSG1/R-MSG1 bit 16, 10.6.4/10.7.6).
     c_clear_eoc: tuple = ()           # G.997.1 OAM frames the ATU-C sends over the clear EOC.
     r_clear_eoc: tuple = ()           # ... and the ATU-R (with EOC-Clear negotiated).
     clock_ppm: float = 0.0            # Free-running ATU-R sample clock relative to ATU-C.
@@ -197,8 +202,8 @@ def _scale_down(n_pcb):
 
 
 @lru_cache(maxsize=None)
-def down_signal(kind, n_pcb):
-    return with_prefix({"reverb": c_reverb, "segue": c_segue}[kind](n_pcb))
+def down_signal(kind, n_pcb, low=C_LOW_FDM):
+    return with_prefix({"reverb": c_reverb, "segue": c_segue}[kind](n_pcb, low))
 
 
 @lru_cache(maxsize=None)
@@ -217,10 +222,11 @@ def _pru_period():
 
 
 @lru_cache(maxsize=1024)
-def medley_bins(direction, index):
-    """10.6.6 / 10.7.8: the PRD or PRU stream continues across symbols."""
+def medley_bins(direction, index, low=C_LOW_FDM):
+    """10.6.6 / 10.7.8: the PRD or PRU stream continues across symbols.
+    Downstream tones run from `low` (the lowest transmitted tone) to 255."""
     if direction == "down":
-        period, width, bins = _prd_period(), N, C_BINS
+        period, width, bins = _prd_period(), N, range(low, 256)
     else:
         period, width, bins = _pru_period(), 64, R_BINS
     start = width * index % len(period)
@@ -231,20 +237,21 @@ def medley_bins(direction, index):
     return out
 
 
-def c_medley(index, n_pcb):
+def c_medley(index, n_pcb, low=C_LOW_FDM):
     """C-MEDLEY symbol `index`; the PRD repeats every 511 symbols."""
-    return _medley("down", index % 511, n_pcb)
+    return _medley("down", index % 511, n_pcb, low)
 
 
 def r_medley(index):
     """R-MEDLEY symbol `index`; the PRU repeats every 63 symbols."""
-    return _medley("up", index % 63, None)
+    return _medley("up", index % 63, None, None)
 
 
 @lru_cache(maxsize=None)
-def _medley(direction, index, n_pcb):
+def _medley(direction, index, n_pcb, low):
     scale = _scale_down(n_pcb) if direction == "down" else 1 / 64
-    return with_prefix(synthesize(medley_bins(direction, index), scale))
+    bins = medley_bins(direction, index, low) if direction == "down" else medley_bins(direction, index)
+    return with_prefix(synthesize(bins, scale))
 
 
 def byte_bins(value, carriers):
@@ -426,6 +433,12 @@ class Equalizer:
         window = symbol[WINDOW:WINDOW + N]
         return sum(x * y for x, y in zip(window, self.template)) / self.energy
 
+    def add_tone(self, k, gain):
+        """A tone measured later on the prefixed symbol grid (gain as
+        MedleyMeter reads it: received / (sent x rotation(k, WINDOW - CP)))."""
+        self.gain[k] = gain
+        self.inverse[k] = 1 / (gain * rotation(k, WINDOW - CP))
+
     def sync_score(self, symbol, bins):
         """Correlation with the expected sync symbol: +1 when it arrives as sent."""
         key = tuple(sorted(bins.items()))
@@ -463,14 +476,15 @@ def block_score(coefficients, reference):
 
 class MedleyMeter:
     """Per-tone channel and noise estimate from known MEDLEY symbols."""
-    def __init__(self, direction, bins):
-        self.direction, self.bins = direction, tuple(bins)
+    def __init__(self, direction, bins, low=C_LOW_FDM):
+        self.direction, self.bins, self.low = direction, tuple(bins), low
         self.sum = dict.fromkeys(self.bins, 0j)
         self.square = dict.fromkeys(self.bins, 0.0)
         self.count = 0
 
     def push(self, equalizer, symbol, index):
-        sent = medley_bins(self.direction, index)
+        sent = (medley_bins(self.direction, index, self.low) if self.direction == "down"
+                else medley_bins(self.direction, index))
         coefficients = spectrum(symbol[WINDOW:WINDOW + N])
         for k in self.bins:
             x = sent.get(k)
@@ -580,6 +594,12 @@ class Endpoint:
     def __init__(self, profile, link_in, link_out, trace):
         self.profile = profile
         self.link_in, self.link_out = link_in, link_out
+        p = profile or Profile()
+        self.hybrid = echo_cancel.Hybrid(p.hybrid_echo)
+        capable = p.c_echo_canceller if self.side == "C" else p.r_echo_canceller
+        self.canceller = echo_cancel.Canceller() if capable else None
+        # Overlapped spectrum: downstream tones from the lowest upstream tone.
+        self.c_low = C_LOW_OVERLAP if self.side == "C" and capable else C_LOW_FDM
         self.trace = trace
         self._maintenance = None
         self.stm = False            # STM rather than ATM transport (from G.hs).
@@ -596,6 +616,16 @@ class Endpoint:
 
     def log(self, time, text):
         self.trace.append((time, text))
+
+    def train_canceller(self, block, name):
+        """Fit the echo canceller inside our own ECT signal (10.4.7, 10.5.4),
+        while the far end is quiet (R-QUIET3) or sends its pilot (C-PILOT3)."""
+        yield ("skip", block * N - self.rx_pos)
+        start = self.rx_time
+        received = yield ("read", EC_BLOCKS * N)
+        self.canceller.fit(self.hybrid, start, received)
+        self.log(self.rx_pos, f"trained echo canceller in {name} (window power "
+                              f"{self.canceller.residual_db or 0:+.1f} dB after cancelling)")
 
     def leave_showtime(self, reason):
         """Annex D: SHOWTIME to C-SILENT1 / R-SILENT0 (10.1.4) to re-initialize.
@@ -893,7 +923,10 @@ class Central(Endpoint):
         for (start, name, kind), (end, _, _) in zip(C_SCHEDULE, C_SCHEDULE[1:]):
             if name == "C-PILOT3" and self.ack1:
                 name, kind = "C-QUIET5", "quiet"
-            signal = {"reverb": c_reverb(self.n_pcb), "segue": c_segue(self.n_pcb),
+            if name == "C-ECT" and self.canceller:
+                kind = "reverb"         # Vendor-defined (10.4.7): wideband for EC training.
+            signal = {"reverb": c_reverb(self.n_pcb, self.c_low),
+                      "segue": c_segue(self.n_pcb, self.c_low),
                       "pilot": c_pilot(self.n_pcb), "quiet": SILENCE}[kind]
             if name == "C-REVERB1":
                 name = f"C-REVERB1 (nPCB={self.n_pcb})"
@@ -902,10 +935,11 @@ class Central(Endpoint):
 
         # Channel analysis (10.6), the first prefixed signals.
         self.cp_tx = True
-        reverb, segue = down_signal("reverb", self.n_pcb), down_signal("segue", self.n_pcb)
+        reverb, segue = down_signal("reverb", self.n_pcb, self.c_low), down_signal("segue", self.n_pcb, self.c_low)
         p = self.profile
         msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.c_framing, trellis=int(p.c_trellis),
                              ntr=int(p.ntr_ppm is not None),
+                             echo_cancel=int(self.canceller is not None),
                              psd=7 - self.n_pcb, max_bits=p.n_down_max)
         bits = (flipped(prefixed(encode_c_rates(p.c_rates1)), "C-RATES1", p.faults, 32)
                 + flipped(with_crc(msg1), "C-MSG1", p.faults))
@@ -913,7 +947,7 @@ class Central(Endpoint):
         for i, bit in enumerate(bits):
             yield segue if bit else reverb, labels.get(i)
         for i in range(MEDLEY):
-            yield c_medley(i, self.n_pcb), "C-MEDLEY" if i == 0 else None
+            yield c_medley(i, self.n_pcb, self.c_low), "C-MEDLEY" if i == 0 else None
 
         # Exchange (10.8).
         n = 0
@@ -1085,6 +1119,8 @@ class Central(Endpoint):
         self.eq = Equalizer(mean, r_reverb_bins(), R_BINS)
 
         # From C-REVERB3 on, watch for the R-REVERB2 to R-SEGUE1 reversal.
+        if self.canceller:
+            yield from self.train_canceller(self.sync + C_SCHEDULE[2][0] + EC_MARGIN, "C-ECT")
         yield ("skip", (self.sync + C_SCHEDULE[-3][0]) * N - self.rx_pos)
         reference = {k: mean[k] for k in CUTBACK_BINS}
         before = 1.0
@@ -1213,6 +1249,8 @@ class Remote(Endpoint):
             yield SILENCE, "R-QUIET2" if first else None
             first = False
         for (start, name, kind), (end, _, _) in zip(R_SCHEDULE, R_SCHEDULE[1:]):
+            if name == "R-ECT" and self.canceller:
+                kind = "reverb"         # Vendor-defined (10.5.4): wideband for EC training.
             signal = {"reverb": r_reverb(), "segue": r_segue(), "quiet": SILENCE}[kind]
             for i in range(start, end):
                 yield signal, name if i == start else None
@@ -1236,6 +1274,7 @@ class Remote(Endpoint):
         msg1 = with_crc(R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
                                       dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
                                       half_s=int(p.r_half_s), ntr=int(p.r_ntr),
+                                      echo_cancel=int(self.canceller is not None),
                                       max_bits=p.n_up_max))
         bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
                 + flipped(msg1, "R-MSG1", p.faults))
@@ -1433,6 +1472,8 @@ class Remote(Endpoint):
         self.eq = Equalizer(mean, c_reverb_bins(), C_BINS)
 
         # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
+        if self.canceller:
+            yield from self.train_canceller(self.start + R_SCHEDULE[2][0] + EC_MARGIN, "R-ECT")
         yield ("skip", (self.start + R_SCHEDULE[-3][0]) * N - self.rx_pos)
         reference = {k: mean[k] for k in probe}
         before = 1.0
@@ -1468,10 +1509,17 @@ class Remote(Endpoint):
         self.log(self.rx_pos, f"received C-RATES1/C-MSG1 (PSD -{40 + 2 * msg1['n_pcb']} dBm/Hz, "
                               f"margin {msg1['margin']} dB)")
 
-        meter = MedleyMeter("down", range(1, 256))
+        # The reference runs from tone 7, so an overlapped C-MEDLEY measures
+        # there too; without it those tones read noise or echo alone.
+        meter = MedleyMeter("down", range(1, 256), low=C_LOW_OVERLAP)
         for i in range(MEDLEY_WINDOW):
             meter.push(eq, (yield ("read", SYMBOL)), i)
         self.snr_down, self.power_down = meter.result()
+        # C-REVERB1 arrived under our own R-REVERB1 echo, so tones below the
+        # FDM edge take their equalizer gain from C-MEDLEY, after R-ECT.
+        for k in range(C_LOW_OVERLAP, C_LOW_FDM):
+            if k not in eq.gain and self.snr_down.get(k) is not None:
+                eq.add_tone(k, meter.sum[k] / meter.count)
         yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
 
         # C-REVERB4 runs until the ATU-C has our R-CRC-RA2; then C-SEGUE2.
@@ -1605,7 +1653,13 @@ def _simulate(c, r, stop, limit):
                 else:
                     data = link.read_clocked(n, phase, rate, fft_only=request == "clock")
             else:
+                start = link.taken
                 data = link.read(n) if request == "read" else link.skip(n)
+                if request == "read" and (e.hybrid.taps or e.canceller):
+                    # Near-end echo through the hybrid, then the canceller.
+                    data = e.hybrid.add_echo(start, data)
+                    if e.canceller:
+                        data = e.canceller.cancel(e.hybrid, start, data)
             e.rx_time = link.taken
             e.rx_pos += n
             if e.final in ("C-SILENT1", "R-SILENT0"):
@@ -1626,6 +1680,8 @@ def _simulate(c, r, stop, limit):
                 samples = QUIET_CP if e.cp_tx else SILENCE
             if label:
                 e.log(e.tx_time, label)
+            if e.hybrid.taps or e.canceller:
+                e.hybrid.record(e.tx_time, getattr(samples, "samples", samples))
             e.tx_time += e.link_out.write(samples)
     return time
 

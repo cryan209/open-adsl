@@ -100,7 +100,7 @@ def gsync(table):
 def sync_bins(side, table, g_sync):
     """Sync symbol: the REVERB pattern on gi > 0 tones at the sync reference
     level (gsync), nothing on gi = 0 tones (A.1.2.3.4, A.2.4.3.4)."""
-    reverb = c_reverb_bins() if side == "C" else r_reverb_bins()
+    reverb = c_reverb_bins(1) if side == "C" else r_reverb_bins()
     return {k: z * g_sync for k, z in reverb.items() if table[k - 1].gain}
 
 
