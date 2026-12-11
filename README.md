@@ -21,6 +21,7 @@ python3 gdmt_init.py --stm --ntr-ppm 30 --superframes 4
 python3 gdmt_init.py --superframes 20 --eoc-read 6 --eoc-read 7
 python3 gdmt_init.py --superframes 56 --interferer 100
 python3 gdmt_init.py --superframes 16 --power-loss 7
+python3 gdmt_init.py --superframes 4 --reduced-next --mtpr
 ```
 
 The startup sequencer shows the remote-initiated duplex exchange. The PCM

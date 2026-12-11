@@ -250,6 +250,22 @@ is exactly 4000/s, so BF or BI bytes per frame carry BF × 32 kbit/s.
 | Indicator bits | Table 7-2 | NCD and HEC bits stay 1 for STM. |
 | NTR | §7.3.2, C-MSG1 bit 11 | The ATU-C counts the NTR phase offset from its LTR (2.208 MHz / 276) in whole clock cycles. It sends the change per superframe, −8 to +7, in ib23-ib20, positive when the LTR is higher. The ATU-R sums the changes to estimate the NTR offset in ppm (`Result.oam["R"]["ntr"]`). R-MSG1 support goes in bit 11 per Table 10-9. §10.7.6.5's text says bit 4, and the corrigenda do not settle it. |
 
+### SHOWTIME transmit spectrum
+
+`gdmt_init.py` reports each transmitter's nominal and peak-bin PSD,
+aggregate power, sync reference and clipping rate. `--reduced-next`
+selects the downstream mask from Annex A Figure A.2. `--tx-clip-db 9`
+models a transmitter limited to 9 dB above nominal data-symbol RMS.
+The sync waveform uses the positive-gain tones at the reference fixed
+during initialization. PSD rules are checked separately for each
+bits-and-gains allocation used during SHOWTIME.
+
+`--mtpr` runs a separate repetitive-comb test on the negotiated data
+tones. The reported PSD checks use the modulator's 4.3125 kHz FFT bins
+on a 2.208 MS/s sample grid. Hardware measurements through the analogue
+front end and splitter, including the POTS-band and 1 MHz sliding-window
+limits, are outside the simulation.
+
 ## SHOWTIME maintenance
 
 `gdmt_data.roles()` names the job of every overhead byte (Tables 7-5

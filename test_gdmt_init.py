@@ -3,6 +3,7 @@ import random
 import unittest
 
 import oam
+import psd
 
 from dmt import N, SYMBOL, spectrum, with_prefix
 from gdmt_init import (FS, Equalizer, Profile, best_option, byte_bins, c_byte, c_medley,
@@ -323,6 +324,29 @@ class StmShowtimeTests(unittest.TestCase):
         self.assertAlmostEqual(self.result.oam["R"]["ntr"], -23.0, delta=3.0)
 
 
+class TransmitSpectrumTests(unittest.TestCase):
+    """A.1.2.3 / A.2.4.3 steady-state PSD and sync symbol, and 7.13.1 clipping."""
+
+    def test_showtime_signals_meet_annex_a(self):
+        result = initialize(noise=0.005, profile=Profile(showtime_superframes=4,
+                                                         c_reduced_next=True))
+        for side in "CR":
+            report = result.transmit[side]
+            self.assertEqual(report["violations"], [], side)
+            self.assertEqual(report["clip_rate"], 0)
+        c = result.transmit["C"]
+        self.assertEqual(c["nominal_psd"], -40 - 2 * result.measurements.n_pcb)
+        self.assertAlmostEqual(result.transmit["R"]["max_psd"], -38, delta=0.5)
+        self.assertEqual(result.oam["R"]["near"].get("sef", 0), 0)   # New sync still found.
+
+    def test_too_little_headroom_clips(self):
+        result = initialize(noise=0.005, profile=Profile(showtime_superframes=4, tx_clip_db=9))
+        for side in "CR":
+            self.assertGreater(result.transmit[side]["clip_rate"], psd.CLIP_LIMIT)
+            self.assertLess(result.transmit[side]["crest_db"], 10)     # About 13 dB unclipped.
+            self.assertTrue(any(v.startswith("7.13.1") for v in result.transmit[side]["violations"]))
+
+
 class LineFaultTests(unittest.TestCase):
     def test_dying_gasp_then_loss_of_signal(self):
         result = initialize(noise=0.005, profile=Profile(showtime_superframes=16,
@@ -353,6 +377,8 @@ class LineFaultTests(unittest.TestCase):
         self.assertIn((oam.DECREASE, 100), request)
         self.assertEqual(result.downstream["crc_errors"], 0)
         self.assertEqual(result.downstream["damaged_cells"], 0)
+        # The sync symbol follows the swapped gains and still meets A.1.2.3.4.
+        self.assertEqual(result.transmit["C"]["violations"], [])
 
 
 class ResetTests(unittest.TestCase):

@@ -18,6 +18,7 @@ import atm
 import bitloading
 import gdmt_data
 import maintenance
+import psd
 import stm
 import trellis
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
@@ -176,6 +177,8 @@ class Profile:
     stm_rates: tuple = ()             # STM: (direction, channel, kbit/s); others nominal.
     ntr_ppm: float = None             # ATU-C transports an NTR this far from its LTR.
     r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
+    tx_clip_db: float = None          # Bench D/A headroom: clip this far above data rms (7.13).
+    c_reduced_next: bool = False      # Check downstream against Figure A.2 (A.1.3).
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -341,6 +344,7 @@ class Equalizer:
                for k in bins if k != PILOT_BIN}
         self.template = synthesize(ref, 1.0)
         self.energy = sum(x * x for x in self.template)
+        self._sync_templates = {}
 
     def edge(self, block, before, after):
         """Absolute sample of a SEGUE1 reversal first seen in `block`.
@@ -356,6 +360,19 @@ class Equalizer:
         """+1 for prefixed REVERB, -1 for SEGUE, near 0 otherwise."""
         window = symbol[WINDOW:WINDOW + N]
         return sum(x * y for x, y in zip(window, self.template)) / self.energy
+
+    def sync_score(self, symbol, bins):
+        """Correlation with the expected sync symbol: +1 when it arrives as sent."""
+        key = tuple(sorted(bins.items()))
+        cache = self._sync_templates
+        if key not in cache:
+            ref = {k: self.gain[k] * z * rotation(k, WINDOW - CP)
+                   for k, z in bins.items() if k != PILOT_BIN and k in self.gain}
+            template = synthesize(ref, 1.0)
+            cache[key] = template, sum(x * x for x in template)
+        template, energy = cache[key]
+        window = symbol[WINDOW:WINDOW + N]
+        return sum(x * y for x, y in zip(window, template)) / energy if energy else 0.0
 
     def equalize(self, symbol, bins):
         coefficients = spectrum(symbol[WINDOW:WINDOW + N])
@@ -516,7 +533,7 @@ class Endpoint:
         return [bit for s in symbols for bit in bits_of(equalizer.byte(s, carriers), 8)]
 
     # SHOWTIME (7.4-7.11, 8.4-8.11) -------------------------------------------
-    def send_data(self, config, table, scale, sync, vci, coded, pilot=None):
+    def send_data(self, config, table, scale, vci, coded, pilot=None):
         """Data frames 0..67 then the sync symbol, superframe after superframe.
 
         Each bearer channel carries its own ATM cell stream (VCI vci, vci+2,
@@ -525,6 +542,12 @@ class Endpoint:
         """
         m = self.maintenance
         m.start_transmit(table)
+        monitor = self.tx_monitor = psd.TransmitMonitor(
+            self.side, scale, self.n_pcb if self.side == "C" else 0, self.profile.tx_clip_db,
+            reduced_next=self.side == "C" and self.profile.c_reduced_next)
+        # The sync reference level is fixed at initialization (A.1.2.3.4).
+        monitor.g_sync = psd.gsync(table)
+        syncs = {}
         framer = gdmt_data.Framer(config, overhead=m)
         direction = "down" if self.side == "C" else "up"
         mux = None
@@ -561,10 +584,15 @@ class Endpoint:
                         else gdmt_data.map_frame(line, table))
                 if pilot is not None:
                     bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
-                yield with_prefix(synthesize(bins, scale)), \
-                    f"{self.side}-SHOWTIME" if frame == 0 else None
+                samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
+                yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
-            yield sync, None
+            used = tuple(k for k, e in enumerate(table, 1) if e.gain)
+            if used not in syncs:
+                bins = psd.sync_bins(self.side, table, monitor.g_sync)
+                syncs[used] = bins, with_prefix(synthesize(bins, scale))
+            bins, sync = syncs[used]
+            yield monitor.sync_symbol(bins, sync), None
             m.tx_superframe_done()
 
     def receive_data(self, equalizer, config, table, coded, superframes):
@@ -575,6 +603,7 @@ class Endpoint:
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
         pilot = PILOT_BIN if self.side == "R" else None
         direction = "down" if self.side == "R" else "up"
+        g_sync = psd.gsync(table)
         for n in range(superframes):
             for d, at, bin_, amplitude in self.profile.interference:
                 if d == direction and at == n:
@@ -601,7 +630,8 @@ class Endpoint:
                     m.receive_report(report)
                     if demux:
                         demux.push(report)
-            m.sync_symbol(equalizer.score((yield ("read", SYMBOL))))
+            expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
+            m.sync_symbol(equalizer.sync_score((yield ("read", SYMBOL)), expected))
         damaged = gaps = 0
         cells = m.cells
         for delineator in cells.values():
@@ -779,7 +809,7 @@ class Central(Endpoint):
             yield segue, "C-SEGUE3" if i == 0 else None
         self.final = "C-SHOWTIME"
         yield from self.send_data(self.c_rates_ra[down - 1].framing("down", self.mode),
-                                  self.down_table, _scale_down(self.n_pcb), reverb, 35,
+                                  self.down_table, _scale_down(self.n_pcb), 35,
                                   self.coded, pilot=PILOT_BIN)
 
     def send_bytes(self, bits, labels):
@@ -1110,7 +1140,7 @@ class Remote(Endpoint):
         self.final = "R-SHOWTIME"
         option = self.c_rates_ra[self.c_msg2["option"][1] - 1]
         yield from self.send_data(option.framing("up", self.mode), self.up_table, 1 / 64,
-                                  reverb, 36, self.coded)
+                                  36, self.coded)
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
@@ -1342,6 +1372,7 @@ class Result:
     downstream: dict = None    # SHOWTIME receive counts at the ATU-R.
     upstream: dict = None      # SHOWTIME receive counts at the ATU-C.
     oam: dict = None           # Maintenance reports, keyed "C" and "R".
+    transmit: dict = None      # SHOWTIME transmit PSD and clipping checks (psd.py).
 
     @property
     def showtime(self):
@@ -1427,6 +1458,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         result.downstream = getattr(r, "data", None)
         result.upstream = getattr(c, "data", None)
         result.oam = {e.side: e._maintenance.report() for e in (c, r) if e._maintenance}
+        result.transmit = {e.side: e.tx_monitor.report() for e in (c, r)
+                           if getattr(e, "tx_monitor", None)}
     return result
 
 
@@ -1477,6 +1510,12 @@ def main():
     p.add_argument("--interferer-level", type=float, default=0.002)
     p.add_argument("--power-loss", type=int, metavar="SF",
                    help="ATU-R loses power at SHOWTIME superframe SF (dying gasp)")
+    p.add_argument("--tx-clip-db", type=float, metavar="DB",
+                   help="clip the SHOWTIME transmit waveform DB above nominal data RMS")
+    p.add_argument("--reduced-next", action="store_true",
+                   help="check the downstream transmitter against the Figure A.2 PSD mask")
+    p.add_argument("--mtpr", action="store_true",
+                   help="measure multitone power ratio on the negotiated tones")
     a = p.parse_args()
     rates = Profile.c_rates1
     if a.dual_latency:
@@ -1495,6 +1534,7 @@ def main():
                       c_half_s=a.half_s, r_half_s=a.half_s,
                       eoc_script=tuple(("read", r) for r in a.eoc_read),
                       r_power_loss=a.power_loss,
+                      tx_clip_db=a.tx_clip_db, c_reduced_next=a.reduced_next,
                       interference=(("down", 2, a.interferer, a.interferer_level),)
                       if a.interferer else ())
     transport = AnnexA.STM if a.stm else AnnexA.ATM
@@ -1523,6 +1563,22 @@ def main():
                   f"{counts['hec_errors']} HEC errors, {counts['damaged_cells']} damaged cells")
             if "stm" in counts:
                 print(f"{name} STM: {counts['stm']}, sync actions {counts['sync_actions']}")
+    for side, report in sorted((result.transmit or {}).items()):
+        if not report:
+            continue
+        name = "ATU-C" if side == "C" else "ATU-R"
+        print(f"{name} transmit PSD: nominal {report['nominal_psd']:g} dBm/Hz, "
+              f"peak data bin {report['max_psd']:g} dBm/Hz, "
+              f"aggregate {report['aggregate_dbm']:g} dBm, "
+              f"sync reference {report['sync_reference']:g} dBm/Hz, "
+              f"clipped {report['clip_rate']:.2%}")
+        for violation in report["violations"]:
+            print(f"{name} transmit violation: {violation}")
+        if a.mtpr:
+            table = (result.down_table if side == "C" else result.up_table)[0]
+            ratios = psd.mtpr(side, table, clip_db=a.tx_clip_db)
+            failures = sum(measured < required for measured, required in ratios.values())
+            print(f"{name} MTPR: {failures}/{len(ratios)} tones below their required ratio")
     for side, report in sorted((result.oam or {}).items()):
         name = "ATU-C" if side == "C" else "ATU-R"
         pm = report["pm"]
