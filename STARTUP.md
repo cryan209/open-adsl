@@ -341,6 +341,15 @@ the start of its SES run (G.997.1 7.2.1.1.5), and the ATU goes to
 C-SILENT1 or R-SILENT0 (10.1.4). Its transmitter falls quiet, and
 `Result.showtime_exit` records the time, state and reason.
 
+`lifecycle.Session` runs the whole loop on the bench. It starts with each
+ATU's self test, and an ATU that fails it stays in unit fail. Each pass
+through init/train is one `gdmt_init.run` attempt: G.994.1 over PCM,
+initialization and SHOWTIME. A failed attempt (a 10.1.4 reset) counts
+down Train_Try_Counter at the ATU-C and sends the ATU-R to R-SILENT0.
+In automatic training mode the ATU-R then requests tones again. A
+SHOWTIME exit on persistent LOS or LOF also leads to a fresh attempt.
+The session ends in SHOWTIME, in unit fail, or after `max_attempts`.
+
 While LOS is present the receiver measures power on one symbol per
 superframe and advances the deframer with erasures. Codewords affected
 by missing bytes carry no bearer or overhead data to the receive path.

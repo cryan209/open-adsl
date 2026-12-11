@@ -1,5 +1,7 @@
 """Annex D state diagrams and the D.2 persistence events."""
+import os
 import unittest
+from types import SimpleNamespace
 
 import lifecycle
 from performance import Monitor
@@ -118,6 +120,75 @@ class PersistenceTests(unittest.TestCase):
         self.assertEqual((r["UAS-LFE"], r["SES-LFE"]), (6, 0))
         feed(m, 3, los=True)
         self.assertEqual(m.report()["UAS-L"], 6)
+
+
+def outcome(showtime, exits=None):
+    return SimpleNamespace(showtime=showtime, showtime_exit=exits or {})
+
+
+def stub(*outcomes):
+    """A runner that returns the given results in turn, recording its calls."""
+    calls = []
+
+    def runner(**options):
+        calls.append(options)
+        return outcomes[len(calls) - 1]
+    runner.calls = calls
+    return runner
+
+
+class SessionTests(unittest.TestCase):
+    def test_retries_until_showtime(self):
+        runner = stub(outcome(False), outcome(True))
+        s = lifecycle.Session([{"try": 1}, {"try": 2}], runner=runner).run()
+        self.assertEqual(s.states, ("C-SHOWTIME", "R-SHOWTIME"))
+        self.assertEqual(runner.calls, [{"try": 1}, {"try": 2}])
+
+    def test_train_try_counter_ends_in_silent(self):
+        runner = stub(*[outcome(False)] * 2)
+        s = lifecycle.Session([{}], train_tries=2, max_attempts=2, runner=runner).run()
+        self.assertEqual(s.states, ("C-SILENT1", "R-SILENT0"))
+        self.assertEqual(len(runner.calls), 2)
+
+    def test_self_test_failure_stops_before_training(self):
+        runner = stub()
+        s = lifecycle.Session([{}], c_selftest=lambda: False, runner=runner).run()
+        self.assertEqual(s.states, ("C-UNIT-FAIL", "R-SILENT0"))
+        self.assertEqual(runner.calls, [])
+
+    def test_showtime_exit_reinitializes(self):
+        lost = outcome(True, {"C": (0, "C-SILENT1", "persistent LOS"),
+                              "R": (0, "R-SILENT0", "persistent LOF")})
+        runner = stub(lost, outcome(True))
+        s = lifecycle.Session([{}], runner=runner).run()
+        self.assertEqual(s.states, ("C-SHOWTIME", "R-SHOWTIME"))
+        self.assertIn(("persistent_lof", "R-SILENT0"), s.r.history)
+        self.assertEqual(len(runner.calls), 2)
+
+
+class BenchSessionTests(unittest.TestCase):
+    def test_failed_attempt_is_retried(self):
+        """A corrupted R-B&G resets both ATUs (10.1.4); the ATU-R requests
+        tones again and the second attempt reaches SHOWTIME."""
+        from gdmt_init import Profile
+        bad = dict(noise=0.005, profile=Profile(showtime_superframes=2,
+                                                faults=frozenset({"R-B&G"})))
+        good = dict(noise=0.005, profile=Profile(showtime_superframes=2))
+        s = lifecycle.Session([bad, good]).run()
+        self.assertEqual(s.states, ("C-SHOWTIME", "R-SHOWTIME"))
+        self.assertEqual([r.showtime for r in s.results], [False, True])
+        self.assertEqual(s.results[0].central, "C-SILENT1")
+
+    @unittest.skipUnless(os.environ.get("OPEN_ADSL_LONG_TESTS"), "about 2 min; set OPEN_ADSL_LONG_TESTS=1")
+    def test_persistent_los_then_reinitialization(self):
+        from gdmt_init import Profile
+        outage = dict(noise=0.005, profile=Profile(
+            showtime_superframes=400, outage=(("down", 2, 400), ("up", 2, 400))))
+        good = dict(noise=0.005, profile=Profile(showtime_superframes=2))
+        s = lifecycle.Session([outage, good]).run()
+        self.assertEqual(s.states, ("C-SHOWTIME", "R-SHOWTIME"))
+        self.assertIn(("persistent_los", "C-SILENT1"), s.c.history)
+        self.assertEqual(len(s.results), 2)
 
 
 class HighBerTests(unittest.TestCase):

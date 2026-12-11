@@ -140,3 +140,64 @@ def high_ber(crc_errors, superframes, threshold=0.5):
     """D.2.4: high BER by thresholding CRC-8 anomalies over a period. The
     bench threshold is CRC anomalies per superframe across both buffers."""
     return superframes > 0 and crc_errors / superframes >= threshold
+
+
+class Session:
+    """Drive both ATUs through Annex D on the bench link.
+
+    Each pass through C-INIT/TRAIN and R-INIT/TRAIN is one bench attempt:
+    G.994.1 over PCM, then initialization, then SHOWTIME (gdmt_init.run).
+    `attempts` gives the run() keyword arguments of successive attempts;
+    the last repeats. The ATU-R is in automatic training mode, so from
+    R-SILENT0 it requests tones again (r:activate, then R-TONES-REQ at
+    the ATU-C). The session ends in SHOWTIME, in a unit-fail state, or
+    after `max_attempts`.
+    """
+
+    def __init__(self, attempts, *, train_tries=TRAIN_TRIES, max_attempts=4,
+                 c_selftest=None, r_selftest=None, runner=None):
+        self.attempts = list(attempts) or [{}]
+        self.c = Atu("C", train_tries=train_tries)
+        self.r = Atu("R")
+        self.max_attempts = max_attempts
+        self.c_selftest, self.r_selftest = c_selftest, r_selftest
+        self.runner = runner
+        self.results = []
+
+    def run(self):
+        import maintenance
+        if self.runner is None:
+            import gdmt_init
+            self.runner = gdmt_init.run
+        for atu, test in ((self.c, self.c_selftest), (self.r, self.r_selftest)):
+            passed = (test or (lambda: maintenance.Maintenance.self_test() == b"\x00"))()
+            atu.event("pass" if passed else "fail")
+        if "UNIT-FAIL" in self.c.state or "UNIT-FAIL" in self.r.state:
+            return self
+        while len(self.results) < self.max_attempts:
+            if self.r.state == "R-SILENT0":
+                self.r.event("r:activate")
+                self.c.event("tones_req")       # Ignored unless C-SILENT1.
+            if self.c.state != "C-INIT/TRAIN" or self.r.state != "R-INIT/TRAIN":
+                break
+            options = self.attempts[min(len(self.results), len(self.attempts) - 1)]
+            result = self.runner(**options)
+            self.results.append(result)
+            if not result.showtime:
+                self.c.event("timeout")
+                self.r.event("timeout")
+                continue
+            self.c.event("success")
+            self.r.event("success")
+            exits = result.showtime_exit or {}
+            if not exits:
+                break
+            for atu in (self.c, self.r):
+                if atu.side in exits:
+                    reason = exits[atu.side][2]
+                    atu.event("persistent_" + reason.split()[-1].lower())
+        return self
+
+    @property
+    def states(self):
+        return self.c.state, self.r.state
