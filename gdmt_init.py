@@ -9,6 +9,7 @@ phase slope and the SEGUE1 reversal. Neither side reads the other's state.
 """
 import argparse
 import cmath
+from collections import deque
 from dataclasses import dataclass, field
 from functools import lru_cache
 import math
@@ -16,6 +17,7 @@ import random
 
 import atm
 import bitloading
+import clock_recovery
 import gdmt_data
 import maintenance
 import psd
@@ -179,6 +181,8 @@ class Profile:
     r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
     tx_clip_db: float = None          # Bench D/A headroom: clip this far above data rms (7.13).
     c_reduced_next: bool = False      # Check downstream against Figure A.2 (A.1.3).
+    clock_ppm: float = 0.0            # Free-running ATU-R sample clock relative to ATU-C.
+    clock_recovery: bool = True       # False for a free-running SHOWTIME control run.
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -278,6 +282,8 @@ class Link:
         self.gain, self.noise = gain, noise
         self.tones = []             # (start sample, bin, amplitude) interferers.
         self.outages = []           # (start sample, end sample) with no signal.
+        self.sampler = None
+        self._waveforms = deque()
 
     def add_tone(self, start, bin_, amplitude):
         """Bench fault: a sinusoid at DMT bin `bin_` from sample `start` on."""
@@ -288,7 +294,12 @@ class Link:
         self.outages.append((start, start + length))
 
     def write(self, samples):
+        if isinstance(samples, clock_recovery.Waveform):
+            start = self.taken + len(self.buf) - self.pos
+            self._waveforms.append((start, samples))
+            samples = samples.samples
         self.buf.extend(samples)
+        return len(samples)
 
     def _take(self, n):
         if self.pos + n > len(self.buf):
@@ -296,10 +307,43 @@ class Link:
         out = self.buf[self.pos:self.pos + n]
         self.pos += n
         self.taken += n
+        while self._waveforms and self._waveforms[0][0] + SYMBOL <= self.taken:
+            self._waveforms.popleft()
         if self.pos > 1 << 20:
             del self.buf[:self.pos]
             self.pos = 0
         return out
+
+    def read_clocked(self, phase, rate):
+        """Sample the FFT window on the receiver's clock and advance wire time."""
+        start, step, consumed = self.sampler.window(phase, rate)
+        waveforms = iter(self._waveforms)
+        source = next(waveforms, None)
+        window = []
+        for i in range(WINDOW, WINDOW + N):
+            offset = start + i * step
+            at = self.taken + offset
+            while source is not None and at >= source[0] + SYMBOL:
+                source = next(waveforms, None)
+            if source is not None and at >= source[0]:
+                sample = source[1].sample(at - source[0])
+            else:
+                # Training and quiet segments use the nominal sample grid.
+                index = math.floor(offset)
+                x, y = self.buf[self.pos + index:self.pos + index + 2]
+                sample = x + (y - x) * (offset - index)
+            if any(a <= at < b for a, b in self.outages):
+                sample = 0.0
+            sample *= self.gain
+            if self.noise:
+                sample += self.rng.gauss(0, self.noise)
+            for first, k, amplitude in self.tones:
+                if at >= first:
+                    sample += amplitude * math.cos(math.tau * k * at / N)
+            window.append(sample)
+        self._take(consumed)
+        self.sampler.advance(start, step, consumed)
+        return [0.0] * WINDOW + window + [0.0] * (CP - WINDOW)
 
     def read(self, n):
         start = self.taken
@@ -548,6 +592,7 @@ class Endpoint:
         # The sync reference level is fixed at initialization (A.1.2.3.4).
         monitor.g_sync = psd.gsync(table)
         syncs = {}
+        sampler = self.link_out.sampler
         framer = gdmt_data.Framer(config, overhead=m)
         direction = "down" if self.side == "C" else "up"
         mux = None
@@ -585,6 +630,8 @@ class Endpoint:
                 if pilot is not None:
                     bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
                 samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
+                if sampler is not None:
+                    samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
                 yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
             used = tuple(k for k, e in enumerate(table, 1) if e.gain)
@@ -592,7 +639,10 @@ class Endpoint:
                 bins = psd.sync_bins(self.side, table, monitor.g_sync)
                 syncs[used] = bins, with_prefix(synthesize(bins, scale))
             bins, sync = syncs[used]
-            yield monitor.sync_symbol(bins, sync), None
+            samples = monitor.sync_symbol(bins, sync)
+            if sampler is not None:
+                samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
+            yield samples, None
             m.tx_superframe_done()
 
     def receive_data(self, equalizer, config, table, coded, superframes):
@@ -604,6 +654,14 @@ class Endpoint:
         pilot = PILOT_BIN if self.side == "R" else None
         direction = "down" if self.side == "R" else "up"
         g_sync = psd.gsync(table)
+        sampler = self.link_in.sampler
+        timing = clock_recovery.TimingLoop() if sampler and self.profile.clock_recovery else None
+
+        def read_symbol():
+            if sampler is None:
+                return "read", SYMBOL
+            return "clock", SYMBOL, timing.phase if timing else 0.0, timing.rate if timing else 0.0
+
         for n in range(superframes):
             for d, at, bin_, amplitude in self.profile.interference:
                 if d == direction and at == n:
@@ -617,21 +675,32 @@ class Endpoint:
             loaded = [k for k, e in enumerate(table, 1) if e.bits]
             bins = loaded + ([pilot] if pilot else [])
             for _ in range(gdmt_data.FRAMES):
-                symbol = yield ("read", SYMBOL)
+                symbol = yield read_symbol()
                 points = equalizer.equalize(symbol, bins)
+                if timing and pilot:
+                    reference = {pilot: complex(1, 1) * table[pilot - 1].gain / 512}
+                    error = timing.observe(points, reference)
+                    # Correct the current FFT as well as steering later samples.
+                    points = {k: z * rotation(k, -error) for k, z in points.items()}
                 if coded:
                     line = trellis.decode(points, table)
                     decided = trellis.encode(line, table)
                 else:
                     line = gdmt_data.unmap_frame(points, table)
                     decided = gdmt_data.map_frame(line, table)
+                if timing and pilot is None:
+                    timing.observe(points, decided)
                 m.observe_symbol(points, decided, pilot)
                 for report in deframer.push(line):
                     m.receive_report(report)
                     if demux:
                         demux.push(report)
             expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
-            m.sync_symbol(equalizer.sync_score((yield ("read", SYMBOL)), expected))
+            symbol = yield read_symbol()
+            score = equalizer.sync_score(symbol, expected)
+            if timing and score > 0.5:
+                timing.observe(equalizer.equalize(symbol, expected), expected)
+            m.sync_symbol(score)
         damaged = gaps = 0
         cells = m.cells
         for delineator in cells.values():
@@ -649,6 +718,10 @@ class Endpoint:
             cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
             damaged_cells=damaged, sequence_gaps=gaps,
             streams={f"{name}:{i}": len(d.cells) for (name, i), d in cells.items()})
+        if sampler:
+            self.data["clock"] = {"enabled": timing is not None,
+                                  "displacement_samples": sampler.displacement + sampler.fraction,
+                                  **(timing.report() if timing else {})}
         if demux:
             channel_names = (["AS0", "AS1", "AS2", "AS3", "LS0", "LS1", "LS2"]
                              if self.side == "R" else ["LS0", "LS1", "LS2"])
@@ -1387,15 +1460,21 @@ def _simulate(c, r, stop, limit):
     while not stop():
         events = []
         for order, e in enumerate((c, r)):
-            events.append((e.rx_pos + pending[e][1], 0, order, e))
+            request = pending[e]
+            count = (e.link_in.sampler.window(*request[2:])[2]
+                     if request[0] == "clock" else request[1])
+            events.append((e.rx_pos + count, 0, order, e))
             events.append((e.tx_time, 1, order, e))
         time, kind, _, e = min(events)
         if time > limit:
             raise RuntimeError("bench time limit reached")
         if kind == 0:
-            request, n = pending[e]
-            data = e.link_in.read(n) if request == "read" else e.link_in.skip(n)
-            e.rx_pos += n
+            request, n, *steering = pending[e]
+            if request == "clock":
+                data = e.link_in.read_clocked(*steering)
+            else:
+                data = e.link_in.read(n) if request == "read" else e.link_in.skip(n)
+            e.rx_pos = time
             if e.final in ("C-SILENT1", "R-SILENT0"):
                 pending[e] = idle
                 continue
@@ -1414,8 +1493,7 @@ def _simulate(c, r, stop, limit):
                 samples = QUIET_CP if e.cp_tx else SILENCE
             if label:
                 e.log(e.tx_time, label)
-            e.link_out.write(samples)
-            e.tx_time += len(samples)
+            e.tx_time += e.link_out.write(samples)
 
 
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
@@ -1430,9 +1508,13 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     if training not in (AnnexA.R_ACK1, AnnexA.R_ACK2):
         raise ValueError("select exactly one of R-ACK1 and R-ACK2")
     trace = []
+    ppm = profile.clock_ppm
     up = Link(delay, gain, noise, 15)
     down = Link(delay if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 72)
+    if ppm:
+        up.sampler = clock_recovery.Sampler(ppm, reciprocal=True)
+        down.sampler = clock_recovery.Sampler(ppm)
     c = Central(selection, profile, up, down, trace)
     r = Remote(profile, down, up, trace)
     c.stm = r.stm = bool(selection & AnnexA.STM)
@@ -1516,7 +1598,13 @@ def main():
                    help="check the downstream transmitter against the Figure A.2 PSD mask")
     p.add_argument("--mtpr", action="store_true",
                    help="measure multitone power ratio on the negotiated tones")
+    p.add_argument("--clock-ppm", type=float, default=0.0, metavar="PPM",
+                   help="free-running ATU-R sample-clock offset during SHOWTIME (±100 ppm)")
+    p.add_argument("--no-clock-recovery", action="store_true",
+                   help="leave the SHOWTIME receive clocks free-running as a control")
     a = p.parse_args()
+    if not math.isfinite(a.clock_ppm) or abs(a.clock_ppm) > clock_recovery.MAX_PPM:
+        p.error(f"--clock-ppm must be within ±{clock_recovery.MAX_PPM} ppm")
     rates = Profile.c_rates1
     if a.dual_latency:
         rates = (dual(96, 96, 12, 12),) + rates[1:]
@@ -1535,6 +1623,7 @@ def main():
                       eoc_script=tuple(("read", r) for r in a.eoc_read),
                       r_power_loss=a.power_loss,
                       tx_clip_db=a.tx_clip_db, c_reduced_next=a.reduced_next,
+                      clock_ppm=a.clock_ppm, clock_recovery=not a.no_clock_recovery,
                       interference=(("down", 2, a.interferer, a.interferer_level),)
                       if a.interferer else ())
     transport = AnnexA.STM if a.stm else AnnexA.ATM
@@ -1563,6 +1652,13 @@ def main():
                   f"{counts['hec_errors']} HEC errors, {counts['damaged_cells']} damaged cells")
             if "stm" in counts:
                 print(f"{name} STM: {counts['stm']}, sync actions {counts['sync_actions']}")
+            if "clock" in counts:
+                timing = counts["clock"]
+                tracked = (f"estimated offset {timing['estimated_ppm']:+.2f} ppm, "
+                           f"peak tracking error {timing['peak_error_samples']:.3f} samples"
+                           if timing["enabled"] else "free-running")
+                print(f"{name} clock: {tracked}, "
+                      f"sample displacement {timing['displacement_samples']:+.3f}")
     for side, report in sorted((result.transmit or {}).items()):
         if not report:
             continue

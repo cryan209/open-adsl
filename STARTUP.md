@@ -250,6 +250,22 @@ is exactly 4000/s, so BF or BI bytes per frame carry BF × 32 kbit/s.
 | Indicator bits | Table 7-2 | NCD and HEC bits stay 1 for STM. |
 | NTR | §7.3.2, C-MSG1 bit 11 | The ATU-C counts the NTR phase offset from its LTR (2.208 MHz / 276) in whole clock cycles. It sends the change per superframe, −8 to +7, in ib23-ib20, positive when the LTR is higher. The ATU-R sums the changes to estimate the NTR offset in ppm (`Result.oam["R"]["ntr"]`). R-MSG1 support goes in bit 11 per Table 10-9. §10.7.6.5's text says bit 4, and the corrigenda do not settle it. |
 
+### SHOWTIME sample-clock recovery
+
+`--clock-ppm` applies a signed ATU-R sample-rate offset of up to 100 ppm
+relative to the ATU-C once SHOWTIME starts. The two receive paths see
+opposite relative offsets. Each sampler takes fractional-time samples
+from the transmit waveform, and the receivers steer their sampling
+phase and rate using their own observations. The downstream loop uses
+pilot phase and the upstream loop uses decisions on data tones. Both
+also use the known sync symbol. `--no-clock-recovery` leaves both
+samplers free-running for comparison. The CLI reports the estimated
+frequency offset and sample displacement alongside the payload counters.
+
+The fixture starts with symbol alignment from nominal-clock
+initialization. G.hs acquisition and G.dmt training still use nominal
+sample clocks.
+
 ### SHOWTIME transmit spectrum
 
 `gdmt_init.py` reports each transmitter's nominal and peak-bin PSD,

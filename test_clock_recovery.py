@@ -1,0 +1,57 @@
+"""Fractional sampling and bidirectional SHOWTIME timing recovery."""
+import math
+import unittest
+
+from clock_recovery import Sampler, Waveform
+from dmt import CP, N, SYMBOL, synthesize, with_prefix
+from gdmt_init import Profile, initialize
+
+
+class SamplerTests(unittest.TestCase):
+    def test_fractional_waveform_matches_an_analytic_tone(self):
+        k, scale, point = 255, 0.25, 1 - 1j
+        bins = {k: point}
+        nominal = with_prefix(synthesize(bins, scale))
+        waveform = Waveform(nominal, bins, scale, None)
+        for offset in (0.0, 0.375, 12.125, CP, CP + 5.625, SYMBOL - 0.375):
+            angle = math.tau * k * (offset - CP) / N
+            expected = scale * (math.cos(angle) + math.sin(angle))
+            self.assertAlmostEqual(waveform.sample(offset), expected, delta=0.00006)
+
+    def test_free_running_receiver_carries_fraction_between_symbols(self):
+        symbols = 1000
+        for ppm in (-50, 50):
+            adc = Sampler(ppm)
+            for _ in range(symbols):
+                adc.advance(*adc.window(0.0, 0.0))
+            expected = SYMBOL * symbols * (1 / (1 + ppm * 1e-6) - 1)
+            self.assertAlmostEqual(adc.displacement + adc.fraction, expected, places=8)
+
+
+class ShowtimeClockTests(unittest.TestCase):
+    def run_link(self, ppm, recover):
+        profile = Profile(showtime_superframes=12, clock_ppm=ppm, clock_recovery=recover)
+        result = initialize(gain=-0.55, reverse_gain=0.67, delay=813, reverse_delay=961,
+                            noise=0.005, profile=profile)
+        self.assertTrue(result.showtime)
+        return result.downstream, result.upstream
+
+    def test_both_drift_directions_deliver_intact_atm_cells(self):
+        for ppm in (50, -50):
+            for counts, expected in zip(self.run_link(ppm, True), (ppm, -ppm)):
+                with self.subTest(ppm=ppm, receive_offset=expected):
+                    self.assertGreater(counts["cells"], 100)
+                    for key in ("crc_errors", "uncorrectable", "hec_errors",
+                                "damaged_cells", "sequence_gaps"):
+                        self.assertEqual(counts[key], 0, key)
+                    clock = counts["clock"]
+                    self.assertTrue(clock["enabled"])
+                    self.assertAlmostEqual(clock["estimated_ppm"], expected, delta=5)
+                    self.assertLess(abs(clock["displacement_samples"]), 0.25)
+
+    def test_free_running_control_loses_payload_after_clock_slips(self):
+        for counts, sign in zip(self.run_link(50, False), (-1, 1)):
+            clock = counts["clock"]
+            self.assertFalse(clock["enabled"])
+            self.assertGreater(sign * clock["displacement_samples"], CP / 2)
+            self.assertGreater(counts["crc_errors"], 0)
