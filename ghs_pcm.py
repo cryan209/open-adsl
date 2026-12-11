@@ -16,6 +16,14 @@ ZERO = (0.0,) * BLOCK
 OCTETS = {Signal.C_GALF: GALF, Signal.C_FLAG: FLAG, Signal.R_FLAG: FLAG}
 
 
+class NegotiationTimeout(RuntimeError):
+    """The PCM exchange exhausted its time budget."""
+
+    def __init__(self, reason, elapsed_samples):
+        super().__init__(reason)
+        self.elapsed_samples = elapsed_samples
+
+
 def rotations(octet):
     word = octet * 257
     return {((word << i) | (word >> (16 - i))) & 0xffff for i in range(8)}
@@ -192,9 +200,20 @@ class Pair:
         self.noise = noise
         self.rng = random.Random(seed)
         self.sampler = None
+        self.taken = 0
+        self.mute_samples = 0
 
     def read(self):
-        return [self.buffer.popleft() for _ in range(BLOCK)]
+        start = self.taken
+        self.taken += BLOCK
+        samples = [self.buffer.popleft() for _ in range(BLOCK)]
+        if self.mute_samples:
+            return [self.receive_sample(x, start + i) for i, x in enumerate(samples)]
+        return samples
+
+    def receive_sample(self, value, at):
+        sample = self.gain * value if at >= self.mute_samples else 0.0
+        return sample + self.rng.gauss(0, self.noise) if self.noise else sample
 
     def read_clocked(self, rate):
         start, step, consumed = self.sampler.window(0.0, rate, BLOCK)
@@ -203,13 +222,15 @@ class Pair:
         if len(self.buffer) < needed:
             raise RuntimeError("G.hs receive clock overran the delay buffer")
         source = list(self.clock_history) + list(islice(self.buffer, needed))
-        values = [self.gain * clock_recovery.interpolate(source, history + start + i * step)
-                  for i in range(BLOCK)]
+        values = []
+        for i in range(BLOCK):
+            offset = start + i * step
+            values.append(self.receive_sample(clock_recovery.interpolate(source, history + offset),
+                                              self.taken + offset))
         for _ in range(consumed):
             self.clock_history.append(self.buffer.popleft())
         self.sampler.advance(start, step, consumed, BLOCK)
-        if self.noise:
-            values = [x + self.rng.gauss(0, self.noise) for x in values]
+        self.taken += consumed
         return values
 
     def clock(self, sampler):
@@ -217,7 +238,7 @@ class Pair:
         self.clock_history = deque([0.0] * 8, maxlen=8)
 
     def write(self, samples):
-        if self.sampler is not None:
+        if self.sampler is not None or self.mute_samples:
             self.buffer.extend(samples)
         elif self.noise:
             self.buffer.extend(self.gain * x + self.rng.gauss(0, self.noise) for x in samples)
@@ -233,6 +254,7 @@ class Modem:
         self.negotiation = Negotiation(side, capabilities)
         self.clear_at = None
         self.done = False
+        self.epoch_samples = 0
 
     @property
     def mode(self):
@@ -293,7 +315,7 @@ def _clocked_exchange(r, c, up, down, negotiate, limit):
         if receive:
             modem.observe(time * 1000 // FS, input_pair.read_clocked(modem.rx.clock_rate), negotiate)
             rx_time[i] += count
-            yield
+            yield time
         else:
             output_pair.write(modem.tx.emit(modem.startup.tx))
             tx_time[i] += count
@@ -305,11 +327,11 @@ def _nominal_exchange(r, c, up, down, negotiate, limit):
         r_samples, c_samples = down.read(), up.read()
         up.write(r.step(now, r_samples, negotiate))
         down.write(c.step(now, c_samples, negotiate))
-        yield
+        yield (block + 1) * BLOCK
 
 
 def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilities=None,
-              *, clock_ppm=0.0, recover_clock=True):
+              *, clock_ppm=0.0, recover_clock=True, mute_samples=None):
     negotiate = capabilities is not None
     remote_caps, central_caps = capabilities or (DEFAULT_CAPABILITIES, DEFAULT_CAPABILITIES)
     track = bool(clock_ppm) and recover_clock
@@ -317,22 +339,29 @@ def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilit
     up = Pair(delay_samples, gain, noise, 17)
     down = Pair(delay_samples if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 83)
+    if mute_samples:
+        up.mute_samples = mute_samples.get("up", 0)
+        down.mute_samples = mute_samples.get("down", 0)
     if clock_ppm:
         up.clock(clock_recovery.Sampler(clock_ppm, reciprocal=True))
         down.clock(clock_recovery.Sampler(clock_ppm))
     exchange = _clocked_exchange if clock_ppm else _nominal_exchange
-    for _ in exchange(r, c, up, down, negotiate, (5 if negotiate else 2) * FS):
+    limit = (5 if negotiate else 2) * FS
+    for elapsed in exchange(r, c, up, down, negotiate, limit):
         if negotiate and r.done and c.done:
             if r.negotiation.selection != c.negotiation.selection:
                 raise RuntimeError("endpoints disagree on the negotiated mode")
             if not r.mode:
                 raise RuntimeError("no common G.dmt Annex A mode")
+            r.epoch_samples = c.epoch_samples = elapsed
             return r, c
         if not negotiate and r.startup.ready and c.startup.ready:
             return r.startup, c.startup
     if not (r.startup.ready and c.startup.ready):
-        raise RuntimeError(f"no transaction boundary (remote={r.startup.state}, central={c.startup.state})")
-    raise RuntimeError(f"negotiation timed out (remote={r.negotiation.state}, central={c.negotiation.state})")
+        raise NegotiationTimeout(
+            f"no transaction boundary (remote={r.startup.state}, central={c.startup.state})", limit)
+    raise NegotiationTimeout(
+        f"negotiation timed out (remote={r.negotiation.state}, central={c.negotiation.state})", limit)
 
 
 def simulate(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
@@ -344,11 +373,12 @@ def simulate(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_dela
 
 def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
                          *, remote_capabilities=DEFAULT_CAPABILITIES,
-                         central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True):
+                         central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True,
+                         mute_samples=None):
     """Run startup, Annex A negotiation and cleardown over PCM in both directions."""
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),
-                     clock_ppm=clock_ppm, recover_clock=recover_clock)
+                     clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples)
 
 
 def main():

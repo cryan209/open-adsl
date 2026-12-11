@@ -146,7 +146,8 @@ class Session:
     """Drive both ATUs through Annex D on the bench link.
 
     Each pass through C-INIT/TRAIN and R-INIT/TRAIN is one bench attempt:
-    G.994.1 over PCM, then initialization, then SHOWTIME (gdmt_init.run).
+    G.994.1 over PCM, then initialization, then SHOWTIME. The session owns
+    retries when it calls gdmt_init.run.
     `attempts` gives the run() keyword arguments of successive attempts;
     the last repeats. The ATU-R is in automatic training mode, so from
     R-SILENT0 it requests tones again (r:activate, then R-TONES-REQ at
@@ -166,9 +167,8 @@ class Session:
 
     def run(self):
         import maintenance
-        if self.runner is None:
-            import gdmt_init
-            self.runner = gdmt_init.run
+        runner = self.runner or self._pcm_attempt
+        mute = {}
         for atu, test in ((self.c, self.c_selftest), (self.r, self.r_selftest)):
             passed = (test or (lambda: maintenance.Maintenance.self_test() == b"\x00"))()
             atu.event("pass" if passed else "fail")
@@ -181,8 +181,9 @@ class Session:
             if self.c.state != "C-INIT/TRAIN" or self.r.state != "R-INIT/TRAIN":
                 break
             options = self.attempts[min(len(self.results), len(self.attempts) - 1)]
-            result = self.runner(**options)
+            result = runner(**options) if self.runner else runner(options, mute)
             self.results.append(result)
+            mute = getattr(result, "mute_remaining", {})
             if not result.showtime:
                 self.c.event("timeout")
                 self.r.event("timeout")
@@ -196,7 +197,20 @@ class Session:
                 if atu.side in exits:
                     reason = exits[atu.side][2]
                     atu.event("persistent_" + reason.split()[-1].lower())
+            if getattr(result, "power_lost", False):
+                break
         return self
+
+    @staticmethod
+    def _pcm_attempt(options, mute):
+        from gdmt_init import Result, _advance_mutes, run
+        from ghs_pcm import NegotiationTimeout
+
+        try:
+            return run(**{**options, "max_restarts": 0, "mute_samples": mute})
+        except NegotiationTimeout as exc:
+            return Result([], "C-SILENT1", "R-SILENT0", str(exc), str(exc),
+                          mute_remaining=_advance_mutes(mute, 2 * exc.elapsed_samples))
 
     @property
     def states(self):

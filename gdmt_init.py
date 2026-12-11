@@ -10,7 +10,7 @@ phase slope and the SEGUE1 reversal. Neither side reads the other's state.
 import argparse
 import cmath
 from collections import deque
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import lru_cache
 import math
 import random
@@ -23,6 +23,7 @@ import maintenance
 import psd
 import stm
 import trellis
+from lifecycle import TRAIN_TRIES
 from dmt import CP, N, SYMBOL, WINDOW, rotation, spectrum, synthesize, with_prefix
 from gdmt_messages import (C_MSG1, C_MSG2, C_MSG_CARRIERS, C_MSG_RA, FAIL, PREFIX,
                            R_MSG1, R_MSG2, R_MSG_CARRIERS, R_MSG_RA, Latency, MessageError,
@@ -175,6 +176,7 @@ class Profile:
     r_power_loss: int = None          # ATU-R transmit superframe of a loss of power.
     interference: tuple = ()          # Bench faults: (direction, superframe, bin, amplitude).
     outage: tuple = ()                # Bench faults: (direction, superframe, superframes).
+    sync_outage: tuple = ()           # Same format, blanks only the sync symbols.
     bit_swap: bool = True             # Receivers request bit swaps (11.2).
     stm_rates: tuple = ()             # STM: (direction, channel, kbit/s); others nominal.
     ntr_ppm: float = None             # ATU-C transports an NTR this far from its LTR.
@@ -294,7 +296,11 @@ class Link:
 
     def add_outage(self, start, length):
         """Bench fault: the far signal is lost for `length` samples."""
+        self.outages = [(first, end) for first, end in self.outages if end > self.taken]
         self.outages.append((start, start + length))
+
+    def muted_until(self, now):
+        return max((end for start, end in self.outages if start <= now < end), default=now)
 
     def write(self, samples):
         if self.clock_training and not isinstance(samples, clock_recovery.Waveform):
@@ -552,6 +558,7 @@ class Endpoint:
         self.training_rate = 0.0
         self.final = self.reason = None
         self.showtime_exit = None
+        self.power_lost = False
         self.done = False
         self.cp_tx = False
         self.far_segue1 = None
@@ -650,6 +657,7 @@ class Endpoint:
                 continue
             table = m.tx_superframe_start()
             if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
+                self.power_lost = True
                 m.lose_power()
             if (self.side == "R" and self.profile.r_power_loss is not None
                     and m.tx_superframe > self.profile.r_power_loss
@@ -757,6 +765,9 @@ class Endpoint:
                     if demux and not report.erased:
                         demux.push(report)
             expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
+            if any(d == direction and start <= n < start + length
+                   for d, start, length in self.profile.sync_outage):
+                self.link_in.add_outage(self.link_in.taken, SYMBOL)
             symbol = yield read_symbol()
             score = equalizer.sync_score(symbol, expected)
             if timing and score > 0.5:
@@ -1511,10 +1522,19 @@ class Result:
     training_clock: dict = None # G.dmt REVERB estimates in ppm, by receiving endpoint.
     ghs_clock: dict = None      # G.hs estimates in ppm, by receiving endpoint.
     showtime_exit: dict = None # Annex D (time, state, reason) of leaving SHOWTIME, by side.
+    elapsed_samples: int = 0  # Physical duration of this G.dmt epoch.
+    mute_remaining: dict = field(default_factory=dict)  # Per-direction samples still muted.
+    power_lost: bool = False
+    restart_attempts: int = 0
+    previous_sessions: tuple = ()  # Completed G.dmt epochs before the last restart.
 
     @property
     def showtime(self):
         return self.central == "C-SHOWTIME" and self.remote == "R-SHOWTIME"
+
+    @property
+    def link_up(self):
+        return self.showtime and not self.showtime_exit
 
 
 def _simulate(c, r, stop, limit):
@@ -1522,6 +1542,7 @@ def _simulate(c, r, stop, limit):
     tx = {c: c.transmit(), r: r.transmit()}
     pending = {e: next(rx[e]) for e in (c, r)}
     idle = ("skip", 64 * N)
+    time = 0
     while not stop():
         events = []
         for order, e in enumerate((c, r)):
@@ -1569,11 +1590,12 @@ def _simulate(c, r, stop, limit):
             if label:
                 e.log(e.tx_time, label)
             e.tx_time += e.link_out.write(samples)
+    return time
 
 
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
-               clock_rates=None):
+               clock_rates=None, mute_samples=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -1590,6 +1612,9 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     up = Link(delay, gain, noise, 15)
     down = Link(delay if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 72)
+    paths = {"up": up, "down": down}
+    for direction, length in (mute_samples or {}).items():
+        paths[direction].add_outage(0, length)
     if ppm:
         up.sampler = clock_recovery.Sampler(ppm, reciprocal=True)
         down.sampler = clock_recovery.Sampler(ppm)
@@ -1611,11 +1636,15 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         limit = (80_000 + 69 * profile.showtime_superframes) * SYMBOL
     else:
         raise ValueError("until must be 'training' or 'showtime'")
-    _simulate(c, r, stop, limit)
+    elapsed = _simulate(c, r, stop, limit)
     trace.sort(key=lambda event: event[0])
     measured = Measurements(c.upstream_dbm, c.n_pcb, r.downstream_psd)
     result = Result(trace, c.final or "incomplete", r.final or "incomplete",
                     c.reason, r.reason, measured, {**r.rates, **c.rates})
+    result.elapsed_samples = elapsed
+    result.mute_remaining = {name: link.muted_until(elapsed) - elapsed
+                             for name, link in paths.items()}
+    result.power_lost = r.power_lost
     if up.clock_training:
         result.training_clock = {e.side: clock_recovery.offset_ppm(e.training_rate)
                                  for e in (c, r)}
@@ -1631,30 +1660,76 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     return result
 
 
+def _advance_mutes(mute, samples):
+    return {path: length - samples for path, length in mute.items() if length > samples}
+
+
 def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None,
-        *, remote_capabilities=None, central_capabilities=None, profile=Profile(), **options):
+        *, remote_capabilities=None, central_capabilities=None, profile=Profile(),
+        max_restarts=TRAIN_TRIES, mute_samples=None, **options):
     """Negotiate over G.hs PCM, then initialize in a 2.208 MS/s epoch.
 
     The ATU-C always offers both training sequences in CL (10.2.1); limit
     remote_capabilities to R_ACK1 to have the ATU-R select it.
+    After persistent LOS or LOF, start a fresh handshake while any
+    remaining line mute is still active. SHOWTIME fault schedules apply
+    to the first epoch only.
     """
     from ghs_negotiation import DEFAULT_CAPABILITIES
-    from ghs_pcm import simulate_negotiation
+    from ghs_pcm import NegotiationTimeout, simulate_negotiation
+    if not isinstance(max_restarts, int) or max_restarts < 0:
+        raise ValueError("max_restarts must be a non-negative integer")
     caps = DEFAULT_CAPABILITIES if remote_capabilities is None else remote_capabilities
     central = DEFAULT_CAPABILITIES if central_capabilities is None else central_capabilities
     ppm = profile.clock_ppm if profile.clock_start == "acquisition" else 0.0
-    r, c = simulate_negotiation(delay_samples, gain, noise, reverse_gain, reverse_delay,
-                                remote_capabilities=caps, central_capabilities=central,
-                                clock_ppm=ppm, recover_clock=profile.clock_recovery)
-    if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
-        raise RuntimeError("no agreed post-cleardown handoff")
-    rates = {modem.startup.side.upper(): modem.rx.clock_rate for modem in (c, r)} if ppm else None
-    result = initialize(c.negotiation.selection, delay=2 * delay_samples,
-                        reverse_delay=None if reverse_delay is None else 2 * reverse_delay,
-                        gain=gain, reverse_gain=reverse_gain, noise=noise, profile=profile,
-                        clock_rates=rates, **options)
-    if rates:
-        result.ghs_clock = {side: clock_recovery.offset_ppm(rate) for side, rate in rates.items()}
+    trace, sessions = [], []
+    offset, mute = 0, mute_samples or {}
+    for attempt in range(max_restarts + 1):
+        if attempt:
+            trace.append((offset, f"Annex D restart {attempt}: G.hs R-TONES-REQ"))
+        try:
+            r, c = simulate_negotiation(
+                delay_samples, gain, noise, reverse_gain, reverse_delay,
+                remote_capabilities=caps, central_capabilities=central,
+                clock_ppm=ppm, recover_clock=profile.clock_recovery,
+                mute_samples={path: (length + 1) // 2 for path, length in mute.items() if length})
+        except NegotiationTimeout as exc:
+            if not attempt:
+                raise
+            elapsed = 2 * exc.elapsed_samples
+            offset += elapsed
+            mute = _advance_mutes(mute, elapsed)
+            trace.append((offset, f"G.hs restart timed out: {exc}"))
+            if attempt < max_restarts:
+                continue
+            result = Result(trace, "C-SILENT1", "R-SILENT0", str(exc), str(exc),
+                            mute_remaining=mute)
+            break
+        if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
+            raise RuntimeError("no agreed post-cleardown handoff")
+        elapsed = 2 * r.epoch_samples
+        mute = _advance_mutes(mute, elapsed)
+        if attempt:
+            offset += elapsed
+            trace.append((offset, "G.hs restart cleardown complete"))
+        rates = {modem.startup.side.upper(): modem.rx.clock_rate for modem in (c, r)} if ppm else None
+        result = initialize(c.negotiation.selection, delay=2 * delay_samples,
+                            reverse_delay=None if reverse_delay is None else 2 * reverse_delay,
+                            gain=gain, reverse_gain=reverse_gain, noise=noise, profile=profile,
+                            clock_rates=rates, mute_samples=mute, **options)
+        if rates:
+            result.ghs_clock = {side: clock_recovery.offset_ppm(rate) for side, rate in rates.items()}
+        trace.extend((offset + sample, event) for sample, event in result.trace)
+        needs_restart = result.showtime_exit or (attempt and not result.showtime)
+        if not needs_restart or result.power_lost or attempt == max_restarts:
+            break
+        sessions.append(result)
+        offset += result.elapsed_samples
+        mute = result.mute_remaining
+        profile = replace(profile, outage=(), sync_outage=(), interference=(), r_power_loss=None)
+    result.trace = sorted(trace, key=lambda event: event[0])
+    result.restart_attempts = attempt
+    result.previous_sessions = tuple(sessions)
     return result
 
 
@@ -1685,6 +1760,12 @@ def main():
     p.add_argument("--interferer-level", type=float, default=0.002)
     p.add_argument("--power-loss", type=int, metavar="SF",
                    help="ATU-R loses power at SHOWTIME superframe SF (dying gasp)")
+    p.add_argument("--outage", type=int, nargs=2, metavar=("START", "LENGTH"),
+                   help="blank both directions for LENGTH superframes starting at START")
+    p.add_argument("--sync-outage", type=int, nargs=2, metavar=("START", "LENGTH"),
+                   help="blank only the sync symbols for the specified superframes")
+    p.add_argument("--restarts", type=int, default=TRAIN_TRIES, metavar="N",
+                   help="limit automatic G.hs restart attempts (default: %(default)s)")
     p.add_argument("--tx-clip-db", type=float, metavar="DB",
                    help="clip the SHOWTIME transmit waveform DB above nominal data RMS")
     p.add_argument("--reduced-next", action="store_true",
@@ -1700,6 +1781,9 @@ def main():
     a = p.parse_args()
     if not math.isfinite(a.clock_ppm) or abs(a.clock_ppm) > clock_recovery.MAX_PPM:
         p.error(f"--clock-ppm must be within ±{clock_recovery.MAX_PPM} ppm")
+    for flag, outage in (("--outage", a.outage), ("--sync-outage", a.sync_outage)):
+        if outage and (outage[0] < 0 or outage[1] <= 0):
+            p.error(f"{flag} requires a non-negative start and positive length")
     rates = Profile.c_rates1
     if a.dual_latency:
         rates = (dual(96, 96, 12, 12),) + rates[1:]
@@ -1720,6 +1804,9 @@ def main():
                       tx_clip_db=a.tx_clip_db, c_reduced_next=a.reduced_next,
                       clock_ppm=a.clock_ppm, clock_recovery=not a.no_clock_recovery,
                       clock_start=a.clock_start,
+                      outage=tuple((d, *a.outage) for d in ("up", "down")) if a.outage else (),
+                      sync_outage=tuple((d, *a.sync_outage) for d in ("up", "down"))
+                      if a.sync_outage else (),
                       interference=(("down", 2, a.interferer, a.interferer_level),)
                       if a.interferer else ())
     transport = AnnexA.STM if a.stm else AnnexA.ATM
@@ -1728,7 +1815,7 @@ def main():
     central = (AnnexA.R_ACK1 | AnnexA.R_ACK2 | AnnexA.ATM | AnnexA.STM) if a.stm else None
     try:
         result = run(a.delay_samples, a.gain, a.noise, a.reverse_gain, remote_capabilities=caps,
-                     central_capabilities=central, profile=profile)
+                     central_capabilities=central, profile=profile, max_restarts=a.restarts)
     except (ValueError, RuntimeError) as exc:
         p.exit(1, f"{exc}\n")
     for sample, event in result.trace:
@@ -1741,6 +1828,8 @@ def main():
     if not result.showtime:
         p.exit(1, f"{result.central}: {result.central_reason}\n"
                   f"{result.remote}: {result.remote_reason}\n")
+    if result.restart_attempts and result.link_up:
+        print(f"SHOWTIME restored after {result.restart_attempts} G.hs restart attempt(s)")
     m, rates = result.measurements, result.rates
     print(f"nPCB={m.n_pcb}; downstream {rates['down_kbps']} kbit/s "
           f"(option {rates['down_option']}, margin {rates['down_margin']} dB, "
@@ -1803,6 +1892,8 @@ def main():
                 print(f"ATU-C EOC {entry}: {outcome!r}")
             if report["lpr"]:
                 print(f"ATU-C far-end LPR: {report['gasps']} dying gasp messages")
+    if not result.link_up:
+        p.exit(1, "Link ended in an Annex D silent state\n")
 
 
 if __name__ == "__main__":

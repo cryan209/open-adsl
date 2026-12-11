@@ -341,9 +341,20 @@ the start of its SES run (G.997.1 7.2.1.1.5), and the ATU goes to
 C-SILENT1 or R-SILENT0 (10.1.4). Its transmitter falls quiet, and
 `Result.showtime_exit` records the time, state and reason.
 
+The command-line bench and `gdmt_init.run()` restart with a fresh G.hs
+PCM exchange after persistent LOS or LOF. An ongoing line outage carries
+into the new exchange. G.hs retries if its watchdog expires while the
+line is still muted. The default budget is three restart attempts
+(`--restarts N`), and `--restarts 0` stops after the initial epoch.
+Each successful restart runs a fresh G.dmt initialization and checks
+payload in SHOWTIME. `Result.previous_sessions` keeps the earlier
+G.dmt results, and the final result reports the recovered link.
+SHOWTIME fault schedules apply to the first epoch in this automatic run.
+The permanent ATU-R power-loss fixture stays powered down.
+
 `lifecycle.Session` runs the whole loop on the bench. It starts with each
 ATU's self test, and an ATU that fails it stays in unit fail. Each pass
-through init/train is one `gdmt_init.run` attempt: G.994.1 over PCM,
+through init/train is one scripted `gdmt_init.run` attempt: G.994.1 over PCM,
 initialization and SHOWTIME. A failed attempt (a 10.1.4 reset) counts
 down Train_Try_Counter at the ATU-C and sends the ATU-R to R-SILENT0.
 In automatic training mode the ATU-R then requests tones again. A
@@ -358,7 +369,8 @@ persistent-failure scenario runs with
 `OPEN_ADSL_LONG_TESTS=1`.
 
 Bench faults for these tests come from `Profile`: `interference` adds a
-tone at one bin, `outage` blanks the far signal, `r_power_loss` stops the
+tone at one bin, `outage` blanks the far signal, `sync_outage` blanks the
+sync symbols while leaving data symbols in place, `r_power_loss` stops the
 ATU-R transmitter, and `eoc_script` drives the ATU-C. Superframe counters
 start at the first SHOWTIME superframe on both ends, so they match the
 spec's count from C-SEGUE3/R-SEGUE5 up to a fixed offset.
