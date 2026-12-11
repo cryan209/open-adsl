@@ -233,6 +233,16 @@ class OamTests(unittest.TestCase):
         self.assertEqual(self.r["near"].get("crc_i"), self.c["far"].get("febe_i"))
         self.assertEqual(self.result.downstream["damaged_cells"], 0)
 
+    def test_performance_counters_see_corrupted_crcs(self):
+        """G.997.1 via G.992.1 9.4: the CRC anomalies make errored seconds at
+        each receiver, and the FEBE indicators the matching far-end ones."""
+        c, r = self.c["pm"], self.r["pm"]
+        self.assertGreaterEqual(c["ES-L"], 1)
+        self.assertEqual(r["ES-LFE"], c["ES-L"])
+        self.assertGreaterEqual(r["ES-L"], 1)
+        self.assertEqual(c["ES-LFE"], r["ES-L"])
+        self.assertEqual(c["UAS-L"] + r["UAS-L"], 0)
+
     def test_near_end_test_parameters(self):
         """9.5.1: ATN near the trained value, SNR margin near the target."""
         for side, direction in (("C", "up"), ("R", "down")):
@@ -322,6 +332,9 @@ class LineFaultTests(unittest.TestCase):
         self.assertGreaterEqual(c["gasps"], 6)
         self.assertTrue(c["defects"]["los"] and c["defects"]["sef"])
         self.assertGreater(r["far"].get("rdi", 0), 0)       # C reports SEF as RDI.
+        self.assertGreaterEqual(c["pm"]["LOSS-L"], 1)
+        self.assertGreaterEqual(c["pm"]["SES-L"], 1)
+        self.assertGreaterEqual(r["pm"]["SES-LFE"], 1)
 
     def test_bit_swap_moves_bits_off_an_interfered_tone(self):
         profile = Profile(showtime_superframes=56, interference=(("down", 2, 100, 0.002),))

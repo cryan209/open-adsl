@@ -13,6 +13,7 @@ import atm
 import bitloading
 import gdmt_data
 import oam
+import performance
 import rs
 import trellis
 
@@ -25,6 +26,7 @@ SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
 SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
 TEST_WINDOW = 58        # Superframes in 1 s, the ATN averaging period (9.5.1).
 NTR_CYCLES = 69 * 544   # 2.208 MHz cycles per superframe (17 ms).
+LPR_HOLD = 29           # Superframes in 0.5 s: far-end LPR termination (9.3.4.2).
 
 
 class Maintenance(gdmt_data.Overhead):
@@ -46,6 +48,16 @@ class Maintenance(gdmt_data.Overhead):
         self._ntr_phase = 0         # ATU-C: whole 2.208 MHz cycles of NTR phase so far.
         self.ntr_values = []        # ATU-R: received ntr3-ntr0 values, one per superframe.
         self.ntr = ntr              # ATU-R: C-MSG1 says ib23-ib20 carry the NTR.
+        self.monitor = performance.Monitor(atm=not stm)
+        self._pm = self._pm_fresh()
+        self._far_now = None       # None when there is no valid indicator word.
+        self._far_line_defects = set()
+        self._far_ncd = {"i": {"fncd": True, "zeros": 0, "ones": 0},
+                         "f": {"fncd": True, "zeros": 0, "ones": 0}}
+        self._cell_totals = (0, 0, 0, 0)
+        self._lpr_fe = False
+        self._lpr_quiet = 0
+        self._gasps_seen = 0
         self.test = {}                            # Near-end ATN and SNR margin (9.5.1).
         self._gain = deque(maxlen=TEST_WINDOW)    # Received / nominal data power.
         self._rx_power = self._nominal_power = 0.0
@@ -254,7 +266,82 @@ class Maintenance(gdmt_data.Overhead):
         self._rx_power = self._nominal_power = 0.0
         if self.swap and not (self.defects["los"] or self.defects["sef"]):
             self._maybe_request()
+        self._monitor_superframe()
         self.rx_superframe += 1
+
+    @staticmethod
+    def _pm_fresh():
+        return {"crc": 0, "fec": 0, "ncd": False, "channel": {}}
+
+    def _far_cell_defects(self, far):
+        """FNCD, FOCD and FLCD from the NCD indicators (9.3.3.2, 9.3.3.4)."""
+        out = {}
+        for x in ("i", "f"):
+            st = self._far_ncd[x]
+            if far is None:
+                out[x] = (st["fncd"], st["zeros"] > 0 and not st["fncd"],
+                          self.defects.get(f"flcd_{x}", False))
+                continue
+            zero = f"ncd_{x}" in far
+            if zero:
+                st["zeros"], st["ones"] = st["zeros"] + 1, 0
+            else:
+                st["ones"], st["zeros"] = st["ones"] + 1, 0
+                st["fncd"] = False          # FNCD ends at the first NCD coded 1.
+            focd = zero and not st["fncd"]
+            flcd = self.defects.get(f"flcd_{x}", False)
+            if focd and st["zeros"] >= 4 and "rdi" not in far:
+                flcd = True
+            elif st["ones"] >= 4:
+                flcd = False
+            self.defects[f"flcd_{x}"] = flcd
+            out[x] = (st["fncd"] and zero, focd, flcd)
+        return out
+
+    def _monitor_superframe(self):
+        """Hand this superframe's primitives to the G.997.1 monitor."""
+        indicators, pm = self._far_now, self._pm
+        self._far_now = None
+        far = indicators or set()
+        if indicators is not None:
+            self._far_line_defects = far & {"los", "rdi"}
+        cells = {}
+        if not self.stm and self.cells:
+            totals = (sum(d.hec_errors for d in self.cells.values()),
+                      sum(d.delineated for d in self.cells.values()),
+                      sum(len(d.cells) for d in self.cells.values()),
+                      sum(d.idle_bit_errors for d in self.cells.values()))
+            cells = {k: b - a for k, a, b in zip(("HEC-P", "CD-P", "CU-P", "IBE-P"),
+                                                  self._cell_totals, totals)}
+            self._cell_totals = totals
+        # Far-end LPR (9.3.4.2): ends after 0.5 s with no LPR indicator and no near LOS.
+        if self.side == "C":
+            gasps = self.eoc_endpoint.gasps
+            if self.eoc_endpoint.lpr and gasps > self._gasps_seen:
+                self._lpr_fe, self._lpr_quiet = True, 0
+            elif self._lpr_fe:
+                self._lpr_quiet = 0 if self.defects["los"] else self._lpr_quiet + 1
+                if self._lpr_quiet >= LPR_HOLD:
+                    self._lpr_fe = False
+            self._gasps_seen = gasps
+        channel = dict(pm["channel"])
+        for x in ("I", "F"):
+            if f"febe_{x.lower()}" in far:
+                channel[f"CV-{x}FE"] = channel.get(f"CV-{x}FE", 0) + 1
+            if f"fecc_{x.lower()}" in far:
+                channel[f"FEC-{x}FE"] = channel.get(f"FEC-{x}FE", 0) + 1
+        cell_far = self._far_cell_defects(indicators) if not self.stm else {}
+        self.monitor.superframe(
+            crc=pm["crc"], fec=pm["fec"], los=self.defects["los"], sef=self.defects["sef"],
+            febe=sum(f"febe_{x}" in far for x in "if"),
+            ffec=sum(f"fecc_{x}" in far for x in "if"),
+            los_fe="los" in self._far_line_defects, rdi="rdi" in self._far_line_defects,
+            lpr_fe=self._lpr_fe,
+            ncd=pm["ncd"], lcd=self.defects["lcd_i"] or self.defects["lcd_f"],
+            ncd_fe=any(v[0] for v in cell_far.values()),
+            lcd_fe=any(v[2] for v in cell_far.values()),
+            channel=channel, atm=cells)
+        self._pm = self._pm_fresh()
 
     def receive_report(self, report):
         """One decoded mux frame of one buffer: cells, overhead, anomalies."""
@@ -262,6 +349,9 @@ class Maintenance(gdmt_data.Overhead):
         buffer = getattr(self.config, name)
         offset = 0
         state = self._buffers.get(name)
+        position = report.frame % FRAMES
+        if position == 0 and report.frame and state is not None:
+            self._close_buffer(name, state, report.crc_error)
         for i, count in enumerate(buffer.bearers if not self.stm else ()):
             if count:
                 d = self.cells[name, i]
@@ -275,11 +365,12 @@ class Maintenance(gdmt_data.Overhead):
                     elif was_sync or state["synced"]:
                         state["ocd"] = True
             offset += count
-        if state is not None and report.corrected:
+        if state is not None and report.corrected_codewords:
             state["fec"] = True
-        position = report.frame % FRAMES
-        if position == 0 and report.frame and state is not None:
-            self._close_buffer(name, state, report.crc_error)
+            self._pm["fec"] += report.corrected_codewords
+            channel = self._pm["channel"]
+            key = "FEC-I" if name == "interleaved" else "FEC-F"
+            channel[key] = channel.get(key, 0) + report.corrected_codewords
         role, lex_role = gdmt_data.roles(self.config, name, position)
         if report.uncorrectable:
             self._ib_damaged = True
@@ -299,8 +390,13 @@ class Maintenance(gdmt_data.Overhead):
 
     def _close_buffer(self, name, state, crc_error):
         x = "i" if name == "interleaved" else "f"
-        ncd = state["ocd"] or not all(d.state == "SYNC" for (b, _), d in self.cells.items()
-                                      if b == name)
+        ncd = (state["ocd"] or self.defects[f"lcd_{x}"]
+               or not all(d.state == "SYNC" for (b, _), d in self.cells.items() if b == name))
+        pm = self._pm
+        pm["crc"] += bool(crc_error)
+        X = x.upper()
+        pm["channel"][f"CV-{X}"] = pm["channel"].get(f"CV-{X}", 0) + bool(crc_error)
+        pm["ncd"] |= any(b == name for b, _ in self.cells) and not state["synced"]
         status = {f"fec_{x}": state["fec"], f"crc_{x}": bool(crc_error)}
         if not self.stm:                # NCD and HEC are ATM only (Table 7-2).
             status.update({f"hec_{x}": state["hec"] > 0, f"ncd_{x}": ncd})
@@ -328,7 +424,8 @@ class Maintenance(gdmt_data.Overhead):
             self._ib[int(role[2])] = byte
             if role == "ib2":
                 if None not in self._ib and not self._ib_damaged:
-                    for name in oam.indicators_from(self._ib):
+                    self._far_now = oam.indicators_from(self._ib)
+                    for name in self._far_now:
                         self._count(self.far, name)
                     if self.side == "R" and self.ntr:
                         value = self._ib[2] >> 4
@@ -454,7 +551,7 @@ class Maintenance(gdmt_data.Overhead):
 
     def report(self):
         out = {"near": dict(self.near), "far": dict(self.far),
-               "ntr": self.ntr_estimate(),
+               "ntr": self.ntr_estimate(), "pm": self.monitor.report(),
                "defects": dict(self.defects), "swaps": list(self.swaps),
                "test": {k: round(v, 1) for k, v in self.test.items()}}
         if self.side == "C":

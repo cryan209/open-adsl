@@ -1525,6 +1525,12 @@ def main():
                 print(f"{name} STM: {counts['stm']}, sync actions {counts['sync_actions']}")
     for side, report in sorted((result.oam or {}).items()):
         name = "ATU-C" if side == "C" else "ATU-R"
+        pm = report["pm"]
+        counters = " ".join(f"{k}={pm[k]}" for k in ("FECS-L", "ES-L", "SES-L", "LOSS-L", "UAS-L",
+                                                     "ES-LFE", "SES-LFE", "UAS-LFE"))
+        failed = [k for k, v in pm["failures"].items() if v]
+        print(f"{name} G.997.1 over {pm['seconds']} s: {counters}; "
+              f"failures {failed or 'none'}")
         if report.get("ntr") is not None:
             print(f"ATU-R NTR estimate {report['ntr']:+.1f} ppm from ib23-ib20")
         print(f"{name} near-end {report['near'] or 'clean'}; far-end {report['far'] or 'clean'}; "

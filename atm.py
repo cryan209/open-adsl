@@ -94,6 +94,8 @@ class Delineator:
         self.descrambler = PayloadScrambler(descramble=True)
         self.cells = []
         self.hec_errors = self.idle = 0
+        self.delineated = 0         # Cells through HEC while in SYNC (G.997.1 CD-P).
+        self.idle_bit_errors = 0    # Bit errors in idle cell payloads (IBE-P).
 
     def push(self, data):
         self.buffer += data
@@ -120,10 +122,13 @@ class Delineator:
                 if self.count >= DELTA:
                     self.state, self.count = "SYNC", 0
             elif self.state == "SYNC":
+                self.delineated += 1
                 if good:
                     self.count = 0
                     if is_idle(cell):
                         self.idle += 1
+                        self.idle_bit_errors += sum(bin(b ^ IDLE_PAYLOAD).count("1")
+                                                    for b in payload)
                     else:
                         self.cells.append(cell[:HEADER] + payload)
                 else:

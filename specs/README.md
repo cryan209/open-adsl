@@ -39,6 +39,7 @@ document.
 | SHOWTIME data path in `gdmt_data.py`, `trellis.py`, `rs.py`, `atm.py` | §§7.2.3, 7.4–7.10, 8.4–8.10, 10.9.2.8 |
 | Indicator bits, EOC, AOC and bit swap in `oam.py`, `maintenance.py` | Table 7-2, §§9.2–9.3, 11 |
 | STM transport, synchronization control and NTR in `stm.py` | §§7.1, 7.3, 7.4.2, 8.4 |
+| Failures and performance monitoring in `performance.py` | G.992.1 §§9.3–9.4, G.997.1 §§7.1–7.2 |
 | Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
 
 ## Related DSL recommendations

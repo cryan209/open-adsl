@@ -79,13 +79,16 @@ With STM selected in G.hs, `stm.py` carries byte streams on free-running
 clocks instead of cells, adding and deleting bytes through the AEX and LEX
 bytes under synchronization control. See [STM transport](STARTUP.md#stm-transport).
 
-SHOWTIME maintenance is in `oam.py` and `maintenance.py`. Each end sends
+SHOWTIME maintenance is in `oam.py`, `maintenance.py` and `performance.py`. Each end sends
 live indicator bits and counts near-end and far-end anomalies and defects
 (FEC, CRC, HEC, NCD, LOS, SEF/RDI, LCD). The ATU-C runs EOC procedures
 against the ATU-R registers. The CRC-corruption commands, dying gasp and
 clear-EOC data also cross the EOC. Over the AOC, a receiver that sees a tone lose margin
 requests a bit swap, and both ends switch tables on the acknowledged
-superframe. See [SHOWTIME maintenance](STARTUP.md#showtime-maintenance).
+superframe. G.992.1 §9.4 defers failures and performance counters to
+G.997.1, so each end also keeps those: LOS/LOF/LPR-FE and NCD/LCD failures,
+plus ES, SES, UAS and the channel and cell counters, near-end and far-end.
+See [SHOWTIME maintenance](STARTUP.md#showtime-maintenance).
 
 ## Implementation roadmap
 
@@ -108,6 +111,7 @@ In SHOWTIME the tests also cover RS codewords that span S = 2 to 16
 symbols, S = 1/2 above 8 Mbit/s with every Table 7-9 dummy-byte case,
 STM transport with synchronization control (a DS1 in AS0, offset clocks,
 16 kbit/s C-channels) and NTR transport, near-end ATN and SNR margin with REQTPU and SLFTST, EOC register reads and writes, CRC
-corruption reported as far-end FEBE, a dying gasp followed by LOS and
-SEF, and a bit swap that moves bits off an interfered tone without errors.
+corruption reported as far-end FEBE and as errored seconds at both ends,
+a dying gasp followed by LOS and SEF, G.997.1 failure timing and
+retroactive unavailable time, and a bit swap that moves bits off an interfered tone without errors.
 Hardware interoperability is still pending.

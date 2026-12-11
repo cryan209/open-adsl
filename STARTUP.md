@@ -272,6 +272,26 @@ The two ends share no state, so everything crosses the line.
 | AOC | §11.1 | `00` stuffing. Each message is sent 5 times back to back, with at least 20 stuffing bytes between messages. The receiver acts on 3 identical copies. |
 | Bit swap | §11.2, Tables 11-2 to 11-5 | A receiver estimates each tone's margin per superframe from decision errors (after trellis decoding it re-encodes the decided frame). When a tone falls 3 dB below target it sheds up to 3 bits and adds them to the tones with most spare margin, keeping the data bits the same. It sends a request (extended when a tone appears twice). The transmitter checks the new table and acknowledges with superframe counter n at least 47 ahead. Both ends switch at frame 0 of superframe n + 1. The receiver resends after 500 ms. |
 
+### Failures and performance monitoring
+
+G.992.1 §9.4 says failures and performance parameters follow G.997.1.
+§9.3.2 and G.997.1 §§7.1.3 and 7.2.3 leave STM primitives for further
+study. `performance.Monitor` takes each received superframe's primitives
+(17 ms) from `Maintenance` and works in 1 s intervals:
+
+| Item | G.997.1 | Bench |
+| --- | --- | --- |
+| Line failures | 7.1.1 | LOS and LOF (SEF) declared after 2.5 s of contiguous defect and cleared after 10 s. LOF yields to LOS. Far end: LOS-FE, LOF-FE (RDI), and LPR-FE, which is a dying gasp followed by 2.5 s of near-end LOS. |
+| ATM failures | 7.1.4 | NCD and LCD, and far-end NCD-FE and LCD-FE from the NCD indicators. Far-end FNCD lasts until the first NCD coded 1. Later zeros are FOCD, and four of them with no RDI are FLCD (G.992.1 §§9.3.3.2, 9.3.3.4). |
+| Line counters | 7.2.1 | FECS, ES (any CRC, LOS, SEF or LPR), SES (18 or more CRC anomalies, or any LOS, SEF or LPR), LOSS and UAS, near-end and far-end (from FEBE, FECC, LOS and RDI indicators and far-end LPR). |
+| Unavailable time | 7.2.1.1.5 | Starts at the onset of 10 contiguous SES and ends at the onset of 10 contiguous non-SES seconds. Pending seconds are held and then committed or dropped, so the inhibition is retroactive. |
+| Channel and ATM counters | 7.2.2, 7.2.4 | CV and FEC per buffer, near-end and far-end. HEC-P, CD-P (cells through HEC in SYNC), CU-P and IBE-P (idle-payload bit errors). All are inhibited during SES and unavailable seconds (7.2.7.13). |
+
+`Result.oam[side]["pm"]` reads the counters with the open second counted
+as if it closed then, since short bench runs last well under a second.
+Far-end LPR ends after 0.5 s (29 superframes) with no dying gasp and no
+near-end LOS (G.992.1 §9.3.4.2).
+
 Bench faults for these tests come from `Profile`: `interference` adds a
 tone at one bin, `outage` blanks the far signal, `r_power_loss` stops the
 ATU-R transmitter, and `eoc_script` drives the ATU-C. Superframe counters
