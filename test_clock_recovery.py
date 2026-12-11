@@ -4,7 +4,8 @@ import unittest
 
 from clock_recovery import Sampler, Waveform
 from dmt import CP, N, SYMBOL, synthesize, with_prefix
-from gdmt_init import Profile, initialize
+from gdmt_init import Profile, initialize, run
+from ghs_negotiation import AnnexA
 
 
 class SamplerTests(unittest.TestCase):
@@ -30,7 +31,8 @@ class SamplerTests(unittest.TestCase):
 
 class ShowtimeClockTests(unittest.TestCase):
     def run_link(self, ppm, recover):
-        profile = Profile(showtime_superframes=12, clock_ppm=ppm, clock_recovery=recover)
+        profile = Profile(showtime_superframes=12, clock_ppm=ppm, clock_recovery=recover,
+                          clock_start="showtime")
         result = initialize(gain=-0.55, reverse_gain=0.67, delay=813, reverse_delay=961,
                             noise=0.005, profile=profile)
         self.assertTrue(result.showtime)
@@ -55,3 +57,21 @@ class ShowtimeClockTests(unittest.TestCase):
             self.assertFalse(clock["enabled"])
             self.assertGreater(sign * clock["displacement_samples"], CP / 2)
             self.assertGreater(counts["crc_errors"], 0)
+
+
+class AcquisitionClockTests(unittest.TestCase):
+    def test_recovers_from_ghs_through_training_and_payload(self):
+        for ppm, ack in ((100, AnnexA.R_ACK2), (-100, AnnexA.R_ACK1)):
+            with self.subTest(ppm=ppm, training=ack):
+                result = run(406, gain=-0.55, reverse_gain=0.67, reverse_delay=480,
+                             noise=0.005, remote_capabilities=ack | AnnexA.ATM,
+                             profile=Profile(showtime_superframes=4, clock_ppm=ppm))
+                self.assertTrue(result.showtime, (result.central_reason, result.remote_reason))
+                for side, expected in (("C", -ppm), ("R", ppm)):
+                    self.assertAlmostEqual(result.ghs_clock[side], expected, delta=3)
+                    self.assertAlmostEqual(result.training_clock[side], expected, delta=0.5)
+                for counts in (result.downstream, result.upstream):
+                    self.assertGreater(counts["cells"], 20)
+                    for key in ("crc_errors", "uncorrectable", "hec_errors",
+                                "damaged_cells", "sequence_gaps"):
+                        self.assertEqual(counts[key], 0, key)

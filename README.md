@@ -23,7 +23,7 @@ python3 gdmt_init.py --superframes 56 --interferer 100
 python3 gdmt_init.py --superframes 16 --power-loss 7
 python3 gdmt_init.py --superframes 4 --reduced-next --mtpr
 python3 gdmt_init.py --superframes 12 --clock-ppm 50
-python3 gdmt_init.py --superframes 12 --clock-ppm 50 --no-clock-recovery
+python3 gdmt_init.py --superframes 12 --clock-ppm 50 --clock-start showtime --no-clock-recovery
 ```
 
 The startup sequencer shows the remote-initiated duplex exchange. The PCM
@@ -97,8 +97,7 @@ See [SHOWTIME maintenance](STARTUP.md#showtime-maintenance).
 
 ## Implementation roadmap
 
-1. Extend the G.hs receiver to track sample-clock drift and recover from
-   damaged transactions.
+1. Extend the G.hs receiver to recover from damaged transactions.
 2. Verify the data path and maintenance with an independent peer.
 3. Model loop timing, non-flat loops and per-direction noise in dBm/Hz.
 

@@ -26,7 +26,7 @@ Transmitters preserve DBPSK phase across idle flags and frame boundaries.
 
 The remote then sends four GALFs and goes quiet. The central detects the
 cleardown and finishes its flags before going quiet. The default mode uses
-R-ACK2 training and ATM transport. The bench uses nominal sample clocks,
+R-ACK2 training and ATM transport. The bench uses nominal clocks by default,
 an eight-octet placeholder Vendor ID, and a single-frame Annex A profile.
 It ends the simulation after cleardown, before G.992.1 training.
 
@@ -90,8 +90,8 @@ downstream tone at the C-PILOT1 digital level is −40 dBm/Hz. A unity path
 gain is therefore a lossless loop, which puts 9.14 dBm on subcarriers 7–18
 and selects the full −52 dBm/Hz cut-back. Bench choices: subcarrier 33 as
 the downstream lower edge, a pilot-only C-ECT, a quiet R-ECT, and a
-1024-symbol R-REVERB2. Receivers assume nominal clocks. The bench does not
-recover loop timing or shorten the last R-QUIET3 symbol for frame alignment.
+1024-symbol R-REVERB2. The bench does not shorten the last R-QUIET3 symbol
+for frame alignment.
 
 With R-ACK1 (§§10.4.3–4) the ATU-C sends C-PILOT1A, which can last at most
 4000 symbols. It goes to C-QUIET3A on the symbol after it acquires R-REVERB1
@@ -250,21 +250,22 @@ is exactly 4000/s, so BF or BI bytes per frame carry BF × 32 kbit/s.
 | Indicator bits | Table 7-2 | NCD and HEC bits stay 1 for STM. |
 | NTR | §7.3.2, C-MSG1 bit 11 | The ATU-C counts the NTR phase offset from its LTR (2.208 MHz / 276) in whole clock cycles. It sends the change per superframe, −8 to +7, in ib23-ib20, positive when the LTR is higher. The ATU-R sums the changes to estimate the NTR offset in ppm (`Result.oam["R"]["ntr"]`). R-MSG1 support goes in bit 11 per Table 10-9. §10.7.6.5's text says bit 4, and the corrigenda do not settle it. |
 
-### SHOWTIME sample-clock recovery
+### Sample-clock recovery
 
 `--clock-ppm` applies a signed ATU-R sample-rate offset of up to 100 ppm
-relative to the ATU-C once SHOWTIME starts. The two receive paths see
-opposite relative offsets. Each sampler takes fractional-time samples
-from the transmit waveform, and the receivers steer their sampling
-phase and rate using their own observations. The downstream loop uses
-pilot phase and the upstream loop uses decisions on data tones. Both
-also use the known sync symbol. `--no-clock-recovery` leaves both
-samplers free-running for comparison. The CLI reports the estimated
-frequency offset and sample displacement alongside the payload counters.
+relative to the ATU-C from first G.hs acquisition. The two receive paths
+see opposite relative offsets. G.hs estimates each receive rate from
+carrier phase across blocks, folding out DBPSK reversals. The rate
+estimate seeds the separate G.dmt sample epoch. Repeated REVERB blocks
+refine the rate before the receiver measures channel phase and acquires
+the cyclic-prefix boundary.
 
-The fixture starts with symbol alignment from nominal-clock
-initialization. G.hs acquisition and G.dmt training still use nominal
-sample clocks.
+In SHOWTIME the downstream receiver uses pilot phase and the upstream
+receiver uses decisions on data tones. Both also use the known sync
+symbol. The CLI reports the estimated offsets at each stage and the
+SHOWTIME sample displacement alongside the payload counters. Use
+`--clock-start showtime --no-clock-recovery` to run the payload control
+with nominal-clock acquisition followed by free-running sampling.
 
 ### SHOWTIME transmit spectrum
 

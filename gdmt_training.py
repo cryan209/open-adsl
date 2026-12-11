@@ -5,7 +5,6 @@ from functools import lru_cache
 import math
 
 import dmt
-from ghs_pcm import simulate_negotiation
 
 FS = 2_208_000
 N = 512                  # One unprefixed DMT symbol, common waveform clock.
@@ -215,7 +214,7 @@ class Slicer:
 
 
 def train(selection, *, delay=774, reverse_delay=None, gain=1.0,
-          reverse_gain=None, noise=0.0):
+          reverse_gain=None, noise=0.0, clock_ppm=0.0):
     """Run transceiver training from QUIET2 to the end of C-/R-SEGUE1.
 
     Both transceivers begin at the post-cleardown bench boundary. The paths
@@ -225,23 +224,26 @@ def train(selection, *, delay=774, reverse_delay=None, gain=1.0,
     REVERB it has already received. All signals here have no cyclic prefix.
     Returns the trace in 512-sample symbols and the cut-back measurements.
     """
-    from gdmt_init import initialize
+    from gdmt_init import Profile, initialize
     result = initialize(selection, delay=delay, reverse_delay=reverse_delay, gain=gain,
-                        reverse_gain=reverse_gain, noise=noise, until="training")
+                        reverse_gain=reverse_gain, noise=noise, until="training",
+                        profile=Profile(clock_ppm=clock_ppm))
+    return training_trace(result)
+
+
+def training_trace(result):
     names = {"C-RATES1": "C-RATES1 boundary", "R-REVERB3": "R-REVERB3 boundary"}
     trace = [(sample // N, names.get(name, name)) for sample, name in result.trace
              if not name.startswith("aligned")]
     return trace, result.measurements
 
 
-def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None):
-    r, c = simulate_negotiation(delay_samples, gain, noise, reverse_gain, reverse_delay)
-    if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
-        raise RuntimeError("no agreed post-cleardown handoff")
-    # Start a separate 2.208 MS/s training epoch with equivalent path time.
-    return train(c.negotiation.selection, delay=2 * delay_samples,
-                 reverse_delay=None if reverse_delay is None else 2 * reverse_delay,
-                 gain=gain, reverse_gain=reverse_gain, noise=noise)
+def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None,
+        *, clock_ppm=0.0):
+    from gdmt_init import Profile, run as initialize_from_ghs
+    result = initialize_from_ghs(delay_samples, gain, noise, reverse_gain, reverse_delay,
+                                 profile=Profile(clock_ppm=clock_ppm), until="training")
+    return training_trace(result)
 
 
 if __name__ == "__main__":
@@ -249,9 +251,11 @@ if __name__ == "__main__":
     p.add_argument("--delay-samples", type=int, default=387, help="G.hs path samples")
     p.add_argument("--gain", type=float, default=1)
     p.add_argument("--noise", type=float, default=0)
+    p.add_argument("--clock-ppm", type=float, default=0.0,
+                   help="ATU-R sample-clock offset relative to ATU-C (±100 ppm)")
     a = p.parse_args()
     try:
-        trace, measured = run(a.delay_samples, a.gain, a.noise)
+        trace, measured = run(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm)
     except (ValueError, RuntimeError) as exc:
         p.exit(1, f"{exc}\n")
     print("Selected G.dmt Annex A / R-ACK2, cleardown complete")
