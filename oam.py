@@ -82,6 +82,7 @@ class EocSlave:
         self.latched = set()
         self.responses = deque()
         self.autonomous = bytearray()
+        self.autonomous_tx = deque()   # Clear EOC bytes to the ATU-C (9.2.3.4).
         self.gasps = 0
         self.executed = []
         self.on_update = None          # Callback for REQTPU.
@@ -103,7 +104,12 @@ class EocSlave:
         if self.gasps:
             self.gasps -= 1
             return Eoc(ATU_C, True, True, False, DGASP)
-        return self.responses.popleft() if self.responses else None
+        if self.responses:
+            return self.responses.popleft()
+        if self.autonomous_tx:
+            # Address 11 (ATU-C), data, parity 1, autonomous (9.2.3.4).
+            return Eoc(ATU_C, False, True, False, self.autonomous_tx.popleft())
+        return None
 
     def dying_gasp(self, count=6):
         self.gasps = count

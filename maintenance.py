@@ -12,6 +12,7 @@ import math
 import atm
 import bitloading
 import gdmt_data
+import clear_eoc
 import oam
 import performance
 import rs
@@ -32,8 +33,12 @@ LPR_HOLD = math.ceil(500 / performance.SUPERFRAME_MS)  # Far-end LPR termination
 class Maintenance(gdmt_data.Overhead):
     def __init__(self, side, *, eoc_script=(), registers=None, target_margin=6.0,
                  gap_db=bitloading.GAP_DB, coded=False, tx_max=15, rx_max=15, swap=True,
-                 attenuation=0.0, stm=False, ntr_ppm=None, ntr=False):
+                 attenuation=0.0, stm=False, ntr_ppm=None, ntr=False, clear_eoc_frames=None):
         self.side = side
+        # G.997.1 OAM over the clear EOC, when both ends set EOC-Clear in G.hs.
+        self.clear_eoc = (clear_eoc.Link(clear_eoc_frames)
+                          if clear_eoc_frames is not None else None)
+        self._autonomous_seen = 0
         if side == "C":
             self.eoc_endpoint = oam.EocMaster(eoc_script)
         else:
@@ -160,6 +165,11 @@ class Maintenance(gdmt_data.Overhead):
         return not self.aoc_tx.stream
 
     def eoc(self):
+        link = self.clear_eoc
+        if link is not None and not self.eoc_endpoint.autonomous_tx:
+            byte = link.take()
+            if byte is not None:
+                self.eoc_endpoint.autonomous_tx.append(byte)
         message = self.eoc_endpoint.next()
         if self.side == "C" and message is not None and message.opcode and message.protocol:
             if message.info == oam.NOTCOR:
@@ -574,7 +584,14 @@ class Maintenance(gdmt_data.Overhead):
             return None
         return -sum(self.ntr_values) / (len(self.ntr_values) * NTR_CYCLES) * 1e6
 
+    def _clear_eoc_receive(self):
+        received = self.eoc_endpoint.autonomous
+        if self.clear_eoc is not None and len(received) > self._autonomous_seen:
+            self.clear_eoc.received(bytes(received[self._autonomous_seen:]))
+            self._autonomous_seen = len(received)
+
     def report(self):
+        self._clear_eoc_receive()
         out = {"near": dict(self.near), "far": dict(self.far),
                "ntr": self.ntr_estimate(), "pm": self.monitor.report(),
                "defects": dict(self.defects), "swaps": list(self.swaps),
@@ -586,4 +603,8 @@ class Maintenance(gdmt_data.Overhead):
             out.update(latched=sorted(self.eoc_endpoint.latched), executed=list(self.eoc_endpoint.executed),
                        registers={k: bytes(v) for k, v in self.eoc_endpoint.registers.items()},
                        autonomous=bytes(self.eoc_endpoint.autonomous))
+        if self.clear_eoc is not None:
+            out["clear_eoc"] = {"frames": list(self.clear_eoc.frames),
+                                "counts": dict(self.clear_eoc.receiver.counts),
+                                "queued": len(self.clear_eoc.tx)}
         return out

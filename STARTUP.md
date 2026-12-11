@@ -326,6 +326,26 @@ as if it closed then, since short bench runs last well under a second.
 Far-end LPR ends after at least 0.5 s (30 superframes) with no qualifying dying gasp and no
 near-end LOS (G.992.1 §9.3.4.2).
 
+### Clear EOC (§9.1)
+
+Either ATU can send autonomous EOC data messages, one byte each, between
+any other EOC messages (§9.2.3.4). The ATU-C sends them to address 00 and
+the ATU-R to address 11. When both ends set the G.994.1 "G.997.1 – Clear
+EOC OAM" bit (Table 11-a, 0x20, `AnnexA.EOC_CLEAR`), `clear_eoc.Link` runs
+the G.997.1 §6.3 data link over those bytes:
+
+- 7E flags, FF 03, then the information field (510 bytes at most).
+- FCS-16, sent LSB first.
+- 7E/7D stuffing.
+- Flags as time fill.
+- Short, aborted, badly escaped or bad-FCS frames are discarded.
+
+`clear_eoc.snmp` adds the §6.4.1 814C protocol ID. Give frames in
+`Profile.c_clear_eoc` / `r_clear_eoc`; `Result.oam[side]["clear_eoc"]`
+lists the frames received. Framing structure 0 carries about 15 kbit/s,
+as §9.2.3.4 states. Structure 3 gives alternate EOC pairs to AOC (§7.4.3),
+so about 7.5 kbit/s. Both exceed G.997.1's 4 kbit/s minimum.
+
 ### ATU states (Annex D)
 
 `lifecycle.Atu` holds the ATU-C and ATU-R states of Figures D.1 and D.2.

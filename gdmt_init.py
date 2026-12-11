@@ -183,6 +183,8 @@ class Profile:
     r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
     tx_clip_db: float = None          # Bench D/A headroom: clip this far above data rms (7.13).
     c_reduced_next: bool = False      # Check downstream against Figure A.2 (A.1.3).
+    c_clear_eoc: tuple = ()           # G.997.1 OAM frames the ATU-C sends over the clear EOC.
+    r_clear_eoc: tuple = ()           # ... and the ATU-R (with EOC-Clear negotiated).
     clock_ppm: float = 0.0            # Free-running ATU-R sample clock relative to ATU-C.
     clock_recovery: bool = True       # False for a free-running control run.
     clock_start: str = "acquisition" # Apply drift from startup, or just during SHOWTIME.
@@ -1025,7 +1027,7 @@ class Central(Endpoint):
             gap_db=bitloading.coding(self.coded)["gap_db"],
             tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap,
             attenuation=self.rates.get("up_attenuation", 0.0), stm=self.stm,
-            ntr_ppm=p.ntr_ppm)
+            ntr_ppm=p.ntr_ppm, clear_eoc_frames=p.c_clear_eoc if self.eoc_clear else None)
 
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
@@ -1363,7 +1365,8 @@ class Remote(Endpoint):
             coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
             rx_max=self.c_msg1["max_bits"], swap=p.bit_swap,
             attenuation=self.rates.get("down_attenuation", 0.0), stm=self.stm,
-            ntr=bool(self.c_msg1["ntr"]) and p.r_ntr)
+            ntr=bool(self.c_msg1["ntr"]) and p.r_ntr,
+            clear_eoc_frames=p.r_clear_eoc if self.eoc_clear else None)
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
@@ -1625,6 +1628,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         for end in (c, r):
             end.training_rate = clock_rates[end.side]
     c.stm = r.stm = bool(selection & AnnexA.STM)
+    c.eoc_clear = r.eoc_clear = bool(selection & AnnexA.EOC_CLEAR)
     if until == "training":
         def stop():
             if c.reason or r.reason:

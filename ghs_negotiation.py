@@ -18,6 +18,7 @@ class AnnexA(IntFlag):
     R_ACK2 = 0x02
     STM = 0x08
     ATM = 0x10
+    EOC_CLEAR = 0x20    # G.997.1 clear EOC OAM (G.994.1 Table 11-a, G.992.1 Table 10-1).
 
 
 TRAINING = AnnexA.R_ACK1 | AnnexA.R_ACK2
@@ -70,7 +71,7 @@ def decode(segment):
         raise ValueError("expected a single Annex A parameter block")
 
     options = AnnexA(mode[1] & 0x3f)
-    if int(options) & ~int(TRAINING | TRANSPORT):
+    if int(options) & ~int(TRAINING | TRANSPORT | AnnexA.EOC_CLEAR):
         raise ValueError("unsupported Annex A options")
     training, transport = options & TRAINING, options & TRANSPORT
     if not training or not transport:
@@ -88,7 +89,8 @@ def select(local, peer):
         return AnnexA(0)
     training = AnnexA.R_ACK2 if common & AnnexA.R_ACK2 else AnnexA.R_ACK1
     transport = AnnexA.ATM if common & AnnexA.ATM else AnnexA.STM
-    return training | transport
+    # Table 10-2: EOC-Clear in MS only if both CL and CLR set it.
+    return training | transport | (common & AnnexA.EOC_CLEAR)
 
 
 class Negotiation:
