@@ -46,6 +46,8 @@ document.
 | ATU state diagrams and persistent LOS/LOF in `lifecycle.py`, `performance.py` | Annex D (Figures D.1–D.2, Tables D.1–D.2), G.997.1 §7.2.1.1.5 |
 | Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
 
+[COVERAGE.md](COVERAGE.md) lists every G.992.1 clause with its status on the bench.
+
 ## Related DSL recommendations
 
 | Edition | Subject | Official file |
