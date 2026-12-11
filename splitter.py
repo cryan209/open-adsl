@@ -609,10 +609,31 @@ def a4_checks(atu, kind, splitter=None):
 # production designs).
 
 E2_REMOTE = Splitter(sections=((13.7e-3, 0.0, 49.5e-9), (4.41e-3, 4.62e-9, 56.5e-9), (1.19e-3, 0.0, 0.0)))
-E2_CO = Splitter(sections=((14.95e-3, 0.0, 14.8e-9, 15.7), (5.22e-3, 4.63e-9, 68.5e-9, 53.1),
-                           (0.825e-3, 0.0, 0.0)), blocking=0.12e-6)
+# The CO splitter was searched over ±2 % tolerance corners. Every build
+# within ±1 % meets E.2, and about 90 % within ±2 %. Long-loop insertion
+# loss (winding resistance) and long-loop gain (which that resistance
+# damps) pull against each other.
+E2_CO = Splitter(sections=((13.7e-3, 0.0, 12.85e-9, 13.9), (5.46e-3, 4.74e-9, 70.5e-9, 54.5),
+                           (0.560e-3, 0.0, 0.0)), blocking=0.12e-6)
 # E.1 (Zcomplex(1), with the ATU-R of Figure E.4 on the xDSL port): two
 # elliptic sections notch near 160 and 60 kHz to block the band while
 # passing 12/16 kHz metering.
 E1_SPLITTER = Splitter(sections=((0.925e-3, 1.05e-9, 6.72e-9), (0.760e-3, 9.43e-9, 2.42e-9),
                                  (0.0499e-3, 0.0, 0.0)))
+
+
+def perturbed(splitter, tolerance, rng):
+    """The splitter with each component value off by up to ±tolerance."""
+    sections = tuple(tuple(v * (1 + rng.uniform(-tolerance, tolerance)) if v else v for v in sec)
+                     for sec in splitter.sections)
+    return replace(splitter, sections=sections)
+
+
+def tolerance_yield(splitter, checks, tolerance=0.02, samples=40, seed=1):
+    """Fraction of `samples` random builds, components within ±tolerance,
+    that meet every check returned by `checks(splitter)`."""
+    import random
+    rng = random.Random(seed)
+    ok = sum(all(margin(c) >= 0 for c in checks(perturbed(splitter, tolerance, rng)))
+             for _ in range(samples))
+    return ok / samples

@@ -96,6 +96,23 @@ class E2Test(unittest.TestCase):
         self.assertIn("E.2.2 DC resistance", [n for n, _ in failures(s.e2_checks("R", lossy))])
 
 
+class ToleranceTest(unittest.TestCase):
+    """Random builds with every component off by up to ±2 %."""
+
+    def test_e2_remote(self):
+        self.assertEqual(s.tolerance_yield(s.E2_REMOTE, lambda sp: s.e2_checks("R", sp)), 1.0)
+
+    def test_e2_co(self):
+        """The CO design is tight: all builds at ±1 %, most at ±2 %."""
+        checks = lambda sp: s.e2_checks("CO", sp)
+        self.assertEqual(s.tolerance_yield(s.E2_CO, checks, tolerance=0.01), 1.0)
+        self.assertGreaterEqual(s.tolerance_yield(s.E2_CO, checks), 0.85)
+
+    def test_e1(self):
+        self.assertEqual(s.tolerance_yield(
+            s.E1_SPLITTER, lambda sp: s.e1_checks(sp, s.ZHP_R) + s.e1_design_checks(sp, s.ZHP_R)), 1.0)
+
+
 class E1Test(unittest.TestCase):
     def test_return_loss_mask(self):
         self.assertEqual(s.return_loss_mask_db(300), 14.0)

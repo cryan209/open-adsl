@@ -12,12 +12,15 @@ Status key:
 - **Done (vendor-defined content)**: the spec fixes only the frame (such
   as a duration) and leaves the content to the vendor. The bench's choice
   is documented.
-- **Done (reference circuit)**: analogue requirements on parts around the
-  transceiver. A reference circuit model in `splitter.py` meets each
-  limit under linear circuit analysis. Real hardware must be measured.
-- **Done (G.996.1 models)**: performance tests run with the G.996.1
-  loop, crosstalk and impulse models in `g9961.py`. The modem is the
-  bench's own, so the results describe this bench rather than any product.
+- **Modelled (reference circuit)**: analogue requirements on hardware
+  around the transceiver. A reference circuit in `splitter.py` meets each
+  limit under linear circuit analysis, including a component-tolerance
+  sweep. This shows the limits can be met. It does not show that any built
+  part meets them; that takes measurement, which a software bench cannot do.
+- **Run (G.996.1 models)**: performance tests run with the G.996.1
+  loop, crosstalk and impulse models in `g9961.py`, with the results as
+  stated. The modem is the bench's own, so the results describe this bench
+  rather than any product.
 - **N/A**: applies only to Annex B or Annex C.
 
 | Clause | Subject | Status | Where |
@@ -67,12 +70,12 @@ Status key:
 | A.2.1–A.2.3 | ATU-R IDFT, sync symbol, cyclic prefix | Done | `dmt.py` |
 | A.3.1–A.3.5 | Power cutback, loop attenuation estimates, C-PILOT1, R-REVERB1 | Done | `gdmt_training.py`, `gdmt_init.py` |
 | A.3.8–A.3.9 | C-MSG2, R-MSG2 | Done | `gdmt_messages.py` |
-| A.4 | Electrical characteristics: DC, voiceband, ADSL-band impedance | Done (reference circuit) | `splitter.py`: reference ATU-C and ATU-R line interfaces (blocking capacitors and transformer) meet the DC resistance (A.4.1), the 4 kHz reactance window and its monotonic rise (A.4.2.1), and > 40 dB longitudinal balance over 30–1104 kHz (A.4.3.1, Figures A.4 and A.5) with 5 % capacitor mismatch and unequal strays. Voltage and ringing ratings (A.4.1) are component ratings. A.4.2.2 is the voiceband PSD of 7.14/8.14. |
+| A.4 | Electrical characteristics: DC, voiceband, ADSL-band impedance | Modelled (reference circuit) | `splitter.py`: reference ATU-C and ATU-R line interfaces (blocking capacitors and transformer) meet the DC resistance (A.4.1), the 4 kHz reactance window and its monotonic rise (A.4.2.1), and > 40 dB longitudinal balance over 30–1104 kHz (A.4.3.1, Figures A.4 and A.5) with 5 % capacitor mismatch and unequal strays. Voltage and ringing ratings (A.4.1) are component ratings. A.4.2.2 is the voiceband PSD of 7.14/8.14. |
 | Annex B | ADSL over ISDN | N/A | — |
 | Annex C | ADSL alongside TCM-ISDN | N/A | — |
 | Annex D | ATU-C and ATU-R state diagrams, persistent LOS/LOF | Done | `lifecycle.py`, `performance.py` |
-| Annex E | POTS splitters | Done (reference circuits) | `splitter.py`. E.1 (Europe): a two-notch LC splitter for Zcomplex(1) meets return loss (Figure E.1), insertion loss and its distortion, isolation, DC resistance, LCL and 12/16 kHz pulse metering. E.1.6–E.1.7 (signal power, ringing) are ratings. E.2 (North America): remote and CO splitters meet Tables E.1–E.4 on the short and long loops, DC resistance, tip-ring capacitance and capacitance to ground, 2-port longitudinal balance, ADSL-band attenuation and loading. The nominal-value margins are thin (0.06–0.4 dB). E.2.3.1.6 (intermodulation of the 4-tone set) is zero for a linear passive model. E.2.3.2.2 (1-port with a line card) and E.2.1.7 (optional signatures) need equipment the bench does not model. E.3 is for further study; E.4 is Annex C. |
-| Annex F, G | Performance on regional test loops with crosstalk | Done (G.996.1 models) | `g9961.py`, `annex_fg.py`. Crosstalk (F.2.1, G.1, G.2) is analysed and also run on the bench. All Category I and Annex G cases pass. Category II (optional) passes on T#7, T#9, T#13 and Mid-C, and falls 1–3.5 dB short upstream on C#4, C#6 and C#8. Impulse noise (F.2.2) passes on every loop with depth-64 interleaving. With the 12 ms option it fails on five loops. F.2.3 POTS interference has no criterion (for further study). See STARTUP.md. |
+| Annex E | POTS splitters | Modelled (reference circuits) | `splitter.py`. E.1 (Europe): a two-notch LC splitter for Zcomplex(1) meets return loss (Figure E.1), insertion loss and its distortion, isolation, DC resistance, LCL and 12/16 kHz pulse metering. E.1.6–E.1.7 (signal power, ringing) are ratings. E.2 (North America): remote and CO splitters meet Tables E.1–E.4 on the short and long loops, DC resistance, tip-ring capacitance and capacitance to ground, 2-port longitudinal balance, ADSL-band attenuation and loading. Under random component tolerance, every remote and E.1 build passes at ±2 % (98 % at ±5 %). The CO splitter passes on every build at ±1 % and about 90 % at ±2 %, so it would need 1 % parts. E.2.3.1.6 (intermodulation of the 4-tone set) is zero for a linear passive model. E.2.3.2.2 (1-port with a line card) and E.2.1.7 (optional signatures) need equipment the bench does not model. E.3 is for further study; E.4 is Annex C. |
+| Annex F, G | Performance on regional test loops with crosstalk | Run (G.996.1 models): Category I and Annex G met; Category II not met | `g9961.py`, `annex_fg.py`. Crosstalk (F.2.1, G.1, G.2) is analysed and also run on the bench. All Category I and Annex G cases pass. The bench therefore qualifies as a Category I ATU, the basic category every ATU must support (F.1). Category II is optional. The bench passes it on T#7, T#9, T#13 and Mid-C, but falls 1–3.5 dB short upstream on C#4, C#6 and C#8, so it does not claim Category II. Impulse noise (F.2.2) passes on every Category I loop and on the Category II loops it runs, with depth-64 interleaving. G.992.1 sets the 12 ms delay limit only "for the crosstalk interference test" (F.2.1); F.2.2 carries over rates and crosstalk but not that limit. With the 12 ms option, impulse noise fails on five loops. F.2.3 POTS interference has no criterion (for further study). See STARTUP.md. |
 
 ## Bench choices left to the vendor
 

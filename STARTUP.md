@@ -451,7 +451,8 @@ That prints the analysis. Every Category I case and every Annex G case
 passes, and so do Category II T#7, T#9, T#13 and Mid-C. Category II
 C#4, C#6 and C#8 fall 1–3.5 dB short upstream. 640 kbit/s does not fit
 under 10 overlapped ADSL NEXT disturbers plus HDSL or DSL NEXT.
-Category II is optional (F.1).
+Category II is optional (F.1), so the bench qualifies as a Category I ATU
+and does not claim Category II.
 
 `annex_fg.run(case)` trains the bench itself on the case. The link
 applies a flat gain plus per-tone noise variances referred through
@@ -489,7 +490,8 @@ Two coding choices were run on the ten loops that pass F.2.1:
 | Cat II T#13 | 348 / 36.8, 0.039 % | < 0.004 % |
 | Cat II Mid-C | ≥ 400 / 59, 0.023 % | < 0.004 % |
 
-The 12 ms option is the one the crosstalk test chooses. With its shallow
+The 12 ms option is the one the crosstalk test chooses. G.992.1 sets the
+12 ms limit only "for the crosstalk interference test" (F.2.1). With its shallow
 interleaving, one impulse-hit symbol exceeds what RS can correct on five
 loops. F.2.2 sets no delay limit, so a modem may switch to depth-64
 interleaving for this test. There one hit symbol is spread over 64
@@ -527,5 +529,10 @@ unequal strays to ground set the result.
   attenuation, so the bench sets its own goal of 20 dB from 60 kHz and
   35 dB from 138 kHz.
 
-The designs pass at nominal values with 0.06–0.44 dB to spare. They are
-reference models, not production designs.
+`tolerance_yield` builds each design many times with every component
+randomly off by up to a given tolerance. At ±2 %, every remote and E.1
+build passes, and so do about 90 % of CO builds. At ±5 %, about 98 % of
+remote and E.1 builds pass, but only 40 % of CO builds. The CO limits on
+long-loop insertion loss and long-loop gain pull against each other.
+These show that the limits can be met by a circuit. They are reference
+models, not measured hardware.
