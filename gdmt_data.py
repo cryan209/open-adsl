@@ -97,7 +97,10 @@ def demodulate(z, b):
                 if best is None or d < best[0]:
                     best = (d, inverse[p])
     if best is None:
-        raise ValueError("no constellation point near the received value")
+        # Far outside a cross constellation (an impulse): decide the
+        # nearest point of the whole set, as any slicer would.
+        p = min(inverse, key=lambda q: (q[0] - u) ** 2 + (q[1] - w) ** 2)
+        return inverse[p]
     return best[1]
 
 

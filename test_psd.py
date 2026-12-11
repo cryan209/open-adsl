@@ -137,6 +137,21 @@ class DynamicRangeTests(unittest.TestCase):
         self.assertTrue(any(m < req for m, req in clipped.values()))
         self.assertEqual(psd.mtpr("C", down_table(bits=4), tones=[100])[100][1], 38)
 
+    def test_quantize(self):
+        self.assertEqual(psd.quantize((0.1, -0.1, 0.9, 5.0, -5.0), 1.0, 2), (0.25, -0.25, 0.75, 0.75, -0.75))
+
+    def test_mtpr_with_a_dac(self):
+        """7.13: the D/A converter's quantization joins the floor. With full
+        scale at the Gaussian 1e-7 crest factor, 14 bits meet 3b + 20 for
+        15-bit tones; 10 bits do not."""
+        table = down_table(bits=15)
+        wide = psd.mtpr("C", table, clip_db=psd.GAUSS_CLIP_DB, dac_bits=14, tones=[60, 128, 200])
+        self.assertTrue(all(m >= req for m, req in wide.values()), wide)
+        narrow = psd.mtpr("C", table, clip_db=psd.GAUSS_CLIP_DB, dac_bits=10, tones=[60, 128, 200])
+        self.assertTrue(all(m < req for m, req in narrow.values()), narrow)
+        with self.assertRaises(ValueError):
+            psd.mtpr("C", table, dac_bits=12, tones=[60])
+
     def test_mtpr_for_a_tone_without_loaded_neighbours(self):
         table = down_table(low=40, high=40)
         self.assertEqual(psd.mtpr("C", table), {40: (300.0, 44)})

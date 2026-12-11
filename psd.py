@@ -241,7 +241,15 @@ def clip(samples, level):
     return tuple(max(-level, min(level, x)) for x in samples)
 
 
-def mtpr(side, table, scale=None, clip_db=None, tones=None, seed=1):
+def quantize(samples, level, bits):
+    """A bits-wide D/A converter whose full scale is ±level: clip, then
+    round to the nearest of 2**bits evenly spaced levels."""
+    step = 2 * level / 2 ** bits
+    top = 2 ** (bits - 1) - 1
+    return tuple((max(-top - 1, min(top, math.floor(x / step))) + 0.5) * step for x in samples)
+
+
+def mtpr(side, table, scale=None, clip_db=None, tones=None, seed=1, dac_bits=None):
     """7.13.2 MTPR test (Figure 7-21) on the transmitter's modulator.
 
     A comb of all used subcarriers, at their gi levels with random 4-QAM
@@ -249,7 +257,9 @@ def mtpr(side, table, scale=None, clip_db=None, tones=None, seed=1):
     suppressed at a time. MTPR compares the power in a bin with its tone
     present to the power in that bin with its tone suppressed. With clip_db
     the samples are clipped at that many dB above the full comb's rms, as a D/A
-    converter with too little headroom would. Returns
+    converter with too little headroom would; with dac_bits as well, the
+    samples are quantized by a converter of that width with full scale at the
+    clip level, adding its quantization noise to the floor. Returns
     {tone: (mtpr_db, required_db)}; required is max(3·b + 20, 38).
     """
     if scale is None:
@@ -266,14 +276,19 @@ def mtpr(side, table, scale=None, clip_db=None, tones=None, seed=1):
     if clip_db is not None:
         rms = math.sqrt(sum(x * x for x in full) / len(full))
         level = 10 ** (clip_db / 20) * rms
-        full = clip(full, level)
+    elif dac_bits is not None:
+        raise ValueError("a DAC model needs clip_db for its full scale")
+
+    def convert(samples):
+        if level is None:
+            return samples
+        return quantize(samples, level, dac_bits) if dac_bits else clip(samples, level)
+    full = convert(full)
     reference = dmt.spectrum(full)
     out = {}
     for k in selected:
         bins = {i: z for i, z in comb.items() if i != k}
-        samples = dmt.synthesize(bins, scale)
-        if level is not None:
-            samples = clip(samples, level)
+        samples = convert(dmt.synthesize(bins, scale))
         spectrum = dmt.spectrum(samples)
         tone = abs(reference[k]) ** 2
         hole = abs(spectrum[k]) ** 2

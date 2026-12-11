@@ -1,6 +1,6 @@
 """G.992.1 Annex A B&G payloads and a simple offline SNR-gap allocator."""
 from dataclasses import dataclass
-from math import floor, isfinite, log10, log2
+from math import erfc, exp, floor, isfinite, lgamma, log, log1p, log10, log2, sqrt
 
 # Indexed by transmitter of the message, not direction of the payload data.
 TONES = {"c": 31, "r": 255}
@@ -14,9 +14,48 @@ def trellis_overhead(loaded):
     return (loaded + 1) // 2 + 4 if loaded else 0
 
 
-def coding(trellis):
+def coding(trellis, rs_gain_db=0.0):
     """Gap and trellis keyword arguments for the functions below."""
-    return {"trellis": trellis, "gap_db": GAP_DB - (TRELLIS_GAIN_DB if trellis else 0)}
+    return {"trellis": trellis,
+            "gap_db": GAP_DB - (TRELLIS_GAIN_DB if trellis else 0) - rs_gain_db}
+
+
+def _q_inverse(p):
+    lo, hi = 0.0, 40.0
+    for _ in range(100):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if 0.5 * erfc(mid / sqrt(2)) > p else (lo, mid)
+    return lo
+
+
+def _rs_output_errors(p, n, t):
+    """Byte error rate after decoding RS(n, n - 2t) at input byte error rate p."""
+    total = 0.0
+    for i in range(t + 1, n + 1):
+        total += i / n * exp(lgamma(n + 1) - lgamma(i + 1) - lgamma(n - i + 1)
+                             + i * log(p) + (n - i) * log1p(-p))
+    return total
+
+
+def rs_gain_db(codeword, parity, target=1e-7, bytes_per_error=2):
+    """Gross coding gain of a t = parity/2 Reed-Solomon code at `target`.
+
+    Byte errors are taken as independent (the interleaver's job), and each
+    QAM symbol error as corrupting `bytes_per_error` bytes. The gain is the
+    QAM SNR ratio between an uncoded symbol error rate of `target` and the
+    symbol error rate the decoder can take while still delivering `target`
+    (both read from Pe = 4 Q(sqrt(3 SNR / (M - 1)))). The rate cost of the
+    parity is already in the option's bits per symbol.
+    """
+    t = parity // 2
+    if t <= 0 or codeword <= parity:
+        return 0.0
+    lo, hi = -20.0, -0.3
+    for _ in range(80):
+        mid = (lo + hi) / 2
+        lo, hi = (mid, hi) if _rs_output_errors(10 ** mid, codeword, t) < target else (lo, mid)
+    symbol_errors = 10 ** lo / bytes_per_error
+    return 20 * log10(_q_inverse(target / 4) / _q_inverse(symbol_errors / 4))
 
 
 @dataclass(frozen=True)

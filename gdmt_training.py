@@ -140,6 +140,9 @@ class Detector:
         self.run = 0
         self.power = 0.0
         self.is_pilot = name == "pilot"
+        # Bins around the pilot: it must stand out of the noise near it.
+        self.near = [reference(k) for k in range(PILOT_BIN - 8, PILOT_BIN + 9)
+                     if k != PILOT_BIN] if self.is_pilot else []
         self.vectors = deque(maxlen=4)
 
     def push(self, samples):
@@ -161,13 +164,14 @@ class Detector:
             vec = averaged
         powers = [abs(value) ** 2 / 2 for value in vec]
         self.power = sum(powers)
-        total = sum(x * x for x in samples) / N
         strong = sum(p >= self.threshold ** 2 / 2 for p in powers)
         valid = strong >= self.need
         if not self.is_pilot and max(powers) > 0.70 * self.power:
             valid = False  # A single interferer must not masquerade as REVERB.
-        if self.is_pilot and self.power < 0.48 * total:
-            valid = False  # An isolated pilot, not unrelated wideband noise.
+        if self.is_pilot and valid:
+            near = sum(abs(coefficient(samples, refs)) ** 2 / 2 for refs in self.near)
+            if self.power < 0.48 * (self.power + near):
+                valid = False  # An isolated pilot, not unrelated wideband noise.
         self.run = self.run + 1 if valid else 0
         return self.run >= self.windows
 

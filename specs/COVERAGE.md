@@ -3,16 +3,21 @@
 This document maps each clause of G.992.1 (06/99, with Corrigenda 1 and 2) to its
 status on the bench. The bench targets Annex A (ADSL over POTS). It is a
 digital, sample-level simulation of an ATU-C and an ATU-R joined by a
-modelled loop. Clauses that specify analogue hardware or field performance
-are listed with the reason they are out of scope.
+modelled loop. Analogue hardware is covered by reference circuit models,
+and field performance by the G.996.1 test loops and noise.
 
 Status key:
 
 - **Done**: implemented and covered by tests.
-- **Bench**: implemented with a documented bench choice. These are places
-  where the spec leaves the choice to the vendor.
-- **Analogue**: a physical or electrical requirement that a sample-level
-  simulation cannot check.
+- **Done (vendor-defined content)**: the spec fixes only the frame (such
+  as a duration) and leaves the content to the vendor. The bench's choice
+  is documented.
+- **Done (reference circuit)**: analogue requirements on parts around the
+  transceiver. A reference circuit model in `splitter.py` meets each
+  limit under linear circuit analysis. Real hardware must be measured.
+- **Done (G.996.1 models)**: performance tests run with the G.996.1
+  loop, crosstalk and impulse models in `g9961.py`. The modem is the
+  bench's own, so the results describe this bench rather than any product.
 - **N/A**: applies only to Annex B or Annex C.
 
 | Clause | Subject | Status | Where |
@@ -34,7 +39,7 @@ Status key:
 | 7.10 | Gain scaling | Done | `bitloading.py` |
 | 7.11.1–7.11.3, 7.12 | Subcarriers, IDFT, sync symbol, cyclic prefix | Done | `dmt.py`, `psd.py` |
 | 7.11.4 | Inverse sync symbol | N/A (Annex C) | — |
-| 7.13 | Transmitter dynamic range: clipping rate, noise and distortion floor | Bench | `psd.py` (checked on synthesized signals; no DAC model) |
+| 7.13 | Transmitter dynamic range: clipping rate, noise and distortion floor | Done | `psd.py`: clip-rate monitor in SHOWTIME, and the Figure 7-21 MTPR test with clipping and a D/A quantizer (`psd.quantize`). A 14-bit converter with full scale at the 1e-7 Gaussian crest meets 3b + 20 dB for 15-bit tones. |
 | 7.14, A.1.2 | Downstream transmit spectral mask | Done | `psd.py` |
 | 7.15–7.16 | Dual bitmapping, FEXT bitmapping | N/A (Annex C) | — |
 | 8.1–8.13 | ATU-R functional characteristics (mirror of clause 7) | Done | as for clause 7 |
@@ -52,7 +57,7 @@ Status key:
 | 10.1.5 | Hyperframe initialization | N/A (Annex C) | — |
 | 10.2–10.3 | Handshake through G.994.1 | Done | `ghs*.py` |
 | 10.4–10.5 | Transceiver training: pilots, REVERBs, QUIETs, cutback | Done | `gdmt_training.py`, `gdmt_init.py` |
-| 10.4.7, 10.5.4, A.3.6–A.3.7 | C-ECT, R-ECT | Bench | Vendor-defined. The bench sends the pilot or silence for FDM and REVERB when echo cancelling. |
+| 10.4.7, 10.5.4, A.3.6–A.3.7 | C-ECT, R-ECT | Done (vendor-defined content) | The spec fixes only the duration (512 symbols) and leaves the signal to the vendor. The bench sends the pilot or silence for FDM, and REVERB when echo cancelling. |
 | 10.6–10.7 | Channel analysis: SEGUEs, RATES1, MSG1, CRCs, MEDLEY | Done | `gdmt_messages.py`, `gdmt_init.py` |
 | 10.8–10.9 | Exchange: RA messages, MSG2, RATES2, B&G, SEGUE3/5, timing | Done | `gdmt_messages.py`, `bitloading.py`, `gdmt_init.py` |
 | 11.1 | AOC channel and protocol | Done | `oam.py` |
@@ -62,12 +67,12 @@ Status key:
 | A.2.1–A.2.3 | ATU-R IDFT, sync symbol, cyclic prefix | Done | `dmt.py` |
 | A.3.1–A.3.5 | Power cutback, loop attenuation estimates, C-PILOT1, R-REVERB1 | Done | `gdmt_training.py`, `gdmt_init.py` |
 | A.3.8–A.3.9 | C-MSG2, R-MSG2 | Done | `gdmt_messages.py` |
-| A.4 | Electrical characteristics: DC, voiceband, ADSL-band impedance | Analogue | Requires a line interface model. The bench loop is a flat gain, a delay, noise and optional reflections. |
+| A.4 | Electrical characteristics: DC, voiceband, ADSL-band impedance | Done (reference circuit) | `splitter.py`: reference ATU-C and ATU-R line interfaces (blocking capacitors and transformer) meet the DC resistance (A.4.1), the 4 kHz reactance window and its monotonic rise (A.4.2.1), and > 40 dB longitudinal balance over 30–1104 kHz (A.4.3.1, Figures A.4 and A.5) with 5 % capacitor mismatch and unequal strays. Voltage and ringing ratings (A.4.1) are component ratings. A.4.2.2 is the voiceband PSD of 7.14/8.14. |
 | Annex B | ADSL over ISDN | N/A | — |
 | Annex C | ADSL alongside TCM-ISDN | N/A | — |
 | Annex D | ATU-C and ATU-R state diagrams, persistent LOS/LOF | Done | `lifecycle.py`, `performance.py` |
-| Annex E | POTS and ISDN splitters | Analogue | Passive filters outside the ATU |
-| Annex F, G | Performance on regional test loops with crosstalk | Not run | Requires cable-loop and crosstalk-noise models (G.996.1). The bench checks margin and error-free SHOWTIME on its own loop models instead. |
+| Annex E | POTS splitters | Done (reference circuits) | `splitter.py`. E.1 (Europe): a two-notch LC splitter for Zcomplex(1) meets return loss (Figure E.1), insertion loss and its distortion, isolation, DC resistance, LCL and 12/16 kHz pulse metering. E.1.6–E.1.7 (signal power, ringing) are ratings. E.2 (North America): remote and CO splitters meet Tables E.1–E.4 on the short and long loops, DC resistance, tip-ring capacitance and capacitance to ground, 2-port longitudinal balance, ADSL-band attenuation and loading. The nominal-value margins are thin (0.06–0.4 dB). E.2.3.1.6 (intermodulation of the 4-tone set) is zero for a linear passive model. E.2.3.2.2 (1-port with a line card) and E.2.1.7 (optional signatures) need equipment the bench does not model. E.3 is for further study; E.4 is Annex C. |
+| Annex F, G | Performance on regional test loops with crosstalk | Done (G.996.1 models) | `g9961.py`, `annex_fg.py`. Crosstalk (F.2.1, G.1, G.2) is analysed and also run on the bench. All Category I and Annex G cases pass. Category II (optional) passes on T#7, T#9, T#13 and Mid-C, and falls 1–3.5 dB short upstream on C#4, C#6 and C#8. Impulse noise (F.2.2) passes on every loop with depth-64 interleaving. With the 12 ms option it fails on five loops. F.2.3 POTS interference has no criterion (for further study). See STARTUP.md. |
 
 ## Bench choices left to the vendor
 

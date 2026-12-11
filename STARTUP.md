@@ -427,3 +427,105 @@ sync symbols while leaving data symbols in place, `r_power_loss` stops the
 ATU-R transmitter, and `eoc_script` drives the ATU-C. Superframe counters
 start at the first SHOWTIME superframe on both ends, so they match the
 spec's count from C-SEGUE3/R-SEGUE5 up to a fixed offset.
+
+## Performance tests (Annexes F and G)
+
+`g9961.py` models the G.996.1 test loops and noise. Loops are chains of
+cable sections and open bridged taps (Figure 9 for North America, ETSI
+0.4 mm cable for Annex G) between 100 Ω terminations. The crosstalk
+models are DSL, HDSL, T1, ADSL NEXT and FEXT, ETSI A and B, Euro-K, and
+−140 dBm/Hz AWGN. The model loops agree with G.996.1 Table 2 within
+2 dB, except C#7 near 200 kHz.
+
+`annex_fg.py` builds each case of Tables F.2–F.6 and G.1–G.2. For each
+direction it picks the Reed-Solomon and interleaving option with the
+best margin under the 12 ms delay limit. The RS coding gain is analytic:
+the decoder input byte error rate that gives 1e-7 after decoding, against
+uncoded QAM.
+
+```sh
+python3 annex_fg.py
+```
+
+That prints the analysis. Every Category I case and every Annex G case
+passes, and so do Category II T#7, T#9, T#13 and Mid-C. Category II
+C#4, C#6 and C#8 fall 1–3.5 dB short upstream. 640 kbit/s does not fit
+under 10 overlapped ADSL NEXT disturbers plus HDSL or DSL NEXT.
+Category II is optional (F.1).
+
+`annex_fg.run(case)` trains the bench itself on the case. The link
+applies a flat gain plus per-tone noise variances referred through
+1/|H|², so each FFT window sees the case's SNR per tone. This is an
+ideal TEQ. Receiver AGC (`initialize(rx_agc=...)`) restores the far
+signal's level for the absolute training detectors and is divided out
+of the power measurements, so A.3.1 cutback and the attenuation
+estimates still see the loop. `Profile.fixed_rates` offers C-RATES1 as
+written, like STM, and `Profile.rs_coding_gain_db` sets the coding
+gain used in bit loading. On every case the bench lands within about
+1 dB of the analysis margin.
+
+The impulse test (F.2.2, G.996.1 5.1.3.2) uses the loops of Tables F.7
+and F.8, with the crosstalk composite 4 dB down. Impulse waveforms 1 and
+2 (G.996.1 Tables 35 and 36) are scaled to a peak level and referred to
+the bench by g/H on each tone (`Profile.impulses`). Fifteen impulses are
+sent per level. An impulse errs when a payload-carrying buffer reports a
+CRC error or an uncorrectable codeword. The fast byte alone, with no
+payload in the fast buffer, does not count. ue1 and ue2 are found by
+bisection, and E = 0.0037·P(u > ue1) + 0.0208·P(u > ue2) must be under
+0.14 %.
+
+Two coding choices were run on the ten loops that pass F.2.1:
+
+| Loop | 12 ms option: ue1 / ue2 (mV), E | Depth 64: E |
+| --- | --- | --- |
+| Cat I T#7 | 103 / 14.4, 0.25 % (fail) | < 0.004 % |
+| Cat I T#13 | 288 / 30.5, 0.057 % | < 0.004 % |
+| Cat I C#4 | 85 / 17.4, 0.18 % (fail) | < 0.004 % |
+| Cat I C#6 | 25 / 7.5, 0.94 % (fail) | < 0.004 % |
+| Cat I C#7 | 44 / 9.0, 0.64 % (fail) | < 0.004 % |
+| Cat I Mid-C | 382 / 78, 0.017 % | < 0.004 % |
+| Cat II T#7 | 113 / 17.4, 0.17 % (fail) | < 0.004 % |
+| Cat II T#9 | 263 / 33.5, 0.047 % | < 0.004 % |
+| Cat II T#13 | 348 / 36.8, 0.039 % | < 0.004 % |
+| Cat II Mid-C | ≥ 400 / 59, 0.023 % | < 0.004 % |
+
+The 12 ms option is the one the crosstalk test chooses. With its shallow
+interleaving, one impulse-hit symbol exceeds what RS can correct on five
+loops. F.2.2 sets no delay limit, so a modem may switch to depth-64
+interleaving for this test. There one hit symbol is spread over 64
+codewords and corrected even at 400 mV, the top of the search. In that
+configuration every impulse case passes. Category II C#4, C#6 and C#8
+already fail F.2.1, so their impulse tests are not run. Annex G defines
+no impulse test. F.2.3 (POTS interference) leaves its bit error
+requirements for further study, and G.996.1 uses real telephone sets,
+so no waveform exists to simulate.
+
+The bench-run tests over every case and every impulse level need
+`OPEN_ADSL_LONG_TESTS=1`.
+
+## Line interface and splitters (A.4, Annex E)
+
+`splitter.py` gives reference circuits for the analogue parts around the
+transceiver and checks each requirement by linear circuit analysis.
+Metallic quantities use chain matrices. Longitudinal balance uses a nodal
+model with each leg's own component values, so a capacitor mismatch and
+unequal strays to ground set the result.
+
+- `AtuInterface`: blocking capacitors in each leg, then a transformer
+  across 100 Ω. `ZHP_R` is 27 nF and `ZHP_C` is 50 nF (Figure E.4).
+  Both meet A.4: DC resistance, the 4 kHz reactance window with its
+  monotonic rise, and > 40 dB balance from 30 to 1104 kHz with 5 %
+  capacitor mismatch.
+- `E2_REMOTE` and `E2_CO`: LC ladders found by random search over every
+  E.2 requirement. Those are insertion loss, attenuation and delay
+  distortion on the short and long loops, return loss (Table E.4), DC
+  resistance, capacitances, balance, ADSL-band attenuation and loading.
+  The CO splitter needs damping resistors in its shunt arms to keep
+  long-loop gain under 1.5 dB.
+- `E1_SPLITTER`: Zcomplex(1), with notches near 60 and 160 kHz. It meets
+  E.1 and still passes 12/16 kHz metering. E.1 sets no ADSL-band
+  attenuation, so the bench sets its own goal of 20 dB from 60 kHz and
+  35 dB from 138 kHz.
+
+The designs pass at nominal values with 0.06–0.44 dB to spare. They are
+reference models, not production designs.

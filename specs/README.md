@@ -45,6 +45,10 @@ document.
 | Overlapped spectrum, hybrid echo and echo canceller in `echo_cancel.py`, `gdmt_init.py` | §§10.1.2, 10.4.7, 10.5.4, 10.6.4, 10.7.6, A.1.2.3.1 |
 | ATU state diagrams and persistent LOS/LOF in `lifecycle.py`, `performance.py` | Annex D (Figures D.1–D.2, Tables D.1–D.2), G.997.1 §7.2.1.1.5 |
 | Bits and gains in `bitloading.py` | §§7.9.1, 7.10, 10.8.13, 10.9.14 |
+| D/A converter in the MTPR test in `psd.py` | §§7.13.1–7.13.2, 8.13 |
+| G.996.1 test loops, crosstalk and impulses in `g9961.py` | G.996.1 §§5.1.2–5.1.3, 6.1, 7, Figures 9 and 10, Tables 2, 5, 7, 35 and 36 |
+| Annex F and G performance tests in `annex_fg.py` | Annexes F and G, with G.996.1 |
+| ATU line interface and POTS splitters in `splitter.py` | A.4, Annex E (E.1, E.2) |
 
 [COVERAGE.md](COVERAGE.md) lists every G.992.1 clause with its status on the bench.
 

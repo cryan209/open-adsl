@@ -172,6 +172,7 @@ class Profile:
     c_half_s: bool = False        # ATU-C supports S = 1/2 downstream (7.6.4, optional).
     r_half_s: bool = False        # R-MSG1 bit 14: ATU-R supports S = 1/2.
     ra_fractions: tuple = (1.0, 0.875, 0.75, 0.5)
+    fixed_rates: bool = False         # Offer C-RATES1 unscaled in C-RATES-RA (as for STM).
     faults: frozenset = frozenset()   # Message names whose first bit is flipped.
     showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
     eoc_script: tuple = ()            # ATU-C EOC procedures (oam.EocMaster).
@@ -179,11 +180,13 @@ class Profile:
     interference: tuple = ()          # Bench faults: (direction, superframe, bin, amplitude).
     outage: tuple = ()                # Bench faults: (direction, superframe, superframes).
     sync_outage: tuple = ()           # Same format, blanks only the sync symbols.
+    impulses: tuple = ()              # (direction, superframe, sample offset, ((bin, coefficient), ...)).
     bit_swap: bool = True             # Receivers request bit swaps (11.2).
     stm_rates: tuple = ()             # STM: (direction, channel, kbit/s); others nominal.
     ntr_ppm: float = None             # ATU-C transports an NTR this far from its LTR.
     r_ntr: bool = True                # R-MSG1 bit 11: ATU-R reconstructs the NTR.
     tx_clip_db: float = None          # Bench D/A headroom: clip this far above data rms (7.13).
+    rs_coding_gain_db: tuple = (0.0, 0.0)   # Loading credit (down, up) for the RS code.
     c_reduced_next: bool = False      # Check downstream against Figure A.2 (A.1.3).
     hybrid_echo: tuple = ()           # Bench near-end echo: ((delay samples, gain), ...) each side.
     c_echo_canceller: bool = False    # ATU-C cancels echo and overlaps downstream (10.1.2).
@@ -296,6 +299,9 @@ class Link:
         self.outages = []           # (start sample, end sample) with no signal.
         self.sampler = None
         self.clock_training = False
+        self.line_noise = ()        # ((bin, sigma), ...): per-tone noise, see set_line_noise.
+        self.agc = 1.0              # Receiver gain stage ahead of the detectors.
+        self.impulses = []          # (sample time, {bin: coefficient}) still to come.
         self._last_waveform = None
         self._waveforms = deque()
 
@@ -307,6 +313,39 @@ class Link:
         """Bench fault: the far signal is lost for `length` samples."""
         self.outages = [(first, end) for first, end in self.outages if end > self.taken]
         self.outages.append((start, start + length))
+
+    def set_line_noise(self, variances):
+        """Noise with a given variance of each DFT coefficient (as `spectrum`
+        reads it), for a loop and noise model taken tone by tone.
+
+        Each read gets fresh blocks of N samples that repeat with a cyclic
+        prefix, one per SYMBOL (or per N for unprefixed reads). Any N-sample
+        window of a block is a cyclic shift of it, so every tone sees exactly
+        its own variance, as behind a time-domain equalizer that fits the
+        channel into the cyclic prefix.
+        """
+        self.line_noise = tuple((k, math.sqrt(v / 2)) for k, v in sorted(variances.items())
+                                if v > 0)
+
+    def add_impulse(self, time, bins):
+        """Bench fault: an impulse whose DFT, starting at sample 0 of a
+        block, is `bins`; it lands at `time` in the block read then."""
+        self.impulses.append((time, dict(bins)))
+
+    def _tone_noise(self, start, n):
+        chunk = SYMBOL if n % SYMBOL == 0 else N
+        gauss, out = self.rng.gauss, []
+        while len(out) < n:
+            bins = {k: complex(gauss(0, s), gauss(0, s)) for k, s in self.line_noise}
+            first = start + len(out)
+            for impulse in [i for i in self.impulses if first <= i[0] < first + chunk]:
+                self.impulses.remove(impulse)
+                shift = (impulse[0] - first - (chunk - N)) % N
+                for k, z in impulse[1].items():
+                    bins[k] = bins.get(k, 0j) + z * rotation(k, -shift)
+            block = synthesize(bins, 1.0) if bins else (0.0,) * N
+            out.extend(block[N - (chunk - N):] + block if chunk > N else block)
+        return out[:n]
 
     def muted_until(self, now):
         return max((end for start, end in self.outages if start <= now < end), default=now)
@@ -363,7 +402,7 @@ class Link:
             for first, k, amplitude in self.tones:
                 if at >= first:
                     sample += amplitude * math.cos(math.tau * k * at / N)
-            window.append(sample)
+            window.append(self.agc * sample)
         self._take(consumed)
         self.sampler.advance(start, step, consumed, count)
         return [0.0] * WINDOW + window + [0.0] * (CP - WINDOW) if fft_only else window
@@ -384,11 +423,15 @@ class Link:
             out = [g * x + gauss(0, sigma) for x in samples]
         else:
             out = [g * x for x in samples]
+        if self.line_noise or self.impulses:
+            out = [a + b for a, b in zip(out, self._tone_noise(start, n))]
         for t0, k, amplitude in self.tones:
             if start + n > t0:
                 w = 2 * math.pi * k / N
                 for i in range(max(0, t0 - start), n):
                     out[i] += amplitude * math.cos(w * (start + i))
+        if self.agc != 1.0:
+            out = [self.agc * x for x in out]
         return out
 
     def skip(self, n):
@@ -617,6 +660,10 @@ class Endpoint:
     def log(self, time, text):
         self.trace.append((time, text))
 
+    def rx_dbm(self, power, psd, tone_power):
+        """dBm at the U interface of a received power, before the AGC gain."""
+        return dbm(power / self.link_in.agc ** 2, psd, tone_power)
+
     def train_canceller(self, block, name):
         """Fit the echo canceller inside our own ECT signal (10.4.7, 10.5.4),
         while the far end is quiet (R-QUIET3) or sends its pilot (C-PILOT3)."""
@@ -779,11 +826,16 @@ class Endpoint:
                 return "read", SYMBOL
             return "clock", SYMBOL, timing.phase if timing else 0.0, timing.rate if timing else 0.0
 
+        errors = []                     # Cumulative CRC errors and uncorrectable codewords.
+        payload_errors = []             # The same, only in buffers carrying bearer bytes.
         for n in range(superframes):
             for d, at, bin_, amplitude in self.profile.interference:
                 if d == direction and at == n:
                     self.link_in.add_tone(self.link_in.taken, bin_, amplitude)
                     self.log(self.rx_pos, f"bench: interferer on bin {bin_}")
+            for d, at, offset, bins in self.profile.impulses:
+                if d == direction and at == n:
+                    self.link_in.add_impulse(self.link_in.taken + offset, bins)
             for d, at, length in self.profile.outage:
                 if d == direction and at == n:
                     self.link_in.add_outage(self.link_in.taken, length * 69 * SYMBOL)
@@ -838,6 +890,9 @@ class Endpoint:
             if timing and score > 0.5:
                 timing.observe(equalizer.equalize(symbol, expected), expected)
             m.sync_symbol(score)
+            errors.append(deframer.count("crc_errors") + deframer.count("uncorrectable"))
+            payload_errors.append(sum(b.crc_errors + b.uncorrectable
+                                      for b in deframer.buffers.values() if any(b.buffer.bearers)))
             persistent = m.monitor.persistent()
             if persistent:
                 # Annex D (D.2.2, D.2.3): persistent LOS or LOF ends SHOWTIME.
@@ -857,6 +912,7 @@ class Endpoint:
             frames=max(b.frame for b in deframer.buffers.values()),
             corrected=deframer.count("corrected"), uncorrectable=deframer.count("uncorrectable"),
             crc_checked=deframer.count("crc_checked"), crc_errors=deframer.count("crc_errors"),
+            error_history=errors, payload_error_history=payload_errors,
             cells=total, idle_cells=sum(d.idle for d in cells.values()),
             hec_errors=sum(d.hec_errors for d in cells.values()),
             cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
@@ -986,7 +1042,7 @@ class Central(Endpoint):
             yield segue, "C-SEGUE-RA" if i == 0 else None
 
         down = self.r_msg2["option"]
-        code = bitloading.coding(self.coded)
+        code = bitloading.coding(self.coded, self.profile.rs_coding_gain_db[1])
         bmax, _, data = bitloading.loading(self.snr_up, margin_db=p.up_margin,
                                            max_bits=self.r_msg1["max_bits"], **code)
         up = best_option(self.c_rates_ra, "up", data, self.mode, self.r_msg1["dual_up"])
@@ -996,7 +1052,7 @@ class Central(Endpoint):
             up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
             margin = round(bitloading.margin_for(self.snr_up, up_bits,
                                                  max_bits=self.r_msg1["max_bits"], **code))
-        attenuation = UP_MAX_POWER - dbm(self.power_up, UP_PSD, UP_TONE_POWER)
+        attenuation = UP_MAX_POWER - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
         msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
                              bmax=min(511, bmax))
         self.rates.update(up_bmax=bmax, up_attenuation=attenuation, up_margin=margin)
@@ -1060,12 +1116,12 @@ class Central(Endpoint):
                 return False
             return True
 
-        if self.stm:
+        if self.stm or self.profile.fixed_rates:
             # STM bearer rates are fixed by the V-C interface: offer the
             # C-RATES1 options unscaled (C-RATES-RA as a copy of C-RATES1).
             return tuple(o if usable(o) else option(1, 1) for o in self.profile.c_rates1)
         template = next((o for o in self.profile.c_rates1 if usable(o)), option(1, 1))
-        code = bitloading.coding(self.coded)
+        code = bitloading.coding(self.coded, self.profile.rs_coding_gain_db[1])
         up = bitloading.data_capacity(self.snr_up, margin_db=self.profile.up_margin,
                                       max_bits=self.r_msg1["max_bits"], **code)
         down = self.r_ra["bmax"] - (bitloading.trellis_overhead(self.r_ra["loaded"])
@@ -1091,7 +1147,7 @@ class Central(Endpoint):
         p = self.profile
         return maintenance.Maintenance(
             "C", eoc_script=p.eoc_script, target_margin=p.up_margin, coded=self.coded,
-            gap_db=bitloading.coding(self.coded)["gap_db"],
+            gap_db=bitloading.coding(self.coded, self.profile.rs_coding_gain_db[1])["gap_db"],
             tx_max=p.n_down_max, rx_max=self.r_msg1["max_bits"], swap=p.bit_swap,
             attenuation=self.rates.get("up_attenuation", 0.0), stm=self.stm,
             ntr_ppm=p.ntr_ppm, clear_eoc_frames=p.c_clear_eoc if self.eoc_clear else None)
@@ -1114,7 +1170,7 @@ class Central(Endpoint):
         # 512-symbol timer: measure R-REVERB1 for cut-back and timing.
         mean = yield from self.reverb_mean(C_SCHEDULE[0][0] - 1, R_BINS)
         power = sum(abs(mean[k]) ** 2 / 2 for k in CUTBACK_BINS)
-        self.upstream_dbm = dbm(power, UP_PSD, UP_TONE_POWER)
+        self.upstream_dbm = self.rx_dbm(power, UP_PSD, UP_TONE_POWER)
         self.n_pcb = power_cutback(self.upstream_dbm)
         self.eq = Equalizer(mean, r_reverb_bins(), R_BINS)
 
@@ -1304,7 +1360,7 @@ class Remote(Endpoint):
                 max_bits=self.c_msg1["max_bits"], **self.code))
         k = max(0, data // 8 - rsi)
         attenuation = (DOWN_MAX_POWER - 2 * self.c_msg1["n_pcb"]
-                       - dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
+                       - self.rx_dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
         self.rates.update(down_attenuation=attenuation)
         msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
                                  attenuation=half_db(attenuation, 7), margin=min(31, selected),
@@ -1410,7 +1466,7 @@ class Remote(Endpoint):
 
     @property
     def code(self):
-        return bitloading.coding(self.coded)
+        return bitloading.coding(self.coded, self.profile.rs_coding_gain_db[0])
 
     def make_maintenance(self):
         """ATU-R maintenance state with the Table 9-3 data registers."""
@@ -1688,7 +1744,7 @@ def _simulate(c, r, stop, limit):
 
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
-               clock_rates=None, mute_samples=None):
+               clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -1708,6 +1764,12 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     paths = {"up": up, "down": down}
     for direction, length in (mute_samples or {}).items():
         paths[direction].add_outage(0, length)
+    for direction, agc in (rx_agc or {}).items():
+        paths[direction].agc = agc
+    for direction, variances in (line_noise or {}).items():
+        if ppm:
+            raise ValueError("line_noise needs the nominal sample clock")
+        paths[direction].set_line_noise(variances)
     if ppm:
         up.sampler = clock_recovery.Sampler(ppm, reciprocal=True)
         down.sampler = clock_recovery.Sampler(ppm)
