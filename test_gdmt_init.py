@@ -203,6 +203,16 @@ class DualLatencyTests(unittest.TestCase):
                         "sequence_gaps"):
                 self.assertEqual(counts[key], 0, key)
 
+    def test_payload_transfer_delay(self):
+        """7.1.4 / 7.2.2: fast buffer within 2 ms, interleaved within
+        4 + (S - 1)/4 + S x D/4 ms, both directions."""
+        for direction, buffers in self.result.transfer_delay.items():
+            self.assertEqual(set(buffers), {"fast", "interleaved"}, direction)
+            self.assertEqual(buffers["fast"]["limit_ms"], 2.0)
+            for name, delay in buffers.items():
+                self.assertTrue(delay["ok"], (direction, name, delay))
+            self.assertLess(buffers["fast"]["max_ms"], buffers["interleaved"]["max_ms"])
+
 
 class OamTests(unittest.TestCase):
     """EOC procedures, indicator bits and CRC corruption in framing structure 2."""
@@ -262,6 +272,9 @@ class MultiFrameCodewordShowtimeTests(unittest.TestCase):
                                                          showtime_superframes=4))
         self.assertTrue(result.showtime)
         self.assertEqual(result.oam["R"]["registers"][8][27:29], bytes([2, 4]))  # RSI, S.
+        up = result.transfer_delay["up"]["interleaved"]
+        self.assertEqual(up["limit_ms"], 4 + 3 / 4 + 4 * 8 / 4)    # S = 4, D = 8.
+        self.assertTrue(up["ok"], up)
         for counts in (result.downstream, result.upstream):
             self.assertEqual(counts["crc_errors"], 0)
             self.assertEqual(counts["damaged_cells"], 0)

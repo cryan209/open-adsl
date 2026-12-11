@@ -326,6 +326,15 @@ as if it closed then, since short bench runs last well under a second.
 Far-end LPR ends after at least 0.5 s (30 superframes) with no qualifying dying gasp and no
 near-end LOS (G.992.1 §9.3.4.2).
 
+### Payload transfer delay (§§7.1.4, 7.2.2)
+
+`Result.transfer_delay` gives each direction's worst one-way payload
+delay per buffer. It runs from the start of the symbol that carries a
+frame to the moment that frame's payload leaves the far deframer, wire
+delay included. Each figure is checked against 2 ms (fast) or
+4 + (S − 1)/4 + S·D/4 ms (interleaved, S = 1/2 included). The bench framer
+takes payload as the symbol is built, so V-C is that symbol's start.
+
 ### Clear EOC (§9.1)
 
 Either ATU can send autonomous EOC data messages, one byte each, between

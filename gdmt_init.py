@@ -525,6 +525,34 @@ def table_data_bits(table, coded):
     return total - (bitloading.trellis_overhead(loaded) if coded else 0)
 
 
+def transfer_limit_ms(buffer, name):
+    """7.1.4, 7.2.2 (and 8.1/8.2): one-way payload delay limit in ms. Fast:
+    2 ms. Interleaved: 4 + (S - 1)/4 + S x D/4, with S = 1/2 coded as 0."""
+    if name == "fast":
+        return 2.0
+    s = 0.5 if buffer.s == 0 else buffer.s
+    return 4 + (s - 1) / 4 + s * buffer.depth / 4
+
+
+def transfer_delay(tx, rx):
+    """Worst one-way delay from a frame's symbol leaving the transmitter (V)
+    to its payload leaving the receiver's deframer (T), per buffer. The
+    bench framer takes payload as its symbol is built, so V is that
+    symbol's start; the wire delay is included."""
+    out = {}
+    starts = getattr(tx, "tx_frame_times", None)
+    ends = getattr(rx, "rx_frame_times", None)
+    if not starts or not ends:
+        return out
+    for name, frames in ends.items():
+        delays = [end - starts[k] for k, end in frames.items() if k < len(starts)]
+        if delays:
+            limit = transfer_limit_ms(getattr(rx.rx_config, name), name)
+            worst = max(delays) * 1000 / FS
+            out[name] = {"max_ms": round(worst, 3), "limit_ms": limit, "ok": worst <= limit}
+    return out
+
+
 def test_payload(sequence):
     """Bench cell payload: a 32-bit sequence number and a derived pattern."""
     return sequence.to_bytes(4, "big") + bytes((sequence * 7 + i) & 0xFF for i in range(44))
@@ -641,6 +669,7 @@ class Endpoint:
         # The sync reference level is fixed at initialization (A.1.2.3.4).
         monitor.g_sync = psd.gsync(table)
         syncs = {}
+        self.tx_frame_times = []        # Sample time each data frame's symbol starts.
         sampler = self.link_out.sampler
         framer = gdmt_data.Framer(config, overhead=m)
         direction = "down" if self.side == "C" else "up"
@@ -685,6 +714,7 @@ class Endpoint:
                 samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
                 if sampler is not None:
                     samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
+                self.tx_frame_times.append(self.tx_time)
                 yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
             used = tuple(k for k, e in enumerate(table, 1) if e.gain)
@@ -703,6 +733,8 @@ class Endpoint:
         m = self.maintenance
         m.start_receive(config, table)
         deframer = gdmt_data.Deframer(config)
+        self.rx_config = config
+        self.rx_frame_times = {}        # {buffer: {frame: sample time it leaves the deframer}}
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
         pilot = PILOT_BIN if self.side == "R" else None
         direction = "down" if self.side == "R" else "up"
@@ -764,6 +796,7 @@ class Endpoint:
                 m.observe_symbol(points, decided, pilot)
                 for report in deframer.push(line):
                     m.receive_report(report)
+                    self.rx_frame_times.setdefault(report.buffer, {})[report.frame] = self.rx_pos
                     if demux and not report.erased:
                         demux.push(report)
             expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
@@ -1525,6 +1558,7 @@ class Result:
     training_clock: dict = None # G.dmt REVERB estimates in ppm, by receiving endpoint.
     ghs_clock: dict = None      # G.hs estimates in ppm, by receiving endpoint.
     showtime_exit: dict = None # Annex D (time, state, reason) of leaving SHOWTIME, by side.
+    transfer_delay: dict = None  # 7.1.4 / 7.2.2 payload delay per direction and buffer.
     elapsed_samples: int = 0  # Physical duration of this G.dmt epoch.
     mute_remaining: dict = field(default_factory=dict)  # Per-direction samples still muted.
     power_lost: bool = False
@@ -1659,6 +1693,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         result.upstream = getattr(c, "data", None)
         result.oam = {e.side: e._maintenance.report() for e in (c, r) if e._maintenance}
         result.showtime_exit = {e.side: e.showtime_exit for e in (c, r) if e.showtime_exit}
+        result.transfer_delay = {"down": transfer_delay(c, r), "up": transfer_delay(r, c)}
         result.transmit = {e.side: e.tx_monitor.report() for e in (c, r)
                            if getattr(e, "tx_monitor", None)}
     return result
