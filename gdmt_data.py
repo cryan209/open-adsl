@@ -611,6 +611,7 @@ class FrameReport:
     crc_error: bool = None       # Set on frame 0: CRC of the previous superframe.
     uncorrectable: bool = False
     aex: int = None
+    corrected_codewords: int = 0
 
 
 class _Receive:
@@ -657,14 +658,16 @@ class _Receive:
                     continue
                 (m1, f1, x1), (m2, f2, x2) = self.halves
                 self.halves = []
-                reports.append(self._frame(m1 + m2, f1 + f2, x1 or x2))
+                reports.append(self._frame(m1 + m2, f1 + f2, x1 or x2,
+                                           int(f1 > 0) + int(f2 > 0)))
                 continue
             for part in range(b.s):
+                corrections = fixed if part == b.s - 1 else 0
                 reports.append(self._frame(message[part * b.k:(part + 1) * b.k],
-                                           fixed if part == b.s - 1 else 0, failed))
+                                           corrections, failed, int(corrections > 0)))
         return reports
 
-    def _frame(self, message, fixed, failed):
+    def _frame(self, message, fixed, failed, corrected_codewords):
         b = self.buffer
         mux = self.descrambler(message)
         position = self.frame % FRAMES
@@ -679,7 +682,7 @@ class _Receive:
         report = FrameReport(self.name, self.frame, mux[head:head + b.payload],
                              mux[0] if head else None, fixed,
                              mux[-1] if b.lex else None, crc_error, failed,
-                             mux[head + b.payload] if b.aex else None)
+                             mux[head + b.payload] if b.aex else None, corrected_codewords)
         self.frame += 1
         return report
 

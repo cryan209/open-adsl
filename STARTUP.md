@@ -285,10 +285,11 @@ study. `performance.Monitor` takes each received superframe's primitives
 | ATM failures | 7.1.4 | NCD and LCD, and far-end NCD-FE and LCD-FE from the NCD indicators. Far-end FNCD lasts until the first NCD coded 1. Later zeros are FOCD, and four of them with no RDI are FLCD (G.992.1 §§9.3.3.2, 9.3.3.4). |
 | Line counters | 7.2.1 | FECS, ES (any CRC, LOS, SEF or LPR), SES (18 or more CRC anomalies, or any LOS, SEF or LPR), LOSS and UAS, near-end and far-end (from FEBE, FECC, LOS and RDI indicators and far-end LPR). |
 | Unavailable time | 7.2.1.1.5 | Starts at the onset of 10 contiguous SES and ends at the onset of 10 contiguous non-SES seconds. Pending seconds are held and then committed or dropped, so the inhibition is retroactive. |
-| Channel and ATM counters | 7.2.2, 7.2.4 | CV and FEC per buffer, near-end and far-end. HEC-P, CD-P (cells through HEC in SYNC), CU-P and IBE-P (idle-payload bit errors). All are inhibited during SES and unavailable seconds (7.2.7.13). |
+| Channel and ATM counters | 7.2.2, 7.2.4 | CV and FEC per buffer, near-end and far-end. Near-end FEC counts corrected Reed–Solomon codewords. HEC-P, CD-P (cells through HEC in SYNC), CU-P and IBE-P (idle-payload bit errors). All are inhibited during SES and unavailable seconds (7.2.7.13). |
 
 `Result.oam[side]["pm"]` reads the counters with the open second counted
 as if it closed then, since short bench runs last well under a second.
+`gdmt_init.py` prints the line, channel and ATM counters for each end.
 Far-end LPR ends after 0.5 s (29 superframes) with no dying gasp and no
 near-end LOS (G.992.1 §9.3.4.2).
 

@@ -1,6 +1,7 @@
 """G.997.1 failures and performance counters as G.992.1 9.4 requires them."""
 import unittest
 
+import gdmt_data
 import maintenance
 import performance
 from performance import Monitor
@@ -51,6 +52,32 @@ class FailureTests(unittest.TestCase):
 
 
 class CounterTests(unittest.TestCase):
+    def test_complete_seconds_close_at_exact_superframe_boundaries(self):
+        m = Monitor()
+        for step in range(1, 10001):
+            m.superframe()
+            self.assertEqual(m.seconds, step * 17 // 1000)
+        self.assertEqual(m.report()["seconds"], 170)
+
+    def test_two_corrected_codewords_in_one_half_s_frame(self):
+        config = gdmt_data.framing(3, [0], [40], 0, 0, 8, 1, s=0)
+        framer = gdmt_data.Framer(config)
+        deframer = gdmt_data.Deframer(config)
+        monitor = maintenance.Maintenance("R")
+        monitor.start_receive(config, ())
+        payload = bytes(range(40))
+        line = bytearray(framer.push(interleaved=payload))
+        second_word = config.interleaved.codewords[0]
+        for index in (0, 1, second_word):
+            line[index] ^= 1
+        (report,) = deframer.push(line)
+        self.assertEqual((report.bearer, report.corrected), (payload, 3))
+        monitor.receive_report(report)
+        monitor.sync_symbol(1)
+        pm = monitor.report()["pm"]
+        self.assertEqual(pm["FECS-L"], 1)
+        self.assertEqual(pm["channel"]["FEC-I"], 2)
+
     def test_errored_and_severely_errored_seconds(self):
         m = Monitor()
         feed(m, 2)
@@ -93,6 +120,17 @@ class CounterTests(unittest.TestCase):
 
 
 class FarEndCellDelineationTests(unittest.TestCase):
+    def test_missing_indicators_do_not_clear_delineation_defects(self):
+        m = maintenance.Maintenance("C")
+        m._far_cell_defects({"ncd_i"})
+        self.assertEqual(m._far_cell_defects(None)["i"], (True, False, False))
+        m._far_cell_defects(set())
+        for _ in range(4):
+            m._far_cell_defects({"ncd_i"})
+        for _ in range(4):
+            last = m._far_cell_defects(None)["i"]
+        self.assertEqual(last, (False, True, True))
+
     def test_fncd_then_focd_then_flcd(self):
         """9.3.3.2/9.3.3.4: FNCD until the first NCD coded 1, then zeros are
         FOCD, and four in a row are FLCD unless RDI is present."""
