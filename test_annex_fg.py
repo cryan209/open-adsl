@@ -123,6 +123,18 @@ class AssessmentTests(unittest.TestCase):
                 if short:
                     self.assertGreaterEqual(a.have["down"], a.need["down"])
 
+    def test_fine_gains_do_not_close_category_ii(self):
+        """The fine gains of 7.10/8.10 and A.2.4.3 never lose margin, but
+        leave C#4, C#6 and C#8 upstream 1-3.1 dB under the 6 dB margin."""
+        for name, a in self.results.items():
+            for d in ("down", "up"):
+                if a.margin[d] is not None:
+                    self.assertGreaterEqual(a.fine_margin[d], a.margin[d], f"{name} {d}")
+            if name.split()[-1] in ("C#4", "C#6", "C#8") and name.startswith("F cat II"):
+                short = a.case.margin_db - a.fine_margin["up"]
+                self.assertTrue(0.5 < short < 3.5, f"{name}: {a.fine_margin}")
+                self.assertGreaterEqual(a.case.margin_db - a.margin["up"], 2.5, name)
+
     def test_delay_under_12_ms(self):
         for a in self.results.values():
             for latency in (a.option.down, a.option.up):

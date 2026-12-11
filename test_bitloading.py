@@ -1,7 +1,8 @@
 from math import log10
 import unittest
 
-from bitloading import UNITY, Entry, allocate, capacity, decode, encode, fit, margin_for, tone_bits
+from bitloading import (UNITY, Entry, allocate, capacity, decode, encode, fine_gain_capacity,
+                        fine_gain_loading, fine_gain_margin, fit, margin_for, tone_bits)
 
 
 class BitLoadingTests(unittest.TestCase):
@@ -58,3 +59,53 @@ class RateFittingTests(unittest.TestCase):
     def test_margin_for_target(self):
         self.assertEqual(margin_for(self.SNR, capacity(self.SNR, margin_db=9)), 9.0)
         self.assertIsNone(margin_for(self.SNR, capacity(self.SNR, margin_db=0) + 1))
+
+
+class FineGainTests(unittest.TestCase):
+    """Annex A fine gains: power moves between tones within -14.5..+2.5 dB."""
+
+    def test_flat_tones_gain_the_rounding(self):
+        # Ten tones each worth 4.6 bits at nominal power: fixed gains carry
+        # 4 each (40). Five tones at 5 bits take 5 x 31/23.25 and five at 4
+        # take 5 x 15/23.25, 9.89 tone-powers of the 10 available: 45 bits.
+        snr = {k: 10 * log10(2 ** 4.6 - 1) + 15.8 for k in range(10, 20)}
+        self.assertEqual(capacity(snr), 40)
+        table = fine_gain_loading(snr, margin_db=6.0, gap_db=9.8)
+        self.assertEqual(sorted(b for b, _ in table.values()), [4] * 5 + [5] * 5)
+        power = sum(10 ** (g / 10) for b, g in table.values() if b)
+        self.assertLessEqual(power, 10.0)
+        self.assertAlmostEqual(power, 5 * (31 + 15) / (2 ** 4.6 - 1), places=6)
+
+    def test_gain_ceiling_and_floor(self):
+        # Tone 1 needs +3 dB for two bits, past the +2.5 dB ceiling, even
+        # with tone 2's spare power; tone 2 holds 2 bits at the -14.5 dB floor.
+        need_2 = 9.8 + 6.0 + 10 * log10(3)
+        table = fine_gain_loading({1: need_2 - 3.0, 2: need_2 + 40}, margin_db=6.0, gap_db=9.8,
+                                  max_bits=2)
+        self.assertEqual(table[1], (0, None))
+        self.assertEqual(table[2][0], 2)
+        self.assertAlmostEqual(table[2][1], -14.5)
+
+    def test_never_below_fixed_gains_and_within_limits(self):
+        import random
+        rng = random.Random(4)
+        for _ in range(20):
+            snr = {k: rng.uniform(10, 55) for k in range(6, 32)}
+            for margin in (0.0, 6.0):
+                table = fine_gain_loading(snr, margin_db=margin)
+                self.assertGreaterEqual(fine_gain_capacity(snr, margin_db=margin),
+                                        capacity(snr, margin_db=margin))
+                gains = [g for b, g in table.values() if b]
+                self.assertTrue(all(-14.5 - 1e-9 <= g <= 2.5 + 1e-9 for g in gains))
+                self.assertLessEqual(sum(10 ** (g / 10) for g in gains), len(snr) + 1e-9)
+                self.assertLessEqual(sum(10 ** (g / 10) for g in gains),
+                                     len(gains) * 10 ** 0.07 + 1e-9)
+
+    def test_margin_bisection(self):
+        snr = {k: 30.0 + k for k in range(6, 32)}
+        need = fine_gain_capacity(snr, margin_db=7.3)
+        m = fine_gain_margin(snr, need)
+        self.assertGreaterEqual(m, 7.3)
+        self.assertGreaterEqual(fine_gain_capacity(snr, margin_db=m), need)
+        self.assertLess(fine_gain_capacity(snr, margin_db=m + 0.1), need)
+        self.assertIsNone(fine_gain_margin(snr, fine_gain_capacity(snr, margin_db=0) + 1))

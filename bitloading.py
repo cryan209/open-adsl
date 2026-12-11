@@ -1,5 +1,6 @@
 """G.992.1 Annex A B&G payloads and a simple offline SNR-gap allocator."""
 from dataclasses import dataclass
+import heapq
 from math import erfc, exp, floor, isfinite, lgamma, log, log1p, log10, log2, sqrt
 
 # Indexed by transmitter of the message, not direction of the payload data.
@@ -202,6 +203,82 @@ def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=GAP_DB, max_bits=1
     for k, b in bits.items():
         rows[k - 1] = Entry(b, UNITY if b or k in keep else 0)
     return tuple(rows)
+
+
+FINE_GAIN_DB = (-14.5, 2.5)   # 7.10, 8.10: gi is 0 or about 0.19 to 1.33.
+LOADED_POWER_DB = 0.7         # A.1.2.3, A.2.4.3 a): loaded tones' aggregate over nominal.
+
+
+def fine_gain_loading(snr_db, *, margin_db=6.0, gap_db=GAP_DB, max_bits=15, min_bits=2,
+                      budget=None):
+    """{tone: (bits, gain dB)} using the fine gains a B&G table may carry.
+
+    `allocate` holds every tone at the MEDLEY level and rounds its bits
+    down. A transmitter may instead move power between tones (Annex A:
+    "finely adjust ... in order to equalize expected error rates"), within
+    gi of -14.5 to +2.5 dB per loaded tone, loaded tones' aggregate at most
+    0.7 dB over nominal, and the band's aggregate at most `budget` tones at
+    nominal (default: every tone in snr_db, which upstream is the 12.5 dBm
+    of A.2.4.3). Bits go one at a time to the tone that needs the least
+    added power for its next bit (Levin-Campello), so each tone lands as
+    near a bit threshold as the budget allows. A tone needing less than
+    -14.5 dB still transmits at -14.5 dB.
+    """
+    lo, hi = (10 ** (g / 10) for g in FINE_GAIN_DB)
+    budget = len(snr_db) if budget is None else budget
+    scale = {k: 10 ** ((gap_db + margin_db - s) / 10) for k, s in snr_db.items()
+             if s is not None and isfinite(s)}
+    bits = dict.fromkeys(scale, 0)
+
+    def power(k, b):
+        return 0.0 if b == 0 else max(lo, (2 ** b - 1) * scale[k])
+
+    def push(k):
+        b = bits[k]
+        nb = min_bits if b == 0 else b + 1
+        if nb <= max_bits and (2 ** nb - 1) * scale[k] <= hi:
+            cost = power(k, nb) - power(k, b)
+            heapq.heappush(heap, (cost / (nb - b), k, nb, cost))
+
+    heap = []
+    for k in bits:
+        push(k)
+    used = loaded = 0
+    while heap:
+        # A tone's next bit never costs less than its last, so a step that
+        # does not fit retires the tone.
+        _, k, nb, cost = heapq.heappop(heap)
+        n = loaded + (bits[k] == 0)
+        if used + cost > min(budget, n * 10 ** (LOADED_POWER_DB / 10)) + 1e-12:
+            continue
+        loaded, used, bits[k] = n, used + cost, nb
+        push(k)
+    return {k: (b, 10 * log10(power(k, b)) if b else None) for k, b in bits.items()}
+
+
+def fine_gain_capacity(snr_db, trellis=False, **options):
+    """Data bits per symbol `fine_gain_loading` carries, less trellis overhead."""
+    table = fine_gain_loading(snr_db, **options)
+    total = sum(b for b, _ in table.values())
+    loaded = sum(1 for b, _ in table.values() if b)
+    return max(0, total - (trellis_overhead(loaded) if trellis else 0))
+
+
+def fine_gain_margin(snr_db, target_bits, *, step_db=0.1, ceiling_db=31.0, trellis=False,
+                     **options):
+    """Largest margin, to step_db, at which fine gains carry target_bits
+    (capacity never rises with margin, so bisect)."""
+    def fits(m):
+        return fine_gain_capacity(snr_db, trellis, margin_db=m, **options) >= target_bits
+    if not fits(0.0):
+        return None
+    lo, hi = 0, int(round(ceiling_db / step_db))
+    if fits(hi * step_db):
+        return round(hi * step_db, 6)
+    while hi - lo > 1:
+        mid = (lo + hi) // 2
+        lo, hi = (mid, hi) if fits(mid * step_db) else (lo, mid)
+    return round(lo * step_db, 6)
 
 
 if __name__ == "__main__":

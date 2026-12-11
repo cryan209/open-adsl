@@ -395,6 +395,8 @@ def adsl_band_loading(end, splitter, f):
 
 def capacitance_25hz(splitter):
     """E.2.3.3.1: tip-to-ring capacitance at the line port, other ports open."""
+    if getattr(splitter, "measured", False):
+        return splitter.capacitance()           # An LCR meter reading.
     w = 2 * math.pi * 25
     z = input_impedance(splitter.lpf(25), math.inf)
     return -1 / (w * z.imag)
@@ -411,6 +413,8 @@ def splitter_balance_db(end, splitter, f):
     """Longitudinal balance at the line port, POTS/PSTN port terminated in a
     balanced ZTr/ZTc, xDSL port shorted behind blocking capacitors (CO) or
     open (R) as Figures E.10/E.11 set up."""
+    if getattr(splitter, "measured", False):
+        return splitter.balance_db(f)
     zt = ZTC if end == "CO" else ZTR
 
     def attach(net, tip, ring, freq):
@@ -539,12 +543,16 @@ def e1_checks(splitter, atu, impedances=("Zcomplex(1)",)):
             out.append((f"E.1.4 distortion {name}", min(d), -1.0, None))
             out.append((f"E.1.4 distortion {name}", max(d), None, 1.0))
     out.append(("E.1.5 DC resistance", splitter.dc_resistance(), None, 50.0))
-    out.append(("E.1.5 isolation branch-earth (MΩ)", math.inf, 10.0, None))
+    measured = getattr(splitter, "measured", False)
+    earth = splitter.isolation_earth_mohm if measured else math.inf   # Model: no path to earth.
+    if earth is not None:
+        out.append(("E.1.5 isolation branch-earth (MΩ)", earth, 10.0, None))
     out.append(("E.1.5 isolation branch-branch (MΩ)", atu.dc_resistance() / 1e6, 1.0, None))
     for f, limit in ((15, 40), (50, 46), (600, 52), (3400, 52)):
         def attach(net, tip, ring, freq):
             splitter.attach(net, tip, ring, freq, pots_load=600.0, atu=atu)
-        out.append((f"E.1.8 LCL {f} Hz", longitudinal_balance_db(attach, f), float(limit), None))
+        lcl = splitter.lcl_db(f) if measured else longitudinal_balance_db(attach, f)
+        out.append((f"E.1.8 LCL {f} Hz", lcl, float(limit), None))
     for f in (12000, 16000):
         out.append((f"E.1.9 pulse metering {f} Hz",
                     e1_insertion_loss(splitter, atu, lambda _: 200.0, f), None, 3.0))
@@ -591,6 +599,10 @@ def a4_checks(atu, kind, splitter=None):
     xs = [-atu.impedance(f).imag for f in range(4000, 199, -100)]
     out.append(("A.4.2.1 |Im Z| rises monotonically below 4 kHz (worst step, Ω)",
                 min(b - a for a, b in zip(xs, xs[1:])), 0.0, None))
+    if getattr(atu, "measured", False):     # Balance as the test set read it.
+        out += [(f"A.4.3.1 balance {f / 1000:g} kHz", atu.balance_db(f), 40.0, None)
+                for f in A4_BALANCE_HZ]
+        return out
     worst = mismatched(atu)
     zt = ZTC if kind.startswith("ATU-C") else ZTR
     for f in A4_BALANCE_HZ:

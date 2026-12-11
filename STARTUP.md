@@ -196,7 +196,7 @@ Bench choices and limits:
 ## SHOWTIME data path
 
 After C-SEGUE3 and R-SEGUE5 each transmitter sends superframes: data frames
-0 to 67, then a synchronization symbol (§7.4.1.1). Every bearer channel
+0 to 67, then a synchronization symbol (§7.4.1.1). By default every bearer channel
 with bytes in the selected option carries its own numbered ATM cell
 stream, in the fast buffer, the interleaved buffer or both (dual latency).
 The interleaved buffer may span S = 1, 2, 4, 8 or 16 symbols per RS
@@ -216,14 +216,16 @@ codeword, or use S = 1/2 downstream. Each step is in `gdmt_data.py` unless noted
 | Tone ordering | §7.7 | Fast bytes, then interleaved bytes, go LSB first to tones sorted by bit count, then by tone index. |
 | Trellis code | §7.8.1-7.8.3 | `trellis.py`: Wei's 16-state 4-D code over pairs of ordered tones. A leading (0, y) pair is used when an odd number of tones is loaded, and the last two pairs return the encoder to state 0. The receiver is a 16-state Viterbi decoder. |
 | Constellation | §§7.8.4, 7.9 | Even b, b = 3 (Figure 7-19), odd b > 3 (Table 7-12). Points are scaled to the MEDLEY 4-QAM power and by g_i. |
-| ATM TC | §7.2.3 | `atm.py`: HEC with the 0x55 coset, idle cells, x^43+1 payload scrambling, and HUNT/PRESYNC/SYNC delineation (ALPHA 7, DELTA 6). |
+| ATM TC | §§7.2.3–7.2.4 | `atm.py`: HEC with the 0x55 coset, idle cells, x^43+1 payload scrambling, and HUNT/PRESYNC/SYNC delineation (ALPHA 7, DELTA 6). The ATU-C searches bit by bit in framing mode 0. All other receivers search by byte. A bad HEC drops the cell without correction. |
 
 The downstream pilot (tone 64) keeps the fixed (+1, +1) point. The sync
 symbol is the REVERB pattern without gain scaling (§7.10). Receivers
 reuse the training FEQ, check `Profile.showtime_superframes` superframes
 (default 3) and report the counts in `Result.downstream` and
-`Result.upstream`. The test cells carry a sequence number, so lost,
-repeated and damaged cells are counted as well as RS, CRC and HEC errors.
+`Result.upstream`. The receiver checks numbered cells as they arrive.
+It counts sequence discontinuities (including a missing initial run) and
+payload mismatches separately from RS, CRC and HEC errors. A gap counts
+once regardless of its length. With no later cell, trailing loss is unknown.
 
 Figure 7-14's wiring did not survive the text extraction. The bench uses
 T0 = S1 ⊕ S3 ⊕ u1, T1 = S2 ⊕ u2, T2 = S0, T3 = S1 with u0 = S0. A search
@@ -233,6 +235,41 @@ reproduces both columns of the Figure 7-16 trellis diagram, given the
 S2 → S1 → S3 → S0 delay chain drawn in Figure 7-14. On the same
 constellations the Viterbi decoder gains about 5 dB over symbol-by-symbol
 decisions. The bench credits 3 dB when loading bits.
+
+### Sending binary packets over ATM
+
+The optional `aal5.py` layer uses the [AAL5 CPCS format](https://www.rfc-editor.org/rfc/rfc2684#section-4).
+Each packet occupies one or more 48-byte cell payloads. The final cell
+carries the end marker in PTI. The receiver checks the length, CPI and
+CRC-32 before delivering a packet. No PPP, LLC or IP header is added.
+
+```sh
+python3 gdmt_init.py --aal5-down README.md --aal5-down atm.py --aal5-up aal5.py --superframes 6
+```
+
+Each file is one packet of 1–65535 bytes. The first active bearer (fast
+before interleaved) carries the packets on VPI/VCI 0/35 downstream or
+0/36 upstream, followed by idle cells. Other bearers keep sending numbered
+cells. The command compares delivered packets in order with the inputs and
+exits with status 1 on incomplete or invalid delivery. Increase
+`--superframes` to allow for idle lead-in, line rate and interleaving.
+After a restart the bench replays the inputs from the beginning and
+verifies the final session.
+
+In Python, pass a tuple of byte strings for each selected direction.
+An empty tuple sends idle cells. The default `None` selects numbered cells.
+
+```python
+from gdmt_init import Profile, initialize
+
+packets = (bytes(range(256)), b"second packet")
+result = initialize(profile=Profile(aal5_down=packets))
+assert result.link_up and result.downstream["aal5_packets"] == packets
+```
+
+`aal5_errors` counts rejected PDUs and `aal5_partial` flags unfinished
+reassembly. A wholly missing packet leaves no trailer to check, so compare
+the returned packets even when both diagnostics are clear.
 
 ## STM transport
 
@@ -449,10 +486,25 @@ python3 annex_fg.py
 
 That prints the analysis. Every Category I case and every Annex G case
 passes, and so do Category II T#7, T#9, T#13 and Mid-C. Category II
-C#4, C#6 and C#8 fall 1–3.5 dB short upstream. 640 kbit/s does not fit
-under 10 overlapped ADSL NEXT disturbers plus HDSL or DSL NEXT.
-Category II is optional (F.1), so the bench qualifies as a Category I ATU
-and does not claim Category II.
+C#4, C#6 and C#8 do not reach 640 kbit/s upstream at 6 dB margin under
+10 overlapped ADSL NEXT disturbers plus HDSL or DSL NEXT. The bench's
+loader holds every tone at the MEDLEY level and rounds bits down. With it,
+the upstream margins are 2, 1 and 3.5 dB, which is 2.5–5 dB short.
+
+The "fine gains" column is the most a transmitter can do with the same
+code. `bitloading.fine_gain_loading` moves power between tones as the
+B&G table allows: gi from −14.5 to +2.5 dB (7.10, 8.10), loaded tones
+at most 0.7 dB over nominal, and the 12.5 dBm upstream aggregate
+(A.2.4.3). It loads bit by bit, choosing the least added power
+(Levin-Campello). That adds about 1.5–2.5 dB on the Annex F cases. C#4,
+C#6 and C#8 still reach only 3.7, 2.9 and 5.0 dB upstream, 1–3.1 dB short. The
+test setup itself is not in question: the note to Table F.2 requires
+full-overhead framing, and G.996.1 7.4 defines the ADSL downstream
+disturber over all subcarriers, so its NEXT covers the upstream band.
+The rest is coding. The Shannon bound at 6 dB margin is 209–226 bits per
+symbol against 200 needed, and the RS plus trellis credit already leaves
+only a 2.1 dB gap. Category II is optional (F.1), so the bench qualifies
+as a Category I ATU and does not claim Category II.
 
 `annex_fg.run(case)` trains the bench itself on the case. The link
 applies a flat gain plus per-tone noise variances referred through
@@ -536,3 +588,50 @@ remote and E.1 builds pass, but only 40 % of CO builds. The CO limits on
 long-loop insertion loss and long-loop gain pull against each other.
 These show that the limits can be met by a circuit. They are reference
 models, not measured hardware.
+
+### Checking built hardware
+
+`measured.py` runs the same checks on a built splitter or line interface,
+from measurements in place of the circuit model. A software bench cannot
+take those measurements. This only makes the measurement the last step.
+
+| Input | Instrument | Covers |
+| --- | --- | --- |
+| Splitter low-pass path, `.s2p`: port 1 the line port, port 2 the POTS, PSTN or TELE port, xDSL port open | Network analyser with balanced (100 Ω differential) ports or baluns, 150 Hz to 1.2 MHz, about 10 Hz steps below 4.1 kHz | E.2.3.1.2–E.2.3.1.5 on every loop, E.2.4.1–E.2.4.2; E.1.2–E.1.4, E.1.9 |
+| ATU-x interface, `.s1p` at the U interface | Same, 150 Hz to 1.2 MHz | A.4.2.1 |
+| DC resistance, capacitance at 25 Hz, capacitance to ground, insulation | Meter, LCR meter, insulation tester | A.4.1, E.1.5, E.2.2, E.2.3.3 |
+| Longitudinal balance, {Hz: dB} | Balance test set wired as Figure A.4, E.10 or E.11 | A.4.3.1, E.1.8, E.2.3.2.1 |
+
+The voiceband and ADSL-band checks chain the measured low-pass path with
+the G.996.1 loops and the reference ZHP of Figure E.4, as the model checks
+do. So one sweep covers every loop of Tables E.1–E.4. The ZHP is a
+reference load, not the device under test. A CO splitter with blocking
+capacitors on its xDSL port gives their value as `blocking_nf`. Readings
+are interpolated between sweep points and never extrapolated: a sweep that
+misses a check's frequency raises an error naming it.
+
+```sh
+python3 measured.py remote-splitter.json
+```
+
+The command exits with 0 when all checks pass, 1 when any check fails,
+and 2 for input errors such as missing readings or a sweep that ends too
+early. Supply finite meter readings and unique positive frequencies in
+the balance and LCL tables.
+
+The manifest names the check and the files (see `measured.load`):
+
+```json
+{"check": "E.2", "end": "R", "lpf": "remote-lpf.s2p",
+ "dc_resistance_ohm": 9.4, "capacitance_nf": 104, "capacitance_to_ground_nf": 0.3,
+ "balance_db": {"200": 71, "500": 70, "1000": 68, "2000": 63, "3000": 60}}
+```
+
+The tests write each reference design's response as a Touchstone file,
+read it back as a measurement, and get the model's result on all 503 E.2
+checks to within 0.05 dB and 0.01 µs. A splitter with ten times the
+winding resistance, or an interface with the wrong blocking capacitor,
+fails the same checks measured as modelled. Still not covered:
+E.2.3.1.6 intermodulation (a 4-tone generator and analyser),
+E.2.3.2.2 (1-port balance with a line card), E.1.6–E.1.7 and the A.4.1
+voltage ratings (component ratings).

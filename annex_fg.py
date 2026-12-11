@@ -239,13 +239,21 @@ class Assessment:
     have: dict = field(default_factory=dict)       # Data bits the SNR carries at the margin.
     margin: dict = field(default_factory=dict)     # Largest margin carrying the option.
     rs_gain: dict = field(default_factory=dict)    # RS coding gain credited (dB).
+    # Largest margin with the fine gains G.992.1 allows (bitloading.fine_gain_loading):
+    # the most a transmitter can do with this code and power budget.
+    fine_margin: dict = field(default_factory=dict)
 
     @property
     def ok(self):
         return all(self.have[d] >= self.need[d] for d in ("down", "up"))
 
 
-def assess(case, snr=None):
+# Aggregate transmit power limits as tones at the nominal (cut back) PSD:
+# 20.4 dBm is -3.65 dBm on 255 tones (A.1.2.3), 12.5 dBm is -1.65 dBm on 26 (A.2.4.3).
+AGGREGATE_TONES = {"down": 255, "up": 26}
+
+
+def assess(case, snr=None, fine=True):
     snr = snr or expected_snr(case)
     option = rate_option(case, snr)
     a = Assessment(case, option, snr["n_pcb"])
@@ -258,16 +266,22 @@ def assess(case, snr=None):
         a.have[direction] = bitloading.data_capacity(snr[direction], margin_db=case.margin_db,
                                                      **code)
         a.margin[direction] = bitloading.margin_for(snr[direction], need, **code)
+        if not fine:
+            continue
+        a.fine_margin[direction] = bitloading.fine_gain_margin(
+            snr[direction], need, budget=AGGREGATE_TONES[direction], **code)
     return a
 
 
 def report(assessments):
     lines = [f"{'case':40s} {'nPCB':>4s} {'down need/have':>15s} {'up need/have':>13s}"
-             f" {'margin dn/up':>13s} {'RS dB':>9s}  result"]
+             f" {'margin dn/up':>13s} {'fine gains':>11s} {'RS dB':>9s}  result"]
     for a in assessments:
         m = "/".join("-" if a.margin[d] is None else f"{a.margin[d]:g}" for d in ("down", "up"))
+        fm = "/".join("-" if a.fine_margin.get(d) is None else f"{a.fine_margin[d]:.1f}"
+                      for d in ("down", "up"))
         lines.append(f"{a.case.name:40s} {a.n_pcb:4d} {a.need['down']:7d}/{a.have['down']:<7d}"
-                     f" {a.need['up']:6d}/{a.have['up']:<6d} {m:>13s} "
+                     f" {a.need['up']:6d}/{a.have['up']:<6d} {m:>13s} {fm:>11s} "
                      f"{a.rs_gain['down']:4.1f}/{a.rs_gain['up']:<4.1f}  "
                      f"{'pass' if a.ok else 'FAIL'}")
     return "\n".join(lines)
