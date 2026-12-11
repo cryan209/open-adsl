@@ -1,4 +1,5 @@
 import math
+import os
 import random
 import unittest
 
@@ -348,6 +349,37 @@ class TransmitSpectrumTests(unittest.TestCase):
 
 
 class LineFaultTests(unittest.TestCase):
+    def test_short_outage_recovers_without_leaving_showtime(self):
+        """Under LOS the receiver decodes nothing; once the signal returns the
+        defects clear and cells delineate again (9.3.1.3, Annex D)."""
+        result = initialize(noise=0.005, profile=Profile(showtime_superframes=45,
+                                                         outage=(("down", 2, 20),)))
+        r = result.oam["R"]
+        self.assertEqual(result.showtime_exit, {})
+        self.assertGreater(r["near"].get("los", 0), 0)
+        self.assertFalse(any(r["defects"].values()), r["defects"])
+        self.assertEqual(result.downstream["cell_state"], "SYNC")
+        self.assertEqual(r["pm"]["UAS-L"], 0)
+        self.assertFalse(r["pm"]["failures"]["LOS"])           # Under 2.5 s.
+
+    @unittest.skipUnless(os.environ.get("OPEN_ADSL_LONG_TESTS"), "about 100 s; set OPEN_ADSL_LONG_TESTS=1")
+    def test_persistent_los_leaves_showtime(self):
+        """Annex D: 2.5 s of LOS failure (itself 2.5 s of LOS) with LOS still
+        present ends SHOWTIME at both ends, and the line is unavailable from
+        the start of the SES run (G.997.1 7.2.1.1.5)."""
+        result = initialize(noise=0.005, profile=Profile(
+            showtime_superframes=400, outage=(("down", 2, 400), ("up", 2, 400))))
+        self.assertEqual({s: e[1:] for s, e in result.showtime_exit.items()},
+                         {"C": ("C-SILENT1", "persistent LOS"),
+                          "R": ("R-SILENT0", "persistent LOS")})
+        for side in "CR":
+            pm = result.oam[side]["pm"]
+            self.assertAlmostEqual(pm["seconds"], 5.15, delta=0.2)
+            self.assertEqual((pm["SES-L"], pm["ES-L"]), (0, 0))
+            self.assertEqual(pm["UAS-L"], pm["UAS-LFE"])
+            self.assertGreaterEqual(pm["UAS-L"], 5)
+            self.assertTrue(pm["failures"]["LOS"])
+
     def test_dying_gasp_then_loss_of_signal(self):
         result = initialize(noise=0.005, profile=Profile(showtime_superframes=16,
                                                          r_power_loss=7))

@@ -326,6 +326,27 @@ as if it closed then, since short bench runs last well under a second.
 Far-end LPR ends after at least 0.5 s (30 superframes) with no qualifying dying gasp and no
 near-end LOS (G.992.1 §9.3.4.2).
 
+### ATU states (Annex D)
+
+`lifecycle.Atu` holds the ATU-C and ATU-R states of Figures D.1 and D.2.
+That covers self test, unit fail, idle and silent states, and init/train
+with Table D.1's Train_Try_Counter. The optional Resync and Retrain
+states are off unless enabled.
+
+On the link, each receiver checks `performance.Monitor.persistent()` at
+the end of every superframe. Persistent LOS (D.2.3) or LOF (D.2.2) is
+2.5 s of failure with the defect still present, so about 5 s after the
+signal goes. The receiver then stops, the line becomes unavailable from
+the start of its SES run (G.997.1 7.2.1.1.5), and the ATU goes to
+C-SILENT1 or R-SILENT0 (10.1.4). Its transmitter falls quiet, and
+`Result.showtime_exit` records the time, state and reason.
+
+While LOS is present the receiver measures power on one symbol per
+superframe and hands the deframer empty frames. Nothing decodes under
+LOS, so this keeps the frame count without demodulating noise. The
+5-second scenario takes about two minutes, so it runs only with
+`OPEN_ADSL_LONG_TESTS=1`.
+
 Bench faults for these tests come from `Profile`: `interference` adds a
 tone at one bin, `outage` blanks the far signal, `r_power_loss` stops the
 ATU-R transmitter, and `eoc_script` drives the ATU-C. Superframe counters

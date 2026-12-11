@@ -551,6 +551,7 @@ class Endpoint:
         self.rx_time = 0
         self.training_rate = 0.0
         self.final = self.reason = None
+        self.showtime_exit = None
         self.done = False
         self.cp_tx = False
         self.far_segue1 = None
@@ -558,6 +559,13 @@ class Endpoint:
 
     def log(self, time, text):
         self.trace.append((time, text))
+
+    def leave_showtime(self, reason):
+        """Annex D: SHOWTIME to C-SILENT1 / R-SILENT0 (10.1.4) to re-initialize.
+        The transmitter goes quiet at its next superframe."""
+        silent = "C-SILENT1" if self.side == "C" else "R-SILENT0"
+        self.showtime_exit = (self.rx_pos, silent, reason)
+        self.log(self.rx_pos, f"{silent}: {reason}")
 
     def reset(self, reason):
         if self.final is None:
@@ -637,6 +645,9 @@ class Endpoint:
             sources.append([name, count, atm.CellSource(lead_in=8), 0, vci + 2 * n])
         frame = 0
         while True:
+            if self.showtime_exit:
+                yield QUIET_CP, None
+                continue
             table = m.tx_superframe_start()
             if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
                 m.lose_power()
@@ -708,8 +719,22 @@ class Endpoint:
             table = m.rx_superframe_start()
             loaded = [k for k, e in enumerate(table, 1) if e.bits]
             bins = loaded + ([pilot] if pilot else [])
-            for _ in range(gdmt_data.FRAMES):
-                symbol = yield read_symbol()
+            # Under LOS nothing decodes. Measure power on one symbol per
+            # superframe and give the deframer empty frames: the frame count
+            # stays right without demodulating noise.
+            blind = m.defects["los"]
+            frame_bytes = table_data_bits(table, coded) // 8
+            for frame in range(gdmt_data.FRAMES):
+                if blind and frame and sampler is None:
+                    yield ("skip", SYMBOL)          # Unobserved: no noise drawn.
+                else:
+                    symbol = yield read_symbol()
+                if blind:
+                    if frame == 0:
+                        m.observe_power(equalizer.equalize(symbol, bins), loaded, pilot)
+                    for report in deframer.push(bytes(frame_bytes)):
+                        m.receive_report(report)
+                    continue
                 points = equalizer.equalize(symbol, bins)
                 if timing and pilot:
                     reference = {pilot: complex(1, 1) * table[pilot - 1].gain / 512}
@@ -735,6 +760,13 @@ class Endpoint:
             if timing and score > 0.5:
                 timing.observe(equalizer.equalize(symbol, expected), expected)
             m.sync_symbol(score)
+            persistent = m.monitor.persistent()
+            if persistent:
+                # Annex D (D.2.2, D.2.3): persistent LOS or LOF ends SHOWTIME.
+                m.monitor.stop_showtime()
+                self.leave_showtime(f"persistent {persistent}")
+                superframes = n + 1
+                break
         damaged = gaps = 0
         cells = m.cells
         for delineator in cells.values():
@@ -1476,6 +1508,7 @@ class Result:
     transmit: dict = None      # SHOWTIME transmit PSD and clipping checks (psd.py).
     training_clock: dict = None # G.dmt REVERB estimates in ppm, by receiving endpoint.
     ghs_clock: dict = None      # G.hs estimates in ppm, by receiving endpoint.
+    showtime_exit: dict = None # Annex D (time, state, reason) of leaving SHOWTIME, by side.
 
     @property
     def showtime(self):
@@ -1590,6 +1623,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         result.downstream = getattr(r, "data", None)
         result.upstream = getattr(c, "data", None)
         result.oam = {e.side: e._maintenance.report() for e in (c, r) if e._maintenance}
+        result.showtime_exit = {e.side: e.showtime_exit for e in (c, r) if e.showtime_exit}
         result.transmit = {e.side: e.tx_monitor.report() for e in (c, r)
                            if getattr(e, "tx_monitor", None)}
     return result
@@ -1750,6 +1784,9 @@ def main():
         failed = [k for k, v in pm["failures"].items() if v]
         print(f"{name} G.997.1 over {pm['seconds']:.3f} s: {counters}, "
               f"active failures {failed or 'none'}")
+        if side in (result.showtime_exit or {}):
+            _, state, reason = result.showtime_exit[side]
+            print(f"{name} left SHOWTIME for {state}: {reason} (Annex D)")
         print(f"{name} channel counters {pm['channel']}"
               + (f", ATM counters {pm['atm']}" if "atm" in pm else ""))
         if report.get("ntr") is not None:

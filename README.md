@@ -10,6 +10,7 @@ The bench uses Python 3 and the standard library.
 
 ```sh
 python3 -m unittest -v
+OPEN_ADSL_LONG_TESTS=1 python3 -m unittest test_gdmt_init.LineFaultTests
 python3 ghs_startup.py
 python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
 python3 gdmt_training.py --gain=-0.27 --noise 0.05
