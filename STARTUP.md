@@ -281,7 +281,7 @@ study. `performance.Monitor` takes each received superframe's primitives
 
 | Item | G.997.1 | Bench |
 | --- | --- | --- |
-| Line failures | 7.1.1 | LOS and LOF (SEF) declared after 2.5 s of contiguous defect and cleared after 10 s. LOF yields to LOS. Far end: LOS-FE, LOF-FE (RDI), and LPR-FE, which is a dying gasp followed by 2.5 s of near-end LOS. |
+| Line failures | 7.1.1 | LOS, LOF (SEF) and LPR are declared after 2.5 s of contiguous defects or primitives and cleared after 10 s. LOF yields to LOS. Far end: LOS-FE, LOF-FE (RDI), and LPR-FE, which is a dying gasp followed by 2.5 s of near-end LOS. |
 | ATM failures | 7.1.4 | NCD and LCD, and far-end NCD-FE and LCD-FE from the NCD indicators. Far-end FNCD lasts until the first NCD coded 1. Later zeros are FOCD, and four of them with no RDI are FLCD (G.992.1 §§9.3.3.2, 9.3.3.4). |
 | Line counters | 7.2.1 | FECS, ES (any CRC, LOS, SEF or LPR), SES (18 or more CRC anomalies, or any LOS, SEF or LPR), LOSS and UAS, near-end and far-end (from FEBE, FECC, LOS and RDI indicators and far-end LPR). |
 | Unavailable time | 7.2.1.1.5 | Starts at the onset of 10 contiguous SES and ends at the onset of 10 contiguous non-SES seconds. Pending seconds are held and then committed or dropped, so the inhibition is retroactive. |
@@ -290,7 +290,7 @@ study. `performance.Monitor` takes each received superframe's primitives
 `Result.oam[side]["pm"]` reads the counters with the open second counted
 as if it closed then, since short bench runs last well under a second.
 `gdmt_init.py` prints the line, channel and ATM counters for each end.
-Far-end LPR ends after 0.5 s (29 superframes) with no dying gasp and no
+Far-end LPR ends after at least 0.5 s (30 superframes) with no qualifying dying gasp and no
 near-end LOS (G.992.1 §9.3.4.2).
 
 Bench faults for these tests come from `Profile`: `interference` adds a

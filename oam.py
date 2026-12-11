@@ -210,7 +210,7 @@ class EocMaster:
         self.autonomous_tx = deque()
         self.window = deque(maxlen=6)     # Last six upstream EOC slots (12 bytes).
         self.gasps = 0
-        self.lpr = False
+        self.lpr_indications = 0
         self.pausing = 0
         self._proc = self._run(list(script))
         self._advance(None)
@@ -218,6 +218,10 @@ class EocMaster:
     @property
     def finished(self):
         return self._proc is None
+
+    @property
+    def lpr(self):
+        return self.lpr_indications > 0
 
     def next(self):
         """Message for the next downstream EOC slot, or None."""
@@ -242,7 +246,7 @@ class EocMaster:
         if gasp:
             self.gasps += 1
             if sum(self.window) >= 4:
-                self.lpr = True              # Far-end LPR (9.2.5.4).
+                self.lpr_indications += 1    # Far-end LPR (9.2.5.4).
         if m is None or gasp:
             return
         if not m.protocol:

@@ -4,7 +4,7 @@ G.992.1 §9.4 hands failures and performance parameters to G.997.1. This
 module implements the parts that apply to a G.992.1 line, from the
 primitives of G.992.1 §9.3 reported once per received superframe:
 
-- Line failures (G.997.1 7.1.1): LOS, LOF and far-end LOS-FE, LOF-FE,
+- Line failures (G.997.1 7.1.1): LOS, LOF, LPR and far-end LOS-FE, LOF-FE,
   LPR-FE, declared after 2.5 s and cleared after 10 s.
 - ATM data path failures (7.1.4): NCD, LCD and far-end NCD-FE, LCD-FE.
 - Line counters (7.2.1): FECS-L, ES-L, SES-L, LOSS-L, UAS-L and the far-end
@@ -149,7 +149,7 @@ class Monitor:
         self.near = _Availability("UAS-L")
         self.far = _Availability("UAS-LFE")
         self.failures = {name: Failure() for name in (
-            "LOS", "LOF", "LOS-FE", "LOF-FE", "LPR-FE")}
+            "LOS", "LOF", "LPR", "LOS-FE", "LOF-FE", "LPR-FE")}
         if atm:
             for name in ("NCD", "LCD", "NCD-FE", "LCD-FE"):
                 self.failures[name] = Failure()
@@ -175,17 +175,18 @@ class Monitor:
             s.channel[key] = s.channel.get(key, 0) + value
         for key, value in (atm or {}).items():
             s.atm[key] = s.atm.get(key, 0) + value
-        self._failures(los, sef, los_fe, rdi, lpr_fe, ncd, lcd, ncd_fe, lcd_fe)
+        self._failures(los, sef, lpr, los_fe, rdi, lpr_fe, ncd, lcd, ncd_fe, lcd_fe)
         self._elapsed_ms += SUPERFRAME_MS
         if self._elapsed_ms >= (self.seconds + 1) * 1000:
             self._close()
 
-    def _failures(self, los, sef, los_fe, rdi, lpr_fe, ncd, lcd, ncd_fe, lcd_fe):
+    def _failures(self, los, sef, lpr, los_fe, rdi, lpr_fe, ncd, lcd, ncd_fe, lcd_fe):
         f, dt = self.failures, SUPERFRAME_S
         # LOS: 2.5 s of LOS, or LOS present when LOF's criteria are met.
         f["LOS"].update(los, dt, declare=los and f["LOF"].present_s + dt >= DECLARE_S)
         # LOF: 2.5 s of SEF, except under LOS; cleared when LOS is declared.
         f["LOF"].update(sef and not (los or f["LOS"].active), dt, clear=f["LOS"].active)
+        f["LPR"].update(lpr, dt)
         f["LOS-FE"].update(los_fe, dt,
                            declare=los_fe and f["LOF-FE"].present_s + dt >= DECLARE_S)
         f["LOF-FE"].update(rdi and not (los_fe or f["LOS-FE"].active), dt,

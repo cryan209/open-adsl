@@ -26,7 +26,7 @@ SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
 SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
 TEST_WINDOW = 58        # Superframes in 1 s, the ATN averaging period (9.5.1).
 NTR_CYCLES = 69 * 544   # 2.208 MHz cycles per superframe (17 ms).
-LPR_HOLD = 29           # Superframes in 0.5 s: far-end LPR termination (9.3.4.2).
+LPR_HOLD = math.ceil(500 / performance.SUPERFRAME_MS)  # Far-end LPR termination (9.3.4.2).
 
 
 class Maintenance(gdmt_data.Overhead):
@@ -55,9 +55,9 @@ class Maintenance(gdmt_data.Overhead):
         self._far_ncd = {"i": {"fncd": True, "zeros": 0, "ones": 0},
                          "f": {"fncd": True, "zeros": 0, "ones": 0}}
         self._cell_totals = (0, 0, 0, 0)
-        self._lpr_fe = False
+        self._lpr = self._lpr_fe = False
         self._lpr_quiet = 0
-        self._gasps_seen = 0
+        self._lpr_indications_seen = 0
         self.test = {}                            # Near-end ATN and SNR margin (9.5.1).
         self._gain = deque(maxlen=TEST_WINDOW)    # Received / nominal data power.
         self._rx_power = self._nominal_power = 0.0
@@ -183,6 +183,11 @@ class Maintenance(gdmt_data.Overhead):
 
     def tx_superframe_done(self):
         self.tx_superframe += 1
+
+    def lose_power(self):
+        """Raise the ATU-R's local LPR primitive and queue its dying gasp."""
+        self._lpr = True
+        self.eoc_endpoint.dying_gasp()
 
     # Receiver side --------------------------------------------------------------
     def start_receive(self, config, table):
@@ -316,14 +321,14 @@ class Maintenance(gdmt_data.Overhead):
             self._cell_totals = totals
         # Far-end LPR (9.3.4.2): ends after 0.5 s with no LPR indicator and no near LOS.
         if self.side == "C":
-            gasps = self.eoc_endpoint.gasps
-            if self.eoc_endpoint.lpr and gasps > self._gasps_seen:
+            indications = self.eoc_endpoint.lpr_indications
+            if indications > self._lpr_indications_seen:
                 self._lpr_fe, self._lpr_quiet = True, 0
             elif self._lpr_fe:
                 self._lpr_quiet = 0 if self.defects["los"] else self._lpr_quiet + 1
                 if self._lpr_quiet >= LPR_HOLD:
                     self._lpr_fe = False
-            self._gasps_seen = gasps
+            self._lpr_indications_seen = indications
         channel = dict(pm["channel"])
         for x in ("I", "F"):
             if f"febe_{x.lower()}" in far:
@@ -333,6 +338,7 @@ class Maintenance(gdmt_data.Overhead):
         cell_far = self._far_cell_defects(indicators) if not self.stm else {}
         self.monitor.superframe(
             crc=pm["crc"], fec=pm["fec"], los=self.defects["los"], sef=self.defects["sef"],
+            lpr=self._lpr,
             febe=sum(f"febe_{x}" in far for x in "if"),
             ffec=sum(f"fecc_{x}" in far for x in "if"),
             los_fe="los" in self._far_line_defects, rdi="rdi" in self._far_line_defects,

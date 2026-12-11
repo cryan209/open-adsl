@@ -3,6 +3,7 @@ import unittest
 
 import gdmt_data
 import maintenance
+import oam
 import performance
 from performance import Monitor
 
@@ -49,6 +50,38 @@ class FailureTests(unittest.TestCase):
         m = Monitor()
         feed(m, 3, los=True)
         self.assertFalse(m.report()["failures"]["LPR-FE"])
+
+    def test_near_end_loss_of_power(self):
+        m = Monitor()
+        for _ in range(147):
+            m.superframe(lpr=True)
+        self.assertFalse(m.report()["failures"]["LPR"])
+        m.superframe(lpr=True)
+        report = m.report()
+        self.assertTrue(report["failures"]["LPR"])
+        self.assertEqual((report["SES-L"], report["LOSS-L"]), (3, 0))
+        feed(m, 10.1)
+        self.assertFalse(m.report()["failures"]["LPR"])
+
+    def test_far_end_primitive_requires_qualified_gasps(self):
+        m = maintenance.Maintenance("C", swap=False)
+        config = gdmt_data.framing(3, [0], [40], 0, 0, 8, 1)
+        m.start_receive(config, ())
+        gasp = oam.Eoc(oam.ATU_C, True, True, False, oam.DGASP)
+        for _ in range(4):
+            m.eoc_endpoint.slot(gasp)
+        m.sync_symbol(1)
+        self.assertTrue(m._lpr_fe)
+        for _ in range(29):
+            m.sync_symbol(1)
+        self.assertTrue(m._lpr_fe)                          # Only 493 ms elapsed.
+        m.sync_symbol(1)
+        self.assertFalse(m._lpr_fe)
+        for _ in range(6):
+            m.eoc_endpoint.slot(None)
+        m.eoc_endpoint.slot(gasp)
+        m.sync_symbol(1)
+        self.assertFalse(m._lpr_fe)
 
 
 class CounterTests(unittest.TestCase):

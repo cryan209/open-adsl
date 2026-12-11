@@ -334,6 +334,8 @@ class LineFaultTests(unittest.TestCase):
         self.assertGreater(r["far"].get("rdi", 0), 0)       # C reports SEF as RDI.
         self.assertGreaterEqual(c["pm"]["LOSS-L"], 1)
         self.assertGreaterEqual(c["pm"]["SES-L"], 1)
+        self.assertEqual(r["pm"]["SES-L"], 1)                # Local power loss.
+        self.assertEqual(r["pm"]["LOSS-L"], 0)               # Downstream signal stays up.
         self.assertGreaterEqual(r["pm"]["SES-LFE"], 1)
 
     def test_bit_swap_moves_bits_off_an_interfered_tone(self):

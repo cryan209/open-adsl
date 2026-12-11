@@ -539,7 +539,7 @@ class Endpoint:
         while True:
             table = m.tx_superframe_start()
             if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
-                m.eoc_endpoint.dying_gasp()
+                m.lose_power()
             if (self.side == "R" and self.profile.r_power_loss is not None
                     and m.tx_superframe > self.profile.r_power_loss
                     and not m.eoc_endpoint.gasps):
