@@ -47,7 +47,7 @@ def coefficients(data):
         if pair != (int(32767*math.cos(theta)), int(-32767*math.sin(theta))):
             raise ValueError(f"unexpected coefficient {i}")
     # A unit impulse at sample 1 yields all forward transform roots.
-    roots = dmt.fft([0, 1] + [0]*(dmt.N-2))
+    roots = dmt.float_fft([0, 1] + [0]*(dmt.N-2))
     error = max(abs(complex(*pair)/32767 - root) for pair, root in zip(pairs[::2], roots))
     if error > math.sqrt(2)/32767:
         raise ValueError("FFT disagreement exceeds component truncation bound")
@@ -58,28 +58,41 @@ class Guest:
     """Single-step through QEMU's private stdio debug channel."""
     def __init__(self, proc):
         self.proc = proc
+        self.buffer = bytearray()
         self.deadline = time.monotonic() + 15
         self.command("qSupported")
 
-    def read(self):
+    def fill(self):
         fd = self.proc.stdout.fileno()
         if not select.select([fd], [], [], max(0, self.deadline-time.monotonic()))[0]:
             raise TimeoutError("QEMU probe timed out")
-        byte = os.read(fd, 1)
-        if not byte:
+        chunk = os.read(fd, 65536)
+        if not chunk:
             raise RuntimeError("QEMU closed the debug channel")
-        return byte
+        self.buffer.extend(chunk)
+
+    def read(self, size=1):
+        while len(self.buffer) < size:
+            self.fill()
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return data
+
+    def read_until(self, mark):
+        while (end := self.buffer.find(mark)) < 0:
+            self.fill()
+        data = bytes(self.buffer[:end])
+        del self.buffer[:end+len(mark)]
+        return data
 
     def command(self, request):
         body = request.encode("ascii")
         self.proc.stdin.write(b"$"+body+b"#%02x" % (sum(body) % 256))
         self.proc.stdin.flush()
-        if self.read()+self.read() != b"+$":
+        if self.read(2) != b"+$":
             raise RuntimeError("QEMU packet rejected")
-        reply = bytearray()
-        while (byte := self.read()) != b"#":
-            reply.extend(byte)
-        if int(self.read()+self.read(), 16) != sum(reply) % 256:
+        reply = self.read_until(b"#")
+        if int(self.read(2), 16) != sum(reply) % 256:
             raise RuntimeError("QEMU checksum mismatch")
         self.proc.stdin.write(b"+")
         self.proc.stdin.flush()
@@ -311,8 +324,11 @@ class FFTGuest:
         self.close()
 
     def close(self):
-        self.proc.kill()
+        if self.proc.poll() is None:
+            self.proc.kill()
         self.proc.wait()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            pipe.close()
         self.folder.cleanup()
 
     def write(self, address, raw):

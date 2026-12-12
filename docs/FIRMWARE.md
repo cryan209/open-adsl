@@ -167,6 +167,31 @@ reads the 512-point schedule hasn't been identified, and 0x9a860 writes ones ove
 that range. These runs check the code on plans written here. Twiddles come from KISS's own formula, not the
 firmware. The generic butterfly at 0x9c14c, used for other radices, has not been run.
 
+### Testing the bench against the firmware FFT
+
+`firmware_fft.py` computes the bench's 512-point transform with the
+firmware's kf_work in QEMU. It uses the 512-point schedule stored in the image and
+every second pair of the firmware's coefficient table as twiddles. Each
+input is block scaled so its largest component is full scale. The bench's
+unnormalised scaling is restored on the way out. A transform takes about
+half a millisecond, so whole links run at near float speed.
+
+```sh
+OPEN_ADSL_FFT=firmware python3 run_tests.py      # every dmt.fft on firmware
+python3 firmware_fft.py run gdmt_init            # one bench run on it
+python3 firmware_fft.py check                    # SNR against the float FFT
+```
+
+`OPEN_ADSL_FFT=firmware` routes `dmt.fft`, and so `dmt.synthesize` and
+`dmt.spectrum`, through the firmware in each process that uses it.
+`dmt.float_fft` stays the float reference. On loaded random symbols the
+firmware transform is 51 to 56 dB from the float one on transmit and 45 to
+48 dB on receive. That's the floor of a 16-bit FFT that truncates at every stage. Tests
+that assert float-exact values fail by construction under this setting.
+Failures in loading, SNR or MTPR checks show where bench behaviour depends
+on transform precision. The block scaling is the bench's choice. How the
+modem scales its transforms is not established.
+
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code
 was run. The 7390 probe cannot be assumed to work on Lantiq firmware.
