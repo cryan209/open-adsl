@@ -12,6 +12,7 @@ import gdmt_messages as msg
 import gdmt_data as data
 import maintenance
 import oam
+from firmware_fft import needs_exact_transform
 
 
 class WindowTests(unittest.TestCase):
@@ -75,6 +76,7 @@ class WindowTests(unittest.TestCase):
                 path.train()
                 self.assertEqual(path.boundary, delay)
 
+    @needs_exact_transform("a 20 dB FEXT/NEXT split above the firmware IFFT's 52 dB floor")
     def test_both_medley_prbs_conventions(self):
         for side in "CR":
             for advance in (True, False):

@@ -7,9 +7,11 @@ from gdmt_training import (C_BINS, CUTBACK_BINS, SILENCE, Detector, FS, GRID,
                            c_segue, coefficient, power_cutback, prd, pru,
                            r_reverb, r_segue, reference, run, train)
 from ghs_negotiation import AnnexA
+from firmware_fft import needs_exact_transform
 
 
 class TrainingTests(unittest.TestCase):
+    @needs_exact_transform("unused bins exactly zero")
     def test_pilot_frequency_and_pru_spectrum(self):
         self.assertEqual(FS, 2208000)
         self.assertEqual(PILOT_BIN * GRID, 276000)
@@ -22,6 +24,7 @@ class TrainingTests(unittest.TestCase):
         self.assertAlmostEqual(abs(coefficient(v, reference(32))), 0)
         self.assertAlmostEqual(abs(coefficient(v, reference(7))), math.sqrt(2) / 64)
 
+    @needs_exact_transform("unused bins exactly zero")
     def test_prd_and_c_reverb1_spectrum(self):
         d = prd()
         self.assertEqual(d[:9], (1,) * 9)
@@ -41,6 +44,7 @@ class TrainingTests(unittest.TestCase):
         self.assertAlmostEqual(abs(coefficient(quieter, reference(33))),
                                0.25 * 10 ** (-6 / 20))
 
+    @needs_exact_transform("tone values to 7 places")
     def test_segue_reverses_every_tone_but_the_pilot(self):
         for k in (33, 40, 255):
             self.assertAlmostEqual(coefficient(c_segue(2), reference(k)),

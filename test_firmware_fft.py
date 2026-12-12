@@ -2,11 +2,15 @@
 import math
 import os
 import struct
+import time
 import unittest
+from unittest.mock import patch
 
 import dmt
 import firmware_fft
+import psd
 import xtensa_probe as probe
+from test_psd import down_table
 
 PINNED = os.getenv("OPEN_ADSL_XTENSA_TEST")
 
@@ -66,10 +70,57 @@ class BackendTests(unittest.TestCase):
             transform.close()
 
     @unittest.skipUnless(PINNED, "requires AVM image and QEMU")
+    def test_survives_idle_longer_than_a_packet_timeout(self):
+        transform = firmware_fft.FirmwareFFT()
+        try:
+            with patch.object(probe.Guest, "TIMEOUT", 1):
+                tone = dmt.synthesize({50: 1+1j}, 1.)
+                first = transform(tone)
+                time.sleep(1.5)
+                self.assertEqual(transform(tone), first)
+        finally:
+            transform.close()
+
+    @unittest.skipUnless(PINNED, "requires AVM image and QEMU")
     def test_error_against_float(self):
         result = firmware_fft.check(count=8)
         self.assertGreater(result["transmit_snr_db"][0], 45)
         self.assertGreater(result["receive_snr_db"][0], 40)
+
+
+@unittest.skipUnless(PINNED, "requires AVM image and QEMU")
+class FindingTests(unittest.TestCase):
+    """What the firmware's 16-bit transform does to the bench, measured with
+    the exact analyser (dmt.analyse) so only the modem side is firmware."""
+
+    def test_mtpr_supports_14_bit_tones_not_15(self):
+        # 7.13 requires 3b + 20 dB. The comb is the same at every load.
+        with firmware_fft.installed():
+            at14 = psd.mtpr("C", down_table(bits=14), tones=[60, 128, 200])
+            at15 = psd.mtpr("C", down_table(bits=15), tones=[60, 128, 200])
+        self.assertTrue(all(m >= req for m, req in at14.values()), at14)
+        self.assertFalse(all(m >= req for m, req in at15.values()), at15)
+        self.assertTrue(all(60 < m < 75 for m, _ in at15.values()), at15)
+
+    def test_sparse_symbols_lose_precision(self):
+        # The fixed 1/512 scaling leaves a lone tone few output counts.
+        def snr(bins):
+            with firmware_fft.installed(dmt.float_fft):
+                exact = dmt.synthesize(bins, 1.)
+            with firmware_fft.installed():
+                got = dmt.synthesize(bins, 1.)
+            return 10*math.log10(sum(v*v for v in exact) /
+                                 sum((a-b)**2 for a, b in zip(exact, got)))
+        lone = snr({100: 1-1j})
+        full = snr({k: complex((-1)**k, (-1)**(k//2)) for k in range(6, 256)})
+        self.assertLess(lone, 42)
+        self.assertGreater(full, 52)
+
+    def test_analyser_stays_exact(self):
+        tone = dmt.synthesize({60: 1+1j}, 1.)
+        with firmware_fft.installed():
+            self.assertEqual(dmt.analyse(tone), [2/dmt.N*z for z in dmt.float_fft(tone)])
+            self.assertNotEqual(dmt.spectrum(tone), dmt.analyse(tone))
 
 
 if __name__ == "__main__":

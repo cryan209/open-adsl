@@ -4,9 +4,11 @@ import random
 import unittest
 
 from dmt import CP, N, SYMBOL, fft, rotation, spectrum, synthesize, with_prefix
+from firmware_fft import needs_exact_transform
 
 
 class DmtTests(unittest.TestCase):
+    @needs_exact_transform("matches a direct DFT to 9 places")
     def test_fft_matches_direct_dft(self):
         rng = random.Random(3)
         x = [rng.uniform(-1, 1) for _ in range(N)]
@@ -17,6 +19,7 @@ class DmtTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             fft(x[:-1])
 
+    @needs_exact_transform("round trip exact to 12 places")
     def test_synthesis_round_trip_and_hermitian_symmetry(self):
         bins = {7: 1 + 1j, 64: -1 + 1j, 255: 1 - 1j}
         x = synthesize(bins, 0.25)
@@ -27,6 +30,7 @@ class DmtTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             synthesize({256: 1}, 1)
 
+    @needs_exact_transform("rotation matches to 12 places")
     def test_cyclic_prefix_and_window_rotation(self):
         x = synthesize({40: 1 + 1j}, 1)
         p = with_prefix(x)

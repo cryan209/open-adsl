@@ -14,6 +14,7 @@ from gdmt_messages import C_MSG_CARRIERS, Latency, RateOption
 from gdmt_training import (C_BINS, PILOT_BIN, PILOT_LEVEL, c_reverb, c_reverb_bins,
                            c_segue, train)
 from ghs_negotiation import AnnexA
+from firmware_fft import needs_exact_transform
 
 
 def first(trace):
@@ -25,6 +26,7 @@ def first(trace):
 
 
 class SignalTests(unittest.TestCase):
+    @needs_exact_transform("constellation points to 7 places")
     def test_medley_data_continues_across_symbols(self):
         # Symbol 0 uses d1..d512, which is exactly the C-REVERB1 pattern.
         self.assertEqual(medley_bins("down", 0), c_reverb_bins())
@@ -37,6 +39,7 @@ class SignalTests(unittest.TestCase):
         self.assertAlmostEqual(s[100], medley_bins("down", 5)[100] * PILOT_LEVEL / math.sqrt(2)
                                * 10 ** (-2 / 10))
 
+    @needs_exact_transform("constellation points to 7 places")
     def test_eight_bit_symbols_use_both_carrier_sets(self):
         bins = byte_bins(0b11100100, C_MSG_CARRIERS)
         self.assertEqual([bins[43 + i] for i in range(4)], [1 + 1j, -1 + 1j, 1 - 1j, -1 - 1j])

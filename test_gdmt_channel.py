@@ -11,9 +11,11 @@ from gdmt_init import (Endpoint, Equalizer, Link, MEDLEY_WINDOW, MedleyMeter,
                        c_medley, down_signal, initialize)
 from gdmt_messages import MessageError, bits_to_bytes, check_crc, decode_c_rates
 from gdmt_training import C_BINS, PILOT_BIN, c_reverb_bins
+from firmware_fft import needs_exact_transform
 
 
 class ChannelAnalysisTests(unittest.TestCase):
+    @needs_exact_transform("identical tables off the interferer; 0.04 dB jitter flips threshold tones")
     def test_narrowband_medley_noise_reduces_loading_only_at_interferer(self):
         k = 100
         clean = MedleyMeter("down", range(1, 256))

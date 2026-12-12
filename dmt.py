@@ -70,6 +70,12 @@ def spectrum(samples):
     return [2 / N * z for z in fft(samples)]
 
 
+def analyse(samples):
+    """spectrum() with the exact float FFT whatever the backend: for
+    instruments that measure a modem rather than belong to one."""
+    return [2 / N * z for z in float_fft(samples)]
+
+
 def synthesize(bins, scale):
     """Real IDFT of a {subcarrier: value} map with Hermitian symmetry (7-22)."""
     z = [0j] * N

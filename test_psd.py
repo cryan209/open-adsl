@@ -6,6 +6,7 @@ import bitloading
 import dmt
 import psd
 from gdmt_training import c_reverb_bins
+from firmware_fft import needs_exact_transform
 
 E = bitloading.Entry
 DOWN_SCALE = 0.25 / math.sqrt(2)
@@ -127,6 +128,7 @@ class DynamicRangeTests(unittest.TestCase):
         self.assertEqual(r["clip_rate"], sum(abs(x) > level for x in samples) / len(samples))
         self.assertTrue(any(v.startswith("7.13.1") for v in r["violations"]))
 
+    @needs_exact_transform("an ideal transmitter above 100 dB; the firmware IFFT gives 63-72 dB")
     def test_mtpr(self):
         """A linear modulator has no distortion; clipping at 9 dB fails 3b + 20."""
         table = down_table()
@@ -140,6 +142,7 @@ class DynamicRangeTests(unittest.TestCase):
     def test_quantize(self):
         self.assertEqual(psd.quantize((0.1, -0.1, 0.9, 5.0, -5.0), 1.0, 2), (0.25, -0.25, 0.75, 0.75, -0.75))
 
+    @needs_exact_transform("an ideal IFFT; the firmware's alone is 61-64 dB at 15 bits (test_firmware_fft)")
     def test_mtpr_with_a_dac(self):
         """7.13: the D/A converter's quantization joins the floor. With full
         scale at the Gaussian 1e-7 crest factor, 14 bits meet 3b + 20 for

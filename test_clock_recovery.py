@@ -6,9 +6,11 @@ from clock_recovery import Sampler, Waveform
 from dmt import CP, N, SYMBOL, synthesize, with_prefix
 from gdmt_init import Profile, initialize, run
 from ghs_negotiation import AnnexA
+from firmware_fft import needs_exact_transform
 
 
 class SamplerTests(unittest.TestCase):
+    @needs_exact_transform("a lone tone to 6e-5; the firmware IFFT gives one tone about 38 dB SNR")
     def test_fractional_waveform_matches_an_analytic_tone(self):
         k, scale, point = 255, 0.25, 1 - 1j
         bins = {k: point}

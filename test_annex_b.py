@@ -10,6 +10,7 @@ import gdmt_training as training
 import ghs
 import ghs_negotiation as neg
 import psd
+from firmware_fft import needs_exact_transform
 
 
 class HandshakeTests(unittest.TestCase):
@@ -40,6 +41,7 @@ class HandshakeTests(unittest.TestCase):
 
 
 class AnnexBTests(unittest.TestCase):
+    @needs_exact_transform("samples exact to 10 places")
     def test_upstream_transform_and_prefix(self):
         bins = training.r_reverb_bins("B")
         self.assertEqual(set(bins), set(range(33, 64)))
@@ -55,6 +57,7 @@ class AnnexBTests(unittest.TestCase):
         self.assertEqual(later[33], bins[34])  # 128 mod 63 = two PRU bits.
         self.assertEqual(init.medley_bins("up", 63, annex="B"), bins)
 
+    @needs_exact_transform("unused bins below 1e-6")
     def test_wire_and_tone_limits(self):
         entries = (bl.Entry(),) * 62 + (bl.Entry(7, 512),)
         wire = bytes(124) + bytes.fromhex("0720")

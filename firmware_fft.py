@@ -19,7 +19,9 @@ import math
 import random
 import runpy
 import struct
+import os
 import sys
+import unittest
 
 import dmt
 import xtensa_probe as probe
@@ -59,24 +61,36 @@ class FirmwareFFT:
             _, data = probe.fritz_component()
         if schedule(data) != PLAN:
             raise ValueError("unexpected 512-point schedule")
-        self.twiddles = twiddles(data)
-        self.guest = probe.FFTGuest(data)
-        self.calls = 0
-        # The plan stays in guest RAM. Each call writes only the samples.
         probe.check_plan(dmt.N, PLAN)
+        self.data, self.twiddles = data, twiddles(data)
+        self.guest, self.calls = None, 0
+
+    def start(self):
+        # The plan stays in guest RAM. Each call writes only the samples.
+        self.guest = probe.FFTGuest(self.data)
         self.guest.write(probe.STATE, struct.pack(">12i", dmt.N, 0, *sum(PLAN, ())))
         self.guest.write(probe.STATE+264, b"".join(struct.pack(">hh", *t) for t in self.twiddles))
 
     def close(self):
-        self.guest.close()
+        if self.guest:
+            self.guest.close()
+            self.guest = None
 
     def fixed(self, samples):
         """16-bit firmware output, the forward DFT divided by 512."""
-        self.guest.samples(probe.FIN, samples)
-        self.guest.call(probe.KF_WORK, (probe.BASE+probe.STATE, probe.BASE+probe.FIN,
-                                        probe.BASE+probe.FOUT, 1))
+        if self.guest is None:
+            self.start()
+        try:
+            self.guest.samples(probe.FIN, samples)
+            self.guest.call(probe.KF_WORK, (probe.BASE+probe.STATE, probe.BASE+probe.FIN,
+                                            probe.BASE+probe.FOUT, 1))
+            out = self.guest.output(dmt.N)
+        except BaseException:
+            # A broken exchange leaves the debug channel out of step. Start afresh.
+            self.close()
+            raise
         self.calls += 1
-        return self.guest.output(dmt.N)
+        return out
 
     def __call__(self, x):
         if len(x) != dmt.N:
@@ -85,6 +99,18 @@ class FirmwareFFT:
         if not scale:
             return [0j]*dmt.N
         return [complex(*v) * dmt.N / scale for v in self.fixed(samples)]
+
+
+def active():
+    """Whether OPEN_ADSL_FFT selects the firmware transform."""
+    return os.environ.get("OPEN_ADSL_FFT") == "firmware"
+
+
+def needs_exact_transform(reason):
+    """Skip a test under OPEN_ADSL_FFT=firmware. Use only for assertions an
+    exact transform meets by construction (float-exact values, exact zeros,
+    identical tables from separate noisy runs), and state which."""
+    return unittest.skipIf(active(), f"assumes an exact transform: {reason}")
 
 
 _shared = None

@@ -56,10 +56,11 @@ def coefficients(data):
 
 class Guest:
     """Single-step through QEMU's private stdio debug channel."""
+    TIMEOUT = 15    # Seconds per packet exchange, however long the guest idled.
+
     def __init__(self, proc):
         self.proc = proc
         self.buffer = bytearray()
-        self.deadline = time.monotonic() + 15
         self.command("qSupported")
 
     def fill(self):
@@ -86,6 +87,7 @@ class Guest:
         return data
 
     def command(self, request):
+        self.deadline = time.monotonic() + self.TIMEOUT
         body = request.encode("ascii")
         self.proc.stdin.write(b"$"+body+b"#%02x" % (sum(body) % 256))
         self.proc.stdin.flush()
@@ -344,7 +346,6 @@ class FFTGuest:
         for index, value in ((0, stub), (38, 0), (39, 1), (42, 1 << 18), (2, BASE+STACK),
                              *((11+i, v) for i, v in enumerate(args))):
             self.guest.put(index, value)
-        self.guest.deadline = time.monotonic() + 15
         if not self.guest.command("c").startswith("T05") or self.guest.get(0) != stub+3:
             raise RuntimeError("FFT did not return to the stub")
 

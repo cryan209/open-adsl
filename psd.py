@@ -162,7 +162,7 @@ class TransmitMonitor:
         if clipped:
             samples = clip(samples, level)
             # A clipped waveform also carries distortion in unassigned bins.
-            amplitudes = enumerate(dmt.spectrum(samples[-dmt.N:])[1:dmt.N // 2], 1)
+            amplitudes = enumerate(dmt.analyse(samples[-dmt.N:])[1:dmt.N // 2], 1)
         else:
             amplitudes = ((k, self.scale * z) for k, z in bins.items())
         for k, z in amplitudes:
@@ -296,12 +296,12 @@ def mtpr(side, table, scale=None, clip_db=None, tones=None, seed=1, dac_bits=Non
             return samples
         return quantize(samples, level, dac_bits) if dac_bits else clip(samples, level)
     full = convert(full)
-    reference = dmt.spectrum(full)
+    reference = dmt.analyse(full)       # Figure 7-21's analyser, not the modem.
     out = {}
     for k in selected:
         bins = {i: z for i, z in comb.items() if i != k}
         samples = convert(dmt.synthesize(bins, scale))
-        spectrum = dmt.spectrum(samples)
+        spectrum = dmt.analyse(samples)
         tone = abs(reference[k]) ** 2
         hole = abs(spectrum[k]) ** 2
         ratio = 10 * math.log10(tone / hole) if hole > tone * 1e-30 else 300.0

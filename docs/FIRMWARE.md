@@ -184,13 +184,35 @@ python3 firmware_fft.py check                    # SNR against the float FFT
 
 `OPEN_ADSL_FFT=firmware` routes `dmt.fft`, and so `dmt.synthesize` and
 `dmt.spectrum`, through the firmware in each process that uses it.
-`dmt.float_fft` stays the float reference. On loaded random symbols the
-firmware transform is 51 to 56 dB from the float one on transmit and 45 to
-48 dB on receive. That's the floor of a 16-bit FFT that truncates at every stage. Tests
-that assert float-exact values fail by construction under this setting.
-Failures in loading, SNR or MTPR checks show where bench behaviour depends
-on transform precision. The block scaling is the bench's choice. How the
-modem scales its transforms is not established.
+`dmt.float_fft` stays the float reference. Instruments that measure a modem
+use `dmt.analyse`, which is always exact. These are the transmit PSD monitor
+and the 7.13 MTPR test in psd.py. A firmware analyser would add its own floor.
+At tone 128 its structured error cancels and reports a false 300 dB pass.
+
+Under this setting the whole suite passes, including every link, retrain and
+echo test. Tests marked `needs_exact_transform` skip, each with its reason.
+They assert float-exact values, exact zeros, a 100 dB ideal modulator, or
+identical bit tables from separate noisy runs. A firmware-mode failure
+anywhere else is a behaviour change worth reading.
+
+Findings, checked by the opt-in `FindingTests`:
+
+* On loaded random symbols the firmware transform is 51 to 56 dB from the
+  float one on transmit and 45 to 48 dB on receive. That's the floor of a 16-bit FFT
+  that truncates at every stage. On a noiseless Annex C line the bench then
+  measures 52 dB at the ATU-C and 58 dB at the ATU-R.
+* Transmit precision depends on how full the symbol is. The fixed 1/512
+  scaling leaves a lone tone few output counts: 38 dB for one tone, 47 dB
+  for 32 and 55 dB for 250. Pilot-only symbols are the worst case.
+* As a transmitter IFFT it meets the 7.13 MTPR requirement of 3b + 20 dB up to
+  14 bits per tone (62.9 dB at tone 128), but not 15 bits.
+* Bit tables move by threshold flips only. Tones within about 0.04 dB of a
+  bit boundary change, as for any noise of that size.
+* A full Annex A link trains to SHOWTIME error-free. Downstream drops from
+  7,616 to 7,104 kbit/s as the allocator sees the lower SNR.
+
+The block scaling is the bench's choice. How the modem scales its
+transforms, and whether its transmit path uses this code, is not established.
 
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code

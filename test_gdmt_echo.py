@@ -2,9 +2,11 @@ import unittest
 
 from dmt import CP
 from gdmt_echo import fit_echo, inverse_fir, measure, medley_capture
+from firmware_fft import needs_exact_transform
 
 
 class EchoBenchTests(unittest.TestCase):
+    @needs_exact_transform("ISI-free EVM below 1e-8")
     def test_in_prefix_echo_needs_a_valid_fft_window(self):
         early = measure(16, 0.7, window=8)
         self.assertGreater(early.evm_percent, 5)
@@ -15,6 +17,7 @@ class EchoBenchTests(unittest.TestCase):
                 self.assertLess(good.evm_percent, 1e-8)
                 self.assertEqual(good.wrong_points, 0)
 
+    @needs_exact_transform("ISI-free EVM below 1e-8")
     def test_long_echo_beats_all_legal_windows_but_extended_guard_recovers(self):
         for start in range(CP + 1):
             with self.subTest(start=start):
