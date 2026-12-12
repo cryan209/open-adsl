@@ -5,7 +5,7 @@ from itertools import islice
 import random
 
 import clock_recovery
-from ghs import CARRIER_SETS, FS, REVERSAL, SPS, BitLane, correlators, frame, project, table
+from ghs import CARRIER_SETS, FS, carriers, REVERSAL, SPS, BitLane, correlators, frame, project, table
 from ghs_negotiation import ANNEX_OPTION, AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_startup import FLAG, GALF, Signal, Startup
 
@@ -72,8 +72,14 @@ class Transmitter:
 class Receiver:
     def __init__(self, peer_side, recover_clock=False, annex="A"):
         self.side = peer_side
-        self.bins = CARRIER_SETS[annex][peer_side]
+        self.annexes = annex
+        self.listen = carriers(peer_side, annex)
         self.refs = correlators(peer_side, annex)
+        self.heard = ""          # Carrier sets present since the signal started.
+        self.detected = ""       # Every set heard in the session; kept through silence.
+        self.locked_at = 0
+        self.mask = range(len(self.listen))
+        self.bins = self.listen
         self.n = -1
         self.zero_count = 0
         self.phase_ref = None
@@ -113,8 +119,14 @@ class Receiver:
             raise ValueError("expected one 256-sample block")
         self.n += 1
         n = self.n
-        vec = project(samples, 0, BLOCK, self.refs)
-        good = min(map(abs, vec)) >= 0.025
+        full = project(samples, 0, BLOCK, self.refs)
+        if not self.heard or n - self.locked_at < BPS:
+            # Settle on the sets heard over the first symbol after onset.
+            present = "".join(a for a in self.annexes if a in self.heard + self.present(full))
+            if present != self.heard:
+                self.lock(present)
+        vec = [full[i] for i in self.mask]
+        good = bool(self.heard) and min(map(abs, vec)) >= 0.025
         current = vec if good else None
         if self.recover_clock:
             self.track_clock(current)
@@ -147,7 +159,8 @@ class Receiver:
             if self.zero_count >= BPS:
                 self.phase_ref = self.last_flip = self.found = None
                 self.flip_intervals = 0
-                return Signal.SILENCE if max(map(abs, vec)) < 0.025 else None
+                self.unlock()
+                return Signal.SILENCE if max(map(abs, full)) < 0.025 else None
             return None
         self.zero_count = 0
         if self.phase_ref is None:
@@ -174,6 +187,28 @@ class Receiver:
         elif stable >= 4 * BPS:
             return Signal.C_TONES
         return None
+
+    def present(self, full):
+        """Annexes whose every carrier is above the detection level."""
+        level = dict(zip(self.listen, map(abs, full)))
+        return "".join(a for a in self.annexes
+                       if all(level[k] >= 0.025 for k in CARRIER_SETS[a][self.side]))
+
+    def lock(self, annexes):
+        """Demodulate on the carriers of the sets heard at signal onset."""
+        bins = carriers(self.side, annexes)
+        if not self.heard:
+            self.locked_at = self.n
+        self.heard = annexes
+        self.detected = "".join(a for a in self.annexes if a in self.detected + annexes)
+        self.mask = [self.listen.index(k) for k in bins]
+        self.bins = bins
+        self.history.clear()
+
+    def unlock(self):
+        self.heard = ""
+        self.mask = range(len(self.listen))
+        self.bins = self.listen
 
     def track_clock(self, current):
         if current is None:
@@ -250,9 +285,11 @@ class Pair:
 class Modem:
     def __init__(self, side, capabilities, recover_clock=False, annex="A"):
         self.startup = Startup(side)
-        self.tx = Transmitter(side, annex)
-        self.rx = Receiver("c" if side == "r" else "r", recover_clock, annex)
         self.negotiation = Negotiation(side, capabilities, annex)
+        # Send and listen on the carrier sets of every mode on offer (§6.1).
+        offered = "".join(self.negotiation.modes)
+        self.tx = Transmitter(side, offered)
+        self.rx = Receiver("c" if side == "r" else "r", recover_clock, offered)
         self.clear_at = None
         self.done = False
         self.epoch_samples = 0
@@ -273,6 +310,7 @@ class Modem:
 
     def _negotiate(self, now, peer_signal):
         transaction = self.negotiation
+        transaction.heard = self.rx.heard
         if transaction.state == "idle":
             for segment in transaction.start(now):
                 self.tx.pending.extend(frame(segment))
@@ -353,7 +391,10 @@ def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilit
             if r.negotiation.selection != c.negotiation.selection:
                 raise RuntimeError("endpoints disagree on the negotiated mode")
             if not r.mode:
-                raise RuntimeError(f"no common G.dmt Annex {annex} mode")
+                offered = "/".join(r.negotiation.modes)
+                raise RuntimeError(f"no common G.dmt Annex {offered} mode")
+            if r.negotiation.annex != c.negotiation.annex:
+                raise RuntimeError("endpoints disagree on the negotiated annex")
             r.epoch_samples = c.epoch_samples = elapsed
             return r, c
         if not negotiate and r.startup.ready and c.startup.ready:
@@ -376,15 +417,32 @@ def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, 
                          *, remote_capabilities=DEFAULT_CAPABILITIES,
                          central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True,
                          mute_samples=None, annex="A"):
-    """Run startup, mode negotiation and cleardown over PCM in both directions."""
+    """Run startup, mode negotiation and cleardown over PCM in both directions.
+
+    Each capabilities argument is AnnexA options for `annex`, or an ordered
+    {annex: options} of modes to offer. The remote selects the first of its
+    modes that both ends offer and whose carrier set it heard.
+    """
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),
                      clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples, annex=annex)
 
 
+def parse_modes(text):
+    """Annex letters such as "CBA", in order of preference."""
+    letters = text.upper()
+    if not letters or set(letters) - set("ABC") or len(set(letters)) != len(letters):
+        raise ValueError("modes must be distinct annex letters from A, B and C")
+    return letters
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--annex", choices=("A", "B", "C"), default="A")
+    p.add_argument("--remote-modes", metavar="ANNEXES",
+                   help="offer several annexes from the remote, most preferred first (e.g. CBA)")
+    p.add_argument("--central-modes", metavar="ANNEXES",
+                   help="offer several annexes from the central (e.g. AB)")
     p.add_argument("--delay-samples", type=int, default=387)
     p.add_argument("--gain", type=float, default=1)
     p.add_argument("--noise", type=float, default=0)
@@ -397,7 +455,11 @@ def main():
             endpoints = simulate(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm, annex=a.annex)
             negotiation = ()
         else:
-            negotiation = simulate_negotiation(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm, annex=a.annex)
+            modes = lambda text: (DEFAULT_CAPABILITIES if text is None else
+                                  {annex: DEFAULT_CAPABILITIES for annex in parse_modes(text)})
+            negotiation = simulate_negotiation(
+                a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm, annex=a.annex,
+                remote_capabilities=modes(a.remote_modes), central_capabilities=modes(a.central_modes))
             endpoints = [modem.startup for modem in negotiation]
         for end in endpoints:
             for ms, tx, state in end.trace:
@@ -411,7 +473,7 @@ def main():
         for modem in negotiation:
             options = ", ".join(option.name.replace("_", "-") for option in AnnexA
                                 if option & modem.negotiation.selection)
-            if a.annex == "C":
+            if modem.negotiation.annex == "C":
                 options += ", FEXT-only" if modem.negotiation.selection & ANNEX_OPTION else ", dual bitmap"
             print(f"{modem.startup.side} selected {modem.mode} ({options})")
             if a.clock_ppm:

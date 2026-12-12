@@ -66,8 +66,19 @@ def startup(side, milliseconds=128, *, signal=None):
             for n in range(sample_count)]
 
 
+def carriers(side, annexes="A"):
+    """Union of the carrier sets for `annexes` (e.g. "A" or "ABC"), sorted.
+
+    G.994.1 §6.2 modulates every carrier set a station sends with the same
+    bits, so one transmitter can offer several modes at once.
+    """
+    return tuple(sorted({k for annex in annexes for k in CARRIER_SETS[annex][side]}))
+
+
 def table(side, annex="A"):
-    return [sum(math.cos(math.tau * k * n / 256) for k in CARRIER_SETS[annex][side]) / 3
+    # Per-carrier level stays fixed (§6.1 limits power per carrier), so
+    # more carrier sets raise the total.
+    return [sum(math.cos(math.tau * k * n / 256) for k in carriers(side, annex)) / 3
             for n in range(256)]
 
 
@@ -176,7 +187,7 @@ def modulate(side, data):
 def correlators(side, annex="A"):
     return [(tuple(math.cos(math.tau * k * n / 256) for n in range(256)),
              tuple(math.sin(math.tau * k * n / 256) for n in range(256)))
-            for k in CARRIER_SETS[annex][side]]
+            for k in carriers(side, annex)]
 
 
 def project(samples, offset, length, refs):

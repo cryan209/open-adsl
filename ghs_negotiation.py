@@ -32,50 +32,52 @@ VENDOR_ID = bytes(8)  # Bench placeholder for CL and CLR.
 EMPTY_PARAMETERS = b"\x80\x80"
 
 
-def encode(message, options=AnnexA(0), *, annex="A"):
-    """Encode the I and S fields for the bench profile (G.994.1 §9)."""
+MODES = "ABC"           # G.992.1 annexes in SPar(1) bit order (Table 11).
+
+
+def _block(message, annex, options):
+    # Annex C CLR always sets DBM. The ATU-C selects the mode in CL.
+    if annex == "C" and message is Message.CLR:
+        options |= ANNEX_OPTION
+    return bytes([0xc0 | options])
+
+
+def encode_modes(message, modes):
+    """Encode I and S fields offering every {annex: options} in `modes`.
+
+    One SPar(1) bit per mode, then one Par(2) block per mode in bit order
+    (G.994.1 §9.2.2).
+    """
     header = bytes([message, 1])
     if message is Message.ACK:
         return header
     if message is Message.MS:
+        if len(modes) > 1:
+            raise ValueError("MS selects at most one mode")
         standard = b"\x80"
     else:
         header += VENDOR_ID
         standard = b"\x84"  # Silent period in CL and CLR (Table 10).
-    if options:
-        # Annex C CLR always sets DBM. The ATU-C selects the mode in CL.
-        if annex == "C" and message is Message.CLR:
-            options |= ANNEX_OPTION
-        standard += bytes([SPAR[annex], 0xc0 | options])
+    if modes:
+        order = [a for a in MODES if a in modes]
+        if len(order) != len(modes):
+            raise ValueError("unknown G.992.1 annex")
+        standard += bytes([0x80 | sum(SPAR[a] & 0x7f for a in order)])
+        standard += b"".join(_block(message, a, modes[a]) for a in order)
     else:
         standard += b"\x80"
     return header + EMPTY_PARAMETERS + standard
 
 
-def decode(segment, *, annex="A"):
-    """Read the supported single-mode profile after FCS verification."""
-    if len(segment) < 2 or segment[1] != 1:
-        raise ValueError("expected a revision 1 message")
-    message = Message(segment[0])
-    if message is Message.ACK and len(segment) == 2:
-        return message, AnnexA(0)
-    if message is Message.ACK:
-        raise ValueError("ACK(1) contains only type and revision")
+def encode(message, options=AnnexA(0), *, annex="A"):
+    """Encode the I and S fields for a single-mode profile (G.994.1 §9)."""
+    return encode_modes(message, {annex: options} if options else {})
 
-    if message is Message.MS:
-        position, npar = 2, 0x80
-    else:
-        position, npar = 10, 0x84  # Skip the vendor ID.
-    expected = EMPTY_PARAMETERS + bytes([npar])
-    if segment[position:position + 3] != expected:
-        raise ValueError("unsupported identification or standard parameters")
-    mode = segment[position + 3:]
-    if mode == b"\x80":
-        return message, AnnexA(0)
-    if len(mode) != 2 or mode[0] != SPAR[annex] or mode[1] & 0xc0 != 0xc0:
+
+def _check(message, annex, block):
+    if len(block) != 1 or block[0] & 0xc0 != 0xc0:
         raise ValueError(f"expected a single Annex {annex} parameter block")
-
-    options = AnnexA(mode[1] & 0x3f)
+    options = AnnexA(block[0] & 0x3f)
     if annex == "C" and message is Message.CLR and not options & ANNEX_OPTION:
         raise ValueError("Annex C CLR must set DBM")
     allowed = TRAINING | TRANSPORT | AnnexA.EOC_CLEAR
@@ -90,7 +92,60 @@ def decode(segment, *, annex="A"):
         raise ValueError("MS must select one training sequence and one transport")
     if message is Message.CL and training != TRAINING:
         raise ValueError(f"CL must advertise both Annex {annex} training sequences")
-    return message, options
+    return options
+
+
+def decode_modes(segment):
+    """Read (message, {annex: options}) after FCS verification.
+
+    Par(2) blocks for modes the bench does not implement (G.992.2 and
+    reserved bits) are parsed by their delimiting bits and ignored (§9.2.3).
+    """
+    if len(segment) < 2 or segment[1] != 1:
+        raise ValueError("expected a revision 1 message")
+    message = Message(segment[0])
+    if message is Message.ACK and len(segment) == 2:
+        return message, {}
+    if message is Message.ACK:
+        raise ValueError("ACK(1) contains only type and revision")
+
+    if message is Message.MS:
+        position, npar = 2, 0x80
+    else:
+        position, npar = 10, 0x84  # Skip the vendor ID.
+    expected = EMPTY_PARAMETERS + bytes([npar])
+    if segment[position:position + 3] != expected:
+        raise ValueError("unsupported identification or standard parameters")
+    rest = segment[position + 3:]
+    if not rest or not rest[0] & 0x80:
+        raise ValueError("expected a one-octet SPar(1) block")
+    spar, rest = rest[0], rest[1:]
+    modes = {}
+    for bit in range(7):
+        if not spar & (1 << bit):
+            continue
+        end = next((i for i, octet in enumerate(rest) if octet & 0x80), None)
+        if end is None:
+            raise ValueError("truncated Par(2) block")
+        block, rest = rest[:end + 1], rest[end + 1:]
+        if bit < len(MODES):
+            annex = MODES[bit]
+            modes[annex] = _check(message, annex, block)
+    if rest:
+        raise ValueError("trailing octets after the last Par(2) block")
+    if message is Message.MS and len(modes) > 1:
+        raise ValueError("MS must select a single mode")
+    return message, modes
+
+
+def decode(segment, *, annex="A"):
+    """Read the supported single-mode profile after FCS verification."""
+    message, modes = decode_modes(segment)
+    if not modes:
+        return message, AnnexA(0)
+    if set(modes) != {annex}:
+        raise ValueError(f"expected a single Annex {annex} parameter block")
+    return message, modes[annex]
 
 
 def select(local, peer, *, annex="A"):
@@ -103,32 +158,73 @@ def select(local, peer, *, annex="A"):
     return training | transport | (common & AnnexA.EOC_CLEAR) | (common & ANNEX_OPTION if annex != "A" else 0)
 
 
+def select_mode(local, peer, heard=None):
+    """(annex, options) for the first workable mode in `local`'s order.
+
+    Bench choice: skip a mode whose carrier set was not heard, since its
+    band may not reach this end. (None, 0) when nothing is common.
+    """
+    for annex, options in local.items():
+        if annex in peer and (heard is None or annex in heard):
+            selection = select(options, peer[annex], annex=annex)
+            if selection:
+                return annex, selection
+    return None, AnnexA(0)
+
+
 class Negotiation:
+    """One end's G.hs transaction. `capabilities` is AnnexA options for
+    `annex`, or an ordered {annex: options} of modes to offer, most
+    preferred first. After MS, `annex` and `selection` hold the mode."""
+
     def __init__(self, side, capabilities, annex="A"):
-        self.annex = annex
-        if annex == "C" and side == "r":
-            capabilities |= ANNEX_OPTION
+        modes = dict(capabilities) if isinstance(capabilities, dict) else {annex: capabilities}
+        if not modes or any(a not in MODES for a in modes):
+            raise ValueError("expected modes from G.992.1 Annexes A, B and C")
+        if side == "r" and "C" in modes:
+            modes["C"] |= ANNEX_OPTION
         self.side = side
-        self.capabilities = capabilities
-        self.peer_capabilities = AnnexA(0)
+        self.modes = modes
+        self.peer_modes = {}
+        self.annex = next(iter(modes))
+        self.heard = None           # Peer carrier sets heard, set by the PCM modem.
         self.selection = AnnexA(0)
         self.state = "idle"
         self.trace = []
 
-    def _send(self, now, message, options=AnnexA(0)):
+    @property
+    def capabilities(self):
+        return self.modes[self.annex]
+
+    @property
+    def peer_capabilities(self):
+        return self.peer_modes.get(self.annex, AnnexA(0))
+
+    def _send(self, now, message, modes=None):
         self.trace.append((now, "queue", message.label))
-        return encode(message, options, annex=self.annex)
+        return encode_modes(message, modes or {})
 
     def start(self, now):
         if self.side == "r":
             self.state = "wait_cl"
-            return (self._send(now, Message.CLR, self.capabilities),)
+            return (self._send(now, Message.CLR, self.modes),)
         self.state = "wait_clr"
         return ()
 
+    def _valid_selection(self, modes):
+        if not modes:
+            return True
+        (annex, options), = modes.items()
+        if annex not in self.modes or annex not in self.peer_modes:
+            return False
+        common = self.modes[annex] & self.peer_modes[annex]
+        if options & common != options:
+            return False
+        return annex == "A" or options & ANNEX_OPTION == common & ANNEX_OPTION
+
     def receive(self, now, segment):
         try:
-            message, options = decode(segment, annex=self.annex)
+            message, modes = decode_modes(segment)
         except ValueError:
             return ()
         expected = {
@@ -140,24 +236,27 @@ class Negotiation:
         }
         if message is not expected.get(self.state):
             return ()
-        if message is Message.MS and options & self.capabilities & self.peer_capabilities != options:
+        if message is Message.MS and not self._valid_selection(modes):
             return ()
-        if message is Message.MS and options and self.annex != "A":
-            if options & ANNEX_OPTION != self.capabilities & self.peer_capabilities & ANNEX_OPTION:
-                return ()
         self.trace.append((now, "rx", message.label))
 
         if message is Message.CLR:
-            self.peer_capabilities = options
+            self.peer_modes = modes
             self.state = "wait_cap_ack"
-            return (self._send(now, Message.CL, self.capabilities),)
+            return (self._send(now, Message.CL, self.modes),)
         if message is Message.CL:
-            self.peer_capabilities = options
-            self.selection = select(self.capabilities, options, annex=self.annex)
+            self.peer_modes = modes
+            annex, self.selection = select_mode(self.modes, modes, self.heard)
+            if annex:
+                self.annex = annex
             self.state = "wait_selection_ack"
-            return (self._send(now, Message.ACK), self._send(now, Message.MS, self.selection))
+            selected = {self.annex: self.selection} if self.selection else {}
+            return (self._send(now, Message.ACK), self._send(now, Message.MS, selected))
         if message is Message.MS:
-            self.selection = options
+            if modes:
+                (self.annex, self.selection), = modes.items()
+            else:
+                self.selection = AnnexA(0)
             self.state = "wait_cleardown"
             return (self._send(now, Message.ACK),)
 

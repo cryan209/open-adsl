@@ -10,12 +10,24 @@ Run from the repository root with Python 3.
 ```sh
 python3 ghs_pcm.py --annex B --clock-ppm 50
 python3 ghs_pcm.py --annex C --startup-only
+python3 ghs_pcm.py --remote-modes CBA --central-modes AB
 python3 gdmt_init.py --annex B --aal5-up annex_b.py --superframes 4
 ```
 
-Both peers are configured for the same carrier family. G.hs negotiates the
-training and transport options using A43, B43 or C43 and the corresponding
-SPar. Automatic discovery across families is outside this bench.
+With `--annex`, both peers offer one annex. G.hs negotiates the training
+and transport options using A43, B43 or C43 and the corresponding SPar.
+
+With `--remote-modes` and `--central-modes`, each peer offers several
+annexes, the remote's in order of preference. Each peer modulates the
+carrier sets of every annex it offers with the same bits (G.994.1 §6.2).
+Each receiver records which of the peer's carrier sets are present.
+CL and CLR set one SPar(1) bit per annex, each followed by its own Par(2)
+block. Receivers skip the Par(2) blocks of modes they do not implement,
+such as G.992.2. The remote selects the first annex in its list that both
+CL and CLR offer and whose downstream carrier set it heard. That last
+condition is a bench choice. If the peers share no carrier set, neither
+detects the other and G.hs times out. `gdmt_init.py` and
+`annex_c_bench.py` still start from a single annex.
 
 Annex B runs through the shared initialization state machines. The FDM
 profile uses upstream bins 33–63, downstream bins 65–255 and pilot 96.
