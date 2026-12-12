@@ -1,7 +1,10 @@
+import cmath
 import math
+import random
 import unittest
 
-from ghs_pcm import BLOCK, Receiver, simulate
+from clock_recovery import ReverbClock, offset_ppm
+from ghs_pcm import BLOCK, Receiver, simulate, simulate_negotiation
 from ghs_startup import Signal
 
 
@@ -47,6 +50,40 @@ class PcmStartupTests(unittest.TestCase):
             self.assertNotIn(Signal.R_REQUEST, seen)
             self.assertNotIn(Signal.R_TONE, seen)
             self.assertNotIn(Signal.R_FLAG, seen)
+
+
+class PcmClockTests(unittest.TestCase):
+    def test_weak_noisy_paths_recover_offset_at_both_ends(self):
+        # Gain 0.27 against noise 0.075 leaves about 0.1 rad of phase noise
+        # per carrier, larger than the per-block drift being measured. The
+        # C43 upstream carriers (7 and 9) give the least slope to fit.
+        for annex, ppm, delta in (("A", 50, 1.0), ("B", -80, 1.0), ("C", 50, 2.5)):
+            with self.subTest(annex=annex, ppm=ppm):
+                r, c = simulate_negotiation(8534, -0.27, 0.075, clock_ppm=ppm, annex=annex)
+                self.assertAlmostEqual(offset_ppm(r.rx.clock_rate), ppm, delta=1.0)
+                self.assertAlmostEqual(offset_ppm(c.rx.clock_rate), -ppm, delta=delta)
+
+    def test_reverb_clock_skips_transitions_noise_and_dropouts(self):
+        bins, rate = (72, 88, 96), 50e-6
+        rng = random.Random(7)
+        clock = ReverbClock(bins)
+        n = 0
+        while clock.count < 128:
+            n += 1
+            self.assertLess(n, 400)
+            if n % 37 == 0:
+                self.assertTrue(clock.skip())
+                continue
+            sign = -1 if n // 17 % 2 else 1
+            points = {k: sign * cmath.exp(-1j * math.tau * k * rate * n)
+                      + complex(rng.gauss(0, 0.1), rng.gauss(0, 0.1)) for k in bins}
+            if n % 17 == 0:
+                points = {k: z * 1j for k, z in points.items()}  # a mid-block flip
+            self.assertTrue(clock.observe(points, bipolar=True))
+        self.assertAlmostEqual(clock.correction(), rate, delta=2e-6)
+        for _ in range(ReverbClock.MAX_GAP - 1):
+            self.assertTrue(clock.skip())
+        self.assertFalse(clock.skip())
 
 
 if __name__ == "__main__":

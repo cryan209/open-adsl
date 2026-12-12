@@ -120,36 +120,84 @@ class TimingLoop:
 
 
 class ReverbClock:
-    """Estimate free-running period from the phase slope of a repeated waveform."""
+    """Estimate free-running period from the phase slope of a repeated waveform.
+
+    With ``bipolar`` the waveform may invert between observations. Each
+    block's phase step is folded to the nearer polarity. Until MIN_FIT blocks
+    are accepted, a step that deviates by more than EARLY_GATE on any
+    carrier is skipped. After that, each block is compared with the phase
+    line fitted so far and skipped beyond GATE. These catch polarity
+    transitions inside a block and noise. A block passed to ``skip`` is
+    also skipped. The next block is compared with the last accepted one.
+    The measurement ends after more than MAX_GAP blocks without one.
+    ``count`` counts accepted blocks, and the regression uses each block's
+    actual index. The gates are bench choices.
+    """
+
+    MAX_GAP = 8
+    MIN_FIT = 16
+    EARLY_GATE = 0.5
+    GATE = 0.2
 
     def __init__(self, bins):
         self.bins = tuple(bins)
         self.previous = None
         self.count = 0
+        self.index = 0
+        self.last = 0
+        self.sum_index = 0
+        self.sum_square = 0
         self.phase = dict.fromkeys(self.bins, 0.0)
         self.sum_phase = dict.fromkeys(self.bins, 0.0)
         self.sum_step_phase = dict.fromkeys(self.bins, 0.0)
 
     def observe(self, coefficients, *, bipolar=False):
+        """Return False once more than MAX_GAP blocks in a row are skipped."""
         current = {k: coefficients[k] for k in self.bins}
+        index = self.index
+        self.index += 1
         if self.previous is not None:
             crosses = {k: current[k] * self.previous[k].conjugate() for k in self.bins}
             if bipolar:
-                crosses = {k: z if z.real >= 0 else -z for k, z in crosses.items()}
-            increments = {k: cmath.phase(z) for k, z in crosses.items()}
-            if bipolar and any(abs(angle) > 0.2 for angle in increments.values()):
-                return False
+                # Gate and fold about the fitted phase line once there is one,
+                # so a noisy reference block does not bias later comparisons.
+                expected = self._expected(index)
+                residuals = {k: z * cmath.exp(-1j * expected[k]) for k, z in crosses.items()}
+                residuals = {k: z if z.real >= 0 else -z for k, z in residuals.items()}
+                gate = self.GATE if self.count >= self.MIN_FIT else self.EARLY_GATE
+                if any(abs(cmath.phase(z)) > gate for z in residuals.values()):
+                    return self.index - self.last <= self.MAX_GAP
+                increments = {k: cmath.phase(z) + expected[k] for k, z in residuals.items()}
+            else:
+                increments = {k: cmath.phase(z) for k, z in crosses.items()}
             for k, angle in increments.items():
                 self.phase[k] += angle
                 self.sum_phase[k] += self.phase[k]
-                self.sum_step_phase[k] += self.count * self.phase[k]
+                self.sum_step_phase[k] += index * self.phase[k]
         self.previous = current
+        self.last = index
         self.count += 1
+        self.sum_index += index
+        self.sum_square += index * index
         return True
 
+    def _expected(self, index):
+        """Predicted phase change on each carrier from the last accepted block."""
+        if self.count < self.MIN_FIT:
+            return dict.fromkeys(self.bins, 0.0)
+        drift = -math.tau * self.correction()
+        centered = self.sum_index / self.count
+        return {k: self.sum_phase[k] / self.count + k * drift * (index - centered) - self.phase[k]
+                for k in self.bins}
+
+    def skip(self):
+        """Pass over an unusable block. False once the gap exceeds MAX_GAP."""
+        self.index += 1
+        return self.index - self.last <= self.MAX_GAP
+
     def correction(self):
-        centered = (self.count - 1) / 2
-        variance = self.count * (self.count * self.count - 1) / 12
+        centered = self.sum_index / self.count
+        variance = self.sum_square - centered * self.sum_index
         slope = sum(k * (self.sum_step_phase[k] - centered * self.sum_phase[k]) for k in self.bins)
         rate = -slope / (variance * math.tau * sum(k * k for k in self.bins))
         return bounded_rate(rate)

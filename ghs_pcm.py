@@ -98,6 +98,7 @@ class Receiver:
         self.galf_at = -1000
         self.recover_clock = recover_clock
         self.clock_rate = 0.0
+        self.clock_updates = 0
         self.clock_measurement = None
 
     @property
@@ -212,10 +213,12 @@ class Receiver:
 
     def track_clock(self, current):
         if current is None:
-            self.clock_measurement = None
+            # A short dropout under noise keeps the measurement; silence ends it.
+            if self.clock_measurement is not None and not self.clock_measurement.skip():
+                self.clock_measurement = None
             return
         bins = self.bins
-        if self.clock_measurement is None:
+        if self.clock_measurement is None or self.clock_measurement.bins != tuple(bins):
             self.clock_measurement = clock_recovery.ReverbClock(bins)
         measurement = self.clock_measurement
         # G.hs's sine correlator has the opposite sign to the DMT FFT.
@@ -223,7 +226,13 @@ class Receiver:
         if not measurement.observe(points, bipolar=True):
             self.clock_measurement = None
         elif measurement.count == 128:
-            self.clock_rate = clock_recovery.bounded_rate(self.clock_rate + measurement.correction())
+            # Average the first eight measurements, then track with gain 1/8:
+            # one 128-block fit on the low A43 upstream carriers scatters by
+            # about 1 ppm under noise.
+            self.clock_updates += 1
+            gain = 1 / min(self.clock_updates, 8)
+            self.clock_rate = clock_recovery.bounded_rate(
+                self.clock_rate + gain * measurement.correction())
             self.clock_measurement = None
 
 
