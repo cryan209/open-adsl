@@ -377,6 +377,53 @@ through them, or a model of what they report to the core.
 
 The register semantics above come from the firmware's accesses only.
 
+### Engine microcode
+
+The signal path runs through three microcoded engines: FMC, DMC and RMC.
+Their images are in the component, each headed `XASM version 1.10.2` and a
+build note (`FMC: CorrCRC Merged`, `DMC: INM changes ported to AVx180`,
+`RMC: No Erasure on Sync + Fast FEQ On/Off`). Each image has a code
+section table and a data section table, and each table is a count followed
+by (name, source, offset, length) records. `bme_microcode.sections()` reads
+all 16 sections. There is an init program per engine, plus showtime overlays
+for AVDSL, VDSL2, ADSL2 and retransmission, loaded above the init code.
+The loader at 0x40106a60 copies code to program memory: FMC at 0xe00a8000,
+DMC at 0xe00b0000. It copies data to data memory at 0xe0008040 (FMC),
+0xe0020040 (DMC) and 0xe0078040 (RMC), and writes a 96-byte parameter
+block near the top of each data memory.
+
+All three engines share one instruction set. Instructions are 16-bit
+big-endian words, and code addresses count words. Data addresses count
+bytes from the data base, and data words are 16 bits. So the DMC mailboxes at
+0xe0021300 and the RMC count at 0xe0078780 are words of engine data memory.
+The engines and the Xtensa talk through shared memory. The forms in the
+table below are established by the code's own structure:
+
+| Form | Meaning | Evidence |
+|---|---|---|
+| `0010 h0rr iiiiiiii` | load the low or high byte of a0-a3 | Every init program sets a3 first (FMC 0x1f7c, just below the parameter block at 0x1f80) |
+| `0001 hiii iiiii ddd` | load the low or high byte of d0-d7 | DMC init zeroes d0-d7 and copies d0 into a0-a3 |
+| `1010 t12` | call absolute word address | 62% of targets in fmc_init follow a return or start the entry sequence, against 2% of words |
+| `1100 ccc o9` | branch, offset from its own word; `b0` is unconditional | Poll loops close on the load they re-read |
+| `ce00`, `0e0f` | return through lr, and the DMC handler return | They end functions; `ce00` is `b7` with offset 0 |
+| `4ec2 3238 84c0` | entry: `sub a3, 2; mov d0, lr; st d0, [a3]` | Mirrored by the exit `ld d1, [a3]; mov lr, d1; add a3, 2; ret` |
+| `1000 0b00 rr xxx 000` | `st dX, [aR]` | |
+| `1001 0b0c mm aaa ddd` | `ld dD, [aA]` | |
+
+The FMC main loop at word 0x23 increments the words at 0x2a2 and 0x154.
+The second is the sync count that the Xtensa watchdog reads at
+0xe0008194, which the boot harness now fakes. An indirect call pushes its
+own return address and jumps through lr. About 38% of words are not decoded
+yet: class 5 (compares that set the branch flags), class 4 arithmetic (0x4408 is
+the increment in the counter loop), the class 0xd I/O register accesses
+(port number in the low byte), and classes 0xe, 0xf and 7, which may drive
+the FIFO, FFT and DMA hardware. Branch conditions 1 to 6 and the load
+modes are also open. Running the engines needs all of these, and the
+hardware ones can only be worked out from how the code uses them.
+
+`python3 bme_microcode.py` lists the sections, and `python3 bme_microcode.py fmc_init`
+disassembles one.
+
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code
 was run. The 7390 probe cannot be assumed to work on Lantiq firmware.
