@@ -26,7 +26,16 @@ IFFT = 0x9a860        # Plan setup, then the transform. Called from 0x99fa1.
 IFFT_CODE = ((IFFT, 0x9a8f6), (0x9b7a8, 0x9c3a8), (0xfb1a8, 0xfb208), (0xfb31c, 0xfb344))
 IFFT_TABLES = (TABLE, 0x14bfc0)    # Twiddles, then the radix schedules.
 FACTORS = ((4, 256), (4, 64), (4, 16), (4, 4), (4, 1))
-STUB, STATE, FIN, FOUT, STACK = 0xa0000, 0x1a0000, 0x1a2000, 0x1a3000, 0x1f0000
+KF_WORK = 0x9c37c     # kf_work(Fout, f, 1, in_stride, st->factors, st) wrapper.
+RADICES = (2, 3, 4, 5)  # 0x9b7a8, 0x9baf8, 0x9b864 and 0x9bcb4. 0x9c14c is generic.
+# Plans reaching every butterfly in each position: (name, factors).
+PLANS = (("2x3x5", ((2, 15), (3, 5), (5, 1))), ("5x3x2", ((5, 6), (3, 2), (2, 1))),
+         ("4x5x3", ((4, 15), (5, 3), (3, 1))), ("5^4", ((5, 125), (5, 25), (5, 5), (5, 1))),
+         ("3^6", tuple((3, 3**k) for k in range(5, -1, -1))),
+         ("2^10", tuple((2, 2**k) for k in range(9, -1, -1))))
+STUBS = {IFFT: 0xa0000, KF_WORK: 0xa0008}
+STATE, FIN, FOUT, STACK = 0x1a0000, 0x1a2000, 0x1a3000, 0x1f0000
+MAX_POINTS = 1024     # FIN and FOUT each hold 4 KiB.
 
 
 def coefficients(data):
@@ -106,45 +115,126 @@ def wrap16(x):
     return (x+0x8000 & 0xffff) - 0x8000
 
 
-def ifft_model(x):
-    """The firmware's 1024-point inverse FFT, bit for bit: KISS FFT's radix-4
-    kf_work with 16-bit samples, truncating x/4 on every butterfly input and
-    (ac-bd+2^14)>>15 complex multiplies. Output is the inverse DFT over 1024."""
-    if len(x) != 1024:
-        raise ValueError("expected 1024 complex samples")
-    tw = [(int(32767*math.cos(math.tau*k/1024)), int(32767*math.sin(math.tau*k/1024)))
-          for k in range(1024)]
-    out = [None]*1024
+def trunc_div(v, k):
+    """C division, as the firmware's shifts and __divsi3 (0xfb1a8) round."""
+    return -(-v//k) if v < 0 else v//k
 
-    def quarter(v):
-        return -(-v//4) if v < 0 else v//4
+
+def kiss_twiddles(n, inverse=True):
+    """KISS FFT's fixed-point twiddles for an n-point plan."""
+    sign = 1 if inverse else -1
+    return [(math.floor(.5 + 32767*math.cos(math.tau*k/n)),
+             math.floor(.5 + 32767*math.sin(sign*math.tau*k/n))) for k in range(n)]
+
+
+def check_plan(n, factors):
+    factors = [tuple(f) for f in factors]
+    if not factors or factors[-1][1] != 1 or factors[0][0]*factors[0][1] != n or any(
+            p not in RADICES or m != q*r for (p, m), (q, r) in zip(factors, factors[1:]+[(1, 1)])):
+        raise ValueError("factors must multiply out to the size using radices 2 to 5")
+    return factors
+
+
+def kiss_model(x, factors, twiddles, inverse=True):
+    """The firmware's kf_work, bit for bit, for radices 2, 3, 4 and 5.
+
+    KISS FFT with 16-bit samples, except that every butterfly divides its
+    inputs by the radix with C truncation, and radix 3 halves by truncation.
+    Products add 2^14 and shift right by 15. Sums wrap to 16 bits."""
+    n = len(x)
+    factors = check_plan(n, factors)
+    if len(twiddles) < n:
+        raise ValueError("need one twiddle per output")
+    tw, out = twiddles, [None]*n
 
     def mul(a, b):
         return (wrap16(a[0]*b[0] - a[1]*b[1] + (1 << 14) >> 15),
                 wrap16(a[0]*b[1] + a[1]*b[0] + (1 << 14) >> 15))
 
+    def scale(v, c):
+        return wrap16(v*c + (1 << 14) >> 15)
+
     def add(a, b, sign=1):
         return wrap16(a[0] + sign*b[0]), wrap16(a[1] + sign*b[1])
+
+    def inputs(start, k, m, p):
+        return [(trunc_div(out[i][0], p), trunc_div(out[i][1], p))
+                for i in range(start+k, start+k+p*m, m)]
+
+    def bfly2(start, stride, m):
+        for k in range(m):
+            a, b = inputs(start, k, m, 2)
+            t = mul(b, tw[k*stride])
+            out[start+k], out[start+k+m] = add(a, t), add(a, t, -1)
+
+    def bfly3(start, stride, m):
+        epi = tw[stride*m][1]
+        for k in range(m):
+            a, b, c = inputs(start, k, m, 3)
+            s1, s2 = mul(b, tw[k*stride]), mul(c, tw[2*k*stride])
+            s3, s0 = add(s1, s2), add(s1, s2, -1)
+            half = wrap16(a[0] - trunc_div(s3[0], 2)), wrap16(a[1] - trunc_div(s3[1], 2))
+            s0 = scale(s0[0], epi), scale(s0[1], epi)
+            out[start+k] = add(a, s3)
+            out[start+k+m] = wrap16(half[0] - s0[1]), wrap16(half[1] + s0[0])
+            out[start+k+2*m] = wrap16(half[0] + s0[1]), wrap16(half[1] - s0[0])
+
+    def bfly4(start, stride, m):
+        for k in range(m):
+            a, b, c, d = inputs(start, k, m, 4)
+            s0, s1, s2 = mul(b, tw[k*stride]), mul(c, tw[2*k*stride]), mul(d, tw[3*k*stride])
+            s5, a = add(a, s1, -1), add(a, s1)
+            s3, s4 = add(s0, s2), add(s0, s2, -1)
+            out[start+k], out[start+k+2*m] = add(a, s3), add(a, s3, -1)
+            if inverse:
+                out[start+k+m] = wrap16(s5[0]-s4[1]), wrap16(s5[1]+s4[0])
+                out[start+k+3*m] = wrap16(s5[0]+s4[1]), wrap16(s5[1]-s4[0])
+            else:
+                out[start+k+m] = wrap16(s5[0]+s4[1]), wrap16(s5[1]-s4[0])
+                out[start+k+3*m] = wrap16(s5[0]-s4[1]), wrap16(s5[1]+s4[0])
+
+    def bfly5(start, stride, m):
+        ya, yb = tw[stride*m], tw[2*stride*m]
+        for k in range(m):
+            f = inputs(start, k, m, 5)
+            s1, s2, s3, s4 = (mul(f[j], tw[j*k*stride]) for j in range(1, 5))
+            s7, s10 = add(s1, s4), add(s1, s4, -1)
+            s8, s9 = add(s2, s3), add(s2, s3, -1)
+            out[start+k] = add(f[0], add(s7, s8))
+            s5 = (wrap16(f[0][0] + scale(s7[0], ya[0]) + scale(s8[0], yb[0])),
+                  wrap16(f[0][1] + scale(s7[1], ya[0]) + scale(s8[1], yb[0])))
+            s6 = (wrap16(scale(s10[1], ya[1]) + scale(s9[1], yb[1])),
+                  wrap16(-scale(s10[0], ya[1]) - scale(s9[0], yb[1])))
+            out[start+k+m], out[start+k+4*m] = add(s5, s6, -1), add(s5, s6)
+            s11 = (wrap16(f[0][0] + scale(s7[0], yb[0]) + scale(s8[0], ya[0])),
+                   wrap16(f[0][1] + scale(s7[1], yb[0]) + scale(s8[1], ya[0])))
+            s12 = (wrap16(-scale(s10[1], yb[1]) + scale(s9[1], ya[1])),
+                   wrap16(scale(s10[0], yb[1]) - scale(s9[0], ya[1])))
+            out[start+k+2*m], out[start+k+3*m] = add(s11, s12), add(s11, s12, -1)
+
+    butterflies = {2: bfly2, 3: bfly3, 4: bfly4, 5: bfly5}
 
     def work(start, first, stride, factors):
         p, m = factors[0]
         for q in range(p):
             if m == 1:
-                out[start+q] = x[first+q*stride]
+                out[start+q] = tuple(x[first+q*stride])
             else:
                 work(start+q*m, first+q*stride, stride*p, factors[1:])
-        for k in range(m):
-            a, b, c, d = ((quarter(out[i][0]), quarter(out[i][1]))
-                          for i in range(start+k, start+k+4*m, m))
-            s0, s1, s2 = mul(b, tw[k*stride]), mul(c, tw[2*k*stride]), mul(d, tw[3*k*stride])
-            s5, a = add(a, s1, -1), add(a, s1)
-            s3, s4 = add(s0, s2), add(s0, s2, -1)
-            out[start+k], out[start+k+2*m] = add(a, s3), add(a, s3, -1)
-            out[start+k+m] = wrap16(s5[0]-s4[1]), wrap16(s5[1]+s4[0])
-            out[start+k+3*m] = wrap16(s5[0]+s4[1]), wrap16(s5[1]-s4[0])
+        butterflies[p](start, stride, m)
 
-    work(0, 0, 1, FACTORS)
+    work(0, 0, 1, factors)
     return out
+
+
+def ifft_model(x):
+    """The firmware's 1024-point inverse FFT, bit for bit. Twiddles are the
+    conjugated coefficient table. Output is the inverse DFT over 1024."""
+    if len(x) != 1024:
+        raise ValueError("expected 1024 complex samples")
+    tw = [(int(32767*math.cos(math.tau*k/1024)), int(32767*math.sin(math.tau*k/1024)))
+          for k in range(1024)]
+    return kiss_model(x, FACTORS, tw)
 
 
 def window_vectors():
@@ -181,17 +271,21 @@ def ifft_image(data):
         if DATA <= value < DATA+len(data):
             value += BASE - DATA        # Move data pointers into guest RAM.
         struct.pack_into(">I", image, address, value)
-    offset = (IFFT - STUB - 4) >> 2
-    image[STUB:STUB+3] = bytes((0x58 | offset >> 16 & 3, offset >> 8 & 0xff, offset & 0xff))
+    for target, stub in STUBS.items():
+        offset = (target - stub - 4) >> 2
+        image[stub:stub+3] = bytes((0x58 | offset >> 16 & 3, offset >> 8 & 0xff, offset & 0xff))
     # Overflow8 of the stub's frame reads its caller's stack pointer here.
     struct.pack_into(">I", image, STACK-12, BASE+STACK-0x400)
     return image
 
 
-def emulate_ifft(data, inputs):
-    """Run the firmware IFFT on each 1024-sample input in one paused guest."""
-    with tempfile.TemporaryDirectory() as folder:
-        image, vectors = Path(folder)/"ifft.bin", Path(folder)/"vectors.bin"
+class FFTGuest:
+    """One paused QEMU guest holding the inspected FFT code. Each call writes
+    its inputs, enters through a synthetic CALL8 and stops on return."""
+
+    def __init__(self, data):
+        self.folder = tempfile.TemporaryDirectory()
+        image, vectors = Path(self.folder.name)/"ifft.bin", Path(self.folder.name)/"vectors.bin"
         image.write_bytes(ifft_image(data))
         vectors.write_bytes(window_vectors())
         args = ["qemu-system-xtensaeb", "-cpu", "test_kc705_be", "-M", "sim",
@@ -200,34 +294,83 @@ def emulate_ifft(data, inputs):
                 "-device", f"loader,file={image},addr={BASE:#x},force-raw=on,cpu-num=0",
                 # This CPU's reset VECBASE, where the probe's fault vectored.
                 "-device", f"loader,file={vectors},addr=0x2000,force-raw=on,cpu-num=0"]
-        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
-            try:
-                guest = Guest(proc)
-                done = BASE + STUB + 3
-                if guest.command(f"Z0,{done:x},3") != "OK":
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        try:
+            self.guest = Guest(self.proc)
+            for stub in STUBS.values():
+                if self.guest.command(f"Z0,{BASE+stub+3:x},3") != "OK":
                     raise RuntimeError("breakpoint refused")
-                outputs = []
-                for x in inputs:
-                    if len(x) != 1024:
-                        raise ValueError("expected 1024 complex samples")
-                    raw = b"".join(struct.pack(">hh", *pair) for pair in x)
-                    if guest.command(f"M{BASE+FIN:x},{len(raw):x}:{raw.hex()}") != "OK":
-                        raise RuntimeError("memory write failed")
-                    # a10-a14 become the callee's state, input, output, size, spare.
-                    for index, value in ((0, BASE+STUB), (38, 0), (39, 1), (42, 1 << 18),
-                                         (2, BASE+STACK), (11, BASE+STATE), (12, BASE+FIN),
-                                         (13, BASE+FOUT), (14, 1024), (15, 0)):
-                        guest.put(index, value)
-                    guest.deadline = time.monotonic() + 15
-                    if not guest.command("c").startswith("T05") or guest.get(0) != done:
-                        raise RuntimeError("IFFT did not return to the stub")
-                    out = bytes.fromhex(guest.command(f"m{BASE+FOUT:x},1000"))
-                    outputs.append(list(struct.iter_unpack(">hh", out)))
-                state = struct.unpack(">12i", bytes.fromhex(guest.command(f"m{BASE+STATE:x},30")))
-                return dict(nfft=state[0], inverse=state[1],
-                            factors=list(zip(state[2:12:2], state[3:12:2])), outputs=outputs)
-            finally:
-                proc.kill()
+        except BaseException:
+            self.close()
+            raise
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        self.proc.kill()
+        self.proc.wait()
+        self.folder.cleanup()
+
+    def write(self, address, raw):
+        if self.guest.command(f"M{BASE+address:x},{len(raw):x}:{raw.hex()}") != "OK":
+            raise RuntimeError("memory write failed")
+
+    def read(self, address, size):
+        return bytes.fromhex(self.guest.command(f"m{BASE+address:x},{size:x}"))
+
+    def call(self, target, args):
+        # a10 onwards become the callee's a2 onwards.
+        stub = BASE + STUBS[target]
+        for index, value in ((0, stub), (38, 0), (39, 1), (42, 1 << 18), (2, BASE+STACK),
+                             *((11+i, v) for i, v in enumerate(args))):
+            self.guest.put(index, value)
+        self.guest.deadline = time.monotonic() + 15
+        if not self.guest.command("c").startswith("T05") or self.guest.get(0) != stub+3:
+            raise RuntimeError("FFT did not return to the stub")
+
+    def samples(self, address, x):
+        if not 1 <= len(x) <= MAX_POINTS:
+            raise ValueError(f"expected 1 to {MAX_POINTS} complex samples")
+        self.write(address, b"".join(struct.pack(">hh", *pair) for pair in x))
+
+    def output(self, n):
+        return [tuple(v) for v in struct.iter_unpack(">hh", self.read(FOUT, 4*n))]
+
+    def ifft(self, x):
+        """The stock path: 0x9a860 builds its 1024-point plan, then transforms."""
+        if len(x) != 1024:
+            raise ValueError("expected 1024 complex samples")
+        self.samples(FIN, x)
+        self.call(IFFT, (BASE+STATE, BASE+FIN, BASE+FOUT, 1024, 0))
+        return self.output(1024)
+
+    def plan(self):
+        state = struct.unpack(">12i", self.read(STATE, 48))
+        return dict(nfft=state[0], inverse=state[1],
+                    factors=list(zip(state[2:12:2], state[3:12:2])))
+
+    def kiss(self, x, factors, twiddles, inverse=True):
+        """kf_work on a plan written here: size, inverse flag, factors and twiddles."""
+        factors = check_plan(len(x), factors)
+        if len(twiddles) < len(x):
+            raise ValueError("need one twiddle per output")
+        self.samples(FIN, x)
+        state = struct.pack(f">2i{2*len(factors)}i", len(x), int(inverse), *sum(factors, ()))
+        self.write(STATE, state)
+        self.write(STATE+264, b"".join(struct.pack(">hh", *t) for t in twiddles[:len(x)]))
+        self.call(KF_WORK, (BASE+STATE, BASE+FIN, BASE+FOUT, 1))
+        return self.output(len(x))
+
+
+def emulate_ifft(data, inputs):
+    """Run the firmware IFFT on each 1024-sample input in one paused guest."""
+    with FFTGuest(data) as guest:
+        outputs = [guest.ifft(x) for x in inputs]
+        return dict(guest.plan(), outputs=outputs)
 
 
 def emulate(data):
@@ -271,6 +414,15 @@ if __name__ == "__main__":
         outputs = ifft.pop("outputs")
         ifft["bit_exact"] = all(y == ifft_model(x) for x, y in zip((impulse, noise), outputs))
         ifft["impulse_head"] = outputs[0][:4]
+        radices = {}
+        with FFTGuest(data) as guest:
+            for name, factors in PLANS:
+                n = factors[0][0]*factors[0][1]
+                x = [((k*7919) % 65536 - 32768, (k*104729) % 65536 - 32768) for k in range(n)]
+                radices[name] = all(guest.kiss(x, factors, kiss_twiddles(n, inverse), inverse)
+                                    == kiss_model(x, factors, kiss_twiddles(n, inverse), inverse)
+                                    for inverse in (True, False))
+        ifft["kf_work_bit_exact"] = radices
         print(json.dumps(dict(sha256=hashlib.sha256(data).hexdigest(),
                               coefficients=coefficients(data), guest=emulate(data),
                               ifft=ifft), indent=2))

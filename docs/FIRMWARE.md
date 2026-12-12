@@ -131,9 +131,11 @@ It stores the size and inverse = 1. It copies the radix schedule
 factoring. It conjugates the first 1,024 table pairs as twiddles at state offset 264.
 Then it calls the recursive kf_work at 0x9c290. That dispatches radix 2, 3, 4
 and 5 butterflies and a generic one. 0xfb31c multiplies and 0xfb1a8 divides.
-The radix-4 butterfly at 0x9b864 divides each input by four with C truncation.
-It forms complex products with MUL16S and MAC16, adding 2^14 and shifting
-right by 15. Everything else matches KISS FFT with 16-bit samples.
+Every butterfly divides its inputs by its radix with C truncation: shifts for
+radices 2 and 4, __divsi3 for 3 and 5. Stock KISS FFT multiplies by
+32767/radix and rounds instead. Complex products use MUL16S and MAC16, adding
+2^14 and shifting right by 15. Radix 3 halves its twiddled sum toward zero
+where KISS shifts right. Everything else matches KISS FFT with 16-bit samples.
 
 `emulate_ifft` copies only the code ranges listed in `IFFT_CODE`, their L32R
 literals and the tables. Literals that point into the data segment are rewritten
@@ -143,12 +145,27 @@ window exception handlers. The standard spill handlers are therefore
 assembled at the CPU's reset VECBASE, 0x2000. One QEMU session runs each
 input to a breakpoint after the call.
 
-`ifft_model` reproduces the output bit for bit. The opt-in test covers an
+`ifft_model` reproduces the stock output bit for bit. The opt-in test covers an
 impulse, positive and negative full-scale constants and two full-scale noise
 inputs. The output is the inverse DFT divided by 1,024. Full-scale noise errs
 by up to about six counts. This establishes the arithmetic of one routine on
 supplied inputs. It doesn't establish which tones, scaling or data the
 channel estimator passes in, or that the modem's other transforms share it.
+
+The stock plan reaches only the radix-4 butterfly. `FFTGuest.kiss` writes
+its own plan, with a size, inverse flag, factors and KISS twiddles. It enters
+the kf_work wrapper at 0x9c37c through a second stub at 0xa0008.
+`kiss_model` covers radices 2 to 5. The opt-in test runs 2 to 1,024 points
+through single radices, 3^6, 5^4, 2^10 and mixed orders such as 2×3×5,
+5×3×2, 4×5×3 and 4×4×4×2×2. They also include the 512-point schedule
+(4, 128), (4, 32), (4, 8), (4, 2), (2, 1) stored at offset 0x14bf98, just
+before the 1,024-point one. Each runs forward and inverse on full-scale
+constants and noise. Every output matches. A model that floor-divides
+instead mismatches every plan tried, so the comparison discriminates.
+Which plans the firmware builds at run time is not established. Code that
+reads the 512-point schedule hasn't been identified, and 0x9a860 writes ones over
+that range. These runs check the code on plans written here. Twiddles come from KISS's own formula, not the
+firmware. The generic butterfly at 0x9c14c, used for other radices, has not been run.
 
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code

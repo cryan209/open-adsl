@@ -18,9 +18,14 @@ def inverse_dft(x):
     return [e+t for e, t in zip(even, turn)] + [e-t for e, t in zip(even, turn)]
 
 
-def noise(seed):
+def dft(x, sign):
+    n = len(x)
+    return [sum(complex(*x[k])*cmath.exp(sign*2j*math.pi*j*k/n) for k in range(n)) for j in range(n)]
+
+
+def noise(seed, n=1024):
     rng = random.Random(seed)
-    return [(rng.randint(-32768, 32767), rng.randint(-32768, 32767)) for _ in range(1024)]
+    return [(rng.randint(-32768, 32767), rng.randint(-32768, 32767)) for _ in range(n)]
 
 
 class ProbeTests(unittest.TestCase):
@@ -57,6 +62,33 @@ class ProbeTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "1024"):
             probe.ifft_model(x[:-1])
 
+    def test_mixed_radix_model_tracks_dft(self):
+        for name, factors in probe.PLANS[:3]:
+            n = factors[0][0]*factors[0][1]
+            x = noise(len(name), n)
+            for inverse, sign in ((True, 1), (False, -1)):
+                y = probe.kiss_model(x, factors, probe.kiss_twiddles(n, inverse), inverse)
+                error = max(abs(complex(*a) - e/n) for a, e in zip(y, dft(x, sign)))
+                self.assertLess(error, 6, (name, inverse))   # Fixed seeds, full scale.
+
+    def test_truncating_division_and_halving(self):
+        # Radix 3: -5/3 is -1 and the twiddled sum -3 halves to -1. Floor
+        # division would give -2 for both and move the first output to -5.
+        tw = probe.kiss_twiddles(3)
+        self.assertEqual(probe.kiss_model([(-5, 0), (-9, 0), (0, 0)], [(3, 1)], tw),
+                         [(-4, 0), (0, -3), (0, 3)])
+        self.assertEqual(probe.kiss_model([(-3, 7), (0, 0)], [(2, 1)], probe.kiss_twiddles(2)),
+                         [(-1, 3), (-1, 3)])
+        self.assertEqual(probe.kiss_model([(-4, 0)]*5, [(5, 1)], probe.kiss_twiddles(5))[0], (0, 0))
+
+    def test_plan_checks(self):
+        tw = probe.kiss_twiddles(12)
+        for factors in ([(3, 4), (2, 2)], [(6, 2), (2, 1)], [(3, 4), (4, 1), (1, 1)], []):
+            with self.assertRaisesRegex(ValueError, "radices"):
+                probe.kiss_model([(0, 0)]*12, factors, tw)
+        with self.assertRaisesRegex(ValueError, "twiddle"):
+            probe.kiss_model([(0, 0)]*12, [(3, 4), (4, 1)], tw[:11])
+
     def test_window_vectors_decode(self):
         table = probe.window_vectors()
         listing = {pc: text for start, stop in ((0, 0x10), (0x40, 0x50), (0x80, 0x9e),
@@ -92,6 +124,26 @@ class ProbeTests(unittest.TestCase):
         self.assertEqual(result["factors"], list(probe.FACTORS))
         for x, y in zip(inputs, result["outputs"]):
             self.assertEqual(y, probe.ifft_model(x))
+
+    @unittest.skipUnless(os.getenv("OPEN_ADSL_XTENSA_TEST"), "requires AVM image and QEMU")
+    def test_pinned_radix_2_3_5(self):
+        _, image = probe.fritz_component()
+        plans = (*probe.PLANS, ("2", ((2, 1),)), ("3", ((3, 1),)), ("5", ((5, 1),)),
+                 ("4x4x4x2x2", ((4, 64), (4, 16), (4, 4), (2, 2), (2, 1))),
+                 # The 512-point schedule stored at offset 0x14bf98.
+                 ("512", ((4, 128), (4, 32), (4, 8), (4, 2), (2, 1))))
+        with probe.FFTGuest(image) as guest:
+            for name, factors in plans:
+                n = factors[0][0]*factors[0][1]
+                for inverse in (True, False):
+                    tw = probe.kiss_twiddles(n, inverse)
+                    for x in ([(32767, -32768)]*n, [(-32768, -32768)]*n, noise(n, n)):
+                        with self.subTest(plan=name, inverse=inverse):
+                            self.assertEqual(guest.kiss(x, factors, tw, inverse),
+                                             probe.kiss_model(x, factors, tw, inverse))
+            # The plan written for kf_work doesn't disturb the stock IFFT path.
+            x = noise(4)
+            self.assertEqual(guest.ifft(x), probe.ifft_model(x))
 
 
 if __name__ == "__main__":
