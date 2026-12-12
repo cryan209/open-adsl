@@ -552,14 +552,21 @@ class Bearer:
 
 def run(downstream, upstream, *, dual=True, coded=False, advance=True, hyperframes=1,
         noise=0.001, next_noise=0.005, medley=ac.SYMBOLS, delays=(127, 391), swaps=(), stm_mode=False,
-        eoc_script=(), turnaround=0):
+        eoc_script=(), turnaround=0, ghs=None):
+    """Run the Annex C bench. `ghs` supplies the (remote, central) modems of
+    a G.hs session that already selected Annex C, in place of negotiating."""
     if not 1 <= medley <= 49152 or hyperframes < 1:
         raise ValueError("invalid MEDLEY or hyperframe count")
     if stm_mode and (downstream or upstream):
         raise ValueError("STM cannot carry ATM packets")
     base = TRAINING | AnnexA.STM if stm_mode else DEFAULT_CAPABILITIES
     caps = base if dual else base | ANNEX_OPTION
-    r, c = simulate_negotiation(annex="C", central_capabilities=caps, remote_capabilities=base, noise=noise)
+    if ghs is None:
+        r, c = simulate_negotiation(annex="C", central_capabilities=caps, remote_capabilities=base, noise=noise)
+    else:
+        r, c = ghs
+        if r.negotiation.annex != "C":
+            raise ValueError(f"G.hs selected Annex {r.negotiation.annex}, not Annex C")
     dual = not bool(r.negotiation.selection & ANNEX_OPTION)
     down = Path("C", .7, noise, next_noise, dual, 1, delays[0])
     up = Path("R", -.6, noise, next_noise, dual, 2, delays[1])

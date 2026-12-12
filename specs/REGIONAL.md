@@ -11,6 +11,7 @@ Run from the repository root with Python 3.
 python3 ghs_pcm.py --annex B --clock-ppm 50
 python3 ghs_pcm.py --annex C --startup-only
 python3 ghs_pcm.py --remote-modes CBA --central-modes AB
+python3 adsl_link.py --remote-modes CBA --central-modes AB
 python3 gdmt_init.py --annex B --aal5-up annex_b.py --superframes 4
 ```
 
@@ -26,8 +27,14 @@ block. Receivers skip the Par(2) blocks of modes they do not implement,
 such as G.992.2. The remote selects the first annex in its list that both
 CL and CLR offer and whose downstream carrier set it heard. That last
 condition is a bench choice. If the peers share no carrier set, neither
-detects the other and G.hs times out. `gdmt_init.py` and
-`annex_c_bench.py` still start from a single annex.
+detects the other and G.hs times out.
+
+`python3 adsl_link.py --remote-modes CBA --central-modes AB` continues
+from that G.hs session to SHOWTIME. `gdmt_init.py` initializes Annex A
+or B and `annex_c_bench.py` initializes Annex C. One AAL5 packet is
+checked in each direction. The bench CLIs still take a single `--annex`.
+Annex D restarts in `gdmt_init.py` repeat the discovery with the same
+modes.
 
 Annex B runs through the shared initialization state machines. The FDM
 profile uses upstream bins 33–63, downstream bins 65–255 and pilot 96.

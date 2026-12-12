@@ -1737,6 +1737,7 @@ class Result:
     transmit: dict = None      # SHOWTIME transmit PSD and clipping checks (psd.py).
     training_clock: dict = None # G.dmt REVERB estimates in ppm, by receiving endpoint.
     ghs_clock: dict = None      # G.hs estimates in ppm, by receiving endpoint.
+    ghs_annex: str = None       # G.dmt annex the last G.hs session selected.
     showtime_exit: dict = None # Annex D (time, state, reason) of leaving SHOWTIME, by side.
     transfer_delay: dict = None  # 7.1.4 / 7.2.2 payload delay per direction and buffer.
     elapsed_samples: int = 0  # Physical duration of this G.dmt epoch.
@@ -1914,11 +1915,16 @@ def _advance_mutes(mute, samples):
 
 def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay=None,
         *, remote_capabilities=None, central_capabilities=None, profile=Profile(),
-        max_restarts=TRAIN_TRIES, mute_samples=None, **options):
+        max_restarts=TRAIN_TRIES, mute_samples=None, ghs=None, **options):
     """Negotiate over G.hs PCM, then initialize in a 2.208 MS/s epoch.
 
     The ATU-C always offers both training sequences in CL (10.2.1); limit
     remote_capabilities to R_ACK1 to have the ATU-R select it.
+    Capabilities may be ordered {annex: options} modes, as for
+    ghs_pcm.simulate_negotiation. The annex G.hs selects replaces
+    profile.annex. `ghs` supplies the (remote, central) modems of a
+    negotiation already completed with these capabilities; restarts
+    negotiate afresh.
     After persistent LOS or LOF, start a fresh handshake while any
     remaining line mute is still active. SHOWTIME fault schedules apply
     to the first epoch only.
@@ -1936,11 +1942,14 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
         if attempt:
             trace.append((offset, f"Annex D restart {attempt}: G.hs R-TONES-REQ"))
         try:
-            r, c = simulate_negotiation(
-                delay_samples, gain, noise, reverse_gain, reverse_delay,
-                remote_capabilities=caps, central_capabilities=central, annex=profile.annex,
-                clock_ppm=ppm, recover_clock=profile.clock_recovery,
-                mute_samples={path: (length + 1) // 2 for path, length in mute.items() if length})
+            if attempt or ghs is None:
+                r, c = simulate_negotiation(
+                    delay_samples, gain, noise, reverse_gain, reverse_delay,
+                    remote_capabilities=caps, central_capabilities=central, annex=profile.annex,
+                    clock_ppm=ppm, recover_clock=profile.clock_recovery,
+                    mute_samples={path: (length + 1) // 2 for path, length in mute.items() if length})
+            else:
+                r, c = ghs
         except NegotiationTimeout as exc:
             if not attempt:
                 raise
@@ -1955,6 +1964,10 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
             break
         if not (r.done and c.done and r.negotiation.selection == c.negotiation.selection):
             raise RuntimeError("no agreed post-cleardown handoff")
+        annex = r.negotiation.annex
+        if annex not in ("A", "B"):
+            raise RuntimeError(f"G.hs selected Annex {annex}; initialize it with annex_c_bench.py")
+        profile = replace(profile, annex=annex)
         elapsed = 2 * r.epoch_samples
         mute = _advance_mutes(mute, elapsed)
         if attempt:
@@ -1967,6 +1980,7 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
                             clock_rates=rates, mute_samples=mute, **options)
         if rates:
             result.ghs_clock = {side: clock_recovery.offset_ppm(rate) for side, rate in rates.items()}
+        result.ghs_annex = annex
         trace.extend((offset + sample, event) for sample, event in result.trace)
         needs_restart = result.showtime_exit or (attempt and not result.showtime)
         if not needs_restart or result.power_lost or attempt == max_restarts:
