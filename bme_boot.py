@@ -57,6 +57,7 @@ STUB = 0x2400                  # Scratch code below the firmware.
 
 UARTS = (0xe00a0000, 0xe00a2000)
 SYMBOL_COUNTER = 0xe0078780    # RMC sync count, checked by a watchdog.
+FMC_SYNC = 0xe0008194         # 0xc0de until FMC microcode runs, then a count.
 SYMBOLS_PER_TICK = 40          # 4000 DMT symbols a second, 100 ticks.
 # Host port interface (HPI). A host frame is src, dest, op, -, ctag, len
 # and up to 249 payload bytes, in a buffer the firmware allocates.
@@ -72,6 +73,10 @@ AFE_STATUS_DONE = 0x4          # Bit 0 busy clear, bit 2 read done.
 # Register 0 bits 4-12 are the device ID. The driver accepts 225 and 241.
 # Which part the 7390 carries is not known: 241 is an assumption.
 AFE_ID = 241
+# Eight DMA channels. Control at DMA_CONTROL + 4*ch: bits 16-27 length - 1,
+# bit 12 active, bit 8 done, bit 0 start. Three address registers per
+# channel follow at +0x40, +0x80 and +0xc0. A channel's interrupt is 20 + ch.
+DMA_CONTROL, DMA_CHANNELS, DMA_IRQ = 0xe0030000, 8, 20
 HPI_DEBUG = 0x402cb314         # 2 or more logs every executed host frame.
 LOG = 0x403566a8               # u16 head, then 1000 records of 48 bytes.
 LOG_RECORDS, LOG_SIZE = 1000, 48
@@ -118,6 +123,36 @@ def sites():
     intregs = dict(scan(r"(rsr|wsr) a\d+, (intenable|interrupt|intclear)"))
     ccompare = {a: int(t[-1]) for a, t in scan(r"wsr a\d+, ccompare[01]")}
     return intregs, ccompare
+
+
+# Host API ops, named from strings in their handlers.
+OPS = {3: "apiProvisionPort", 4: "apiEnable", 5: "apiActivate", 6: "apiDeactivate",
+       8: "apiReset", 9: "apiSetSystemInfo", 66: "apiAVMSetDslConfig",
+       75: "apiAVMGetDslStats", 77: "apiAVMGetDslParams", 192: "apiPortStatus",
+       194: "apiSystemStatus", 198: "apiVersions"}
+OK, BAD_PORT, BAD_LENGTH, BAD_VALUE, NOT_PROVISIONED = 0x01, 0x88, 0x8a, 0x8b, 0x8c
+
+
+def system_info(psd_mask=1, ports=1):
+    """apiSetSystemInfo payload (88 bytes, destination 0). Byte 61 is the
+    PSD mask ID, checked against the firmware's table, and byte 62 caps
+    the port count. Customer ID and keys (bytes 0-57) are left zero."""
+    payload = bytearray(88)
+    payload[61], payload[62] = psd_mask, ports
+    return bytes(payload)
+
+
+def provisioning(modes=1, tones=0x11, board=1):
+    """apiProvisionPort payload (130 bytes, destination port + 1). Only the
+    fields the firmware rejects when zero are set: the 32-bit word at
+    bytes 2-5, the tone configuration at byte 79 (transmit in bits 0-1,
+    receive in bits 4-5, each 1 to 4) and the board type at byte 124 (1 or
+    2). What the values select is not established."""
+    payload = bytearray(130)
+    payload[2:6] = struct.pack(">I", modes)
+    payload[79] = tones
+    payload[124] = board
+    return bytes(payload)
 
 
 def cformat(fmt, args):
@@ -175,6 +210,7 @@ class Boot:
         self.venable = self.vpending = 0
         self.armed = set()
         self.symbols = 0
+        self.dma_started = set()
         self.afe = [0] * 32
         self.afe[0] = AFE_ID << 4
         self.intregs, self.ccompare = sites()
@@ -262,6 +298,11 @@ class Boot:
             # Never the same on two reads, so the watchdog sees symbols.
             self.symbols += 1
             return (SYMBOLS_PER_TICK * self.events["timer0"] + self.symbols) & 0xffff
+        if addr == FMC_SYNC and self.mmio.get(addr, 0) != 0xc0de:
+            # The FMC's sync count, which its microcode would advance.
+            self.symbols += 1
+            return (self.mmio.get(addr, 0) + SYMBOLS_PER_TICK * self.events["timer0"]
+                    + self.symbols) & 0xffff
         if addr & ~0xfff in self.console and addr & 0xfff == 20:
             return 0x60                  # 16550 LSR: transmitter empty.
         if addr == AFE_PORT + 12:
@@ -271,6 +312,8 @@ class Boot:
     def store(self, addr, size, value):
         """A device register write."""
         self.mmio[addr] = value
+        if DMA_CONTROL <= addr < DMA_CONTROL + 4 * DMA_CHANNELS and value & 0x1001 == 0x1001:
+            self.dma_started.add((addr - DMA_CONTROL) // 4)
         if addr == AFE_PORT:
             reg = value & 0x1f
             if value & 0x80000000:
@@ -352,6 +395,7 @@ class Boot:
                 self.vpending |= 1 << n
                 if n == 0:
                     self.sync_interrupt()
+                    self.complete_dma()
                 self.armed.discard(n)
                 self.sync()
                 g.put(PC, g.get(epc))
@@ -372,6 +416,17 @@ class Boot:
             g.put(PC, FIRMWARE_VECTORS["user" if pc == USER else "kernel"])
             return None
         return ("stop", pc)
+
+    def complete_dma(self):
+        """Finish every started DMA transfer: set done, raise its interrupt.
+        No data is moved yet; each completes at the tick after its start."""
+        for ch in sorted(self.dma_started):
+            addr = DMA_CONTROL + 4 * ch
+            self.mmio[addr] = self.mmio.get(addr, 0) | 0x100
+            self.vpending |= 1 << (DMA_IRQ + ch)
+            self.events[f"dma{ch}"] += 1
+        self.dma_started.clear()
+        self.sync()
 
     def raise_interrupt(self, bit):
         self.vpending |= 1 << bit
@@ -418,6 +473,21 @@ class Boot:
                 if frame[2] == op and frame[4] == ctag:
                     return frames
         return frames
+
+    def start_line(self, port=0):
+        """Set system information, provision and enable a port. Enabling
+        starts the line in G.hs; no reply to it has been seen. Returns the
+        reply status of each step, None where none came."""
+        self.receive()
+        steps = (("system info", 0, 9, system_info(), 120),
+                 ("provision", port + 1, 3, provisioning(), 60),
+                 ("enable", port + 1, 4, b"", 60))
+        statuses = {}
+        for ctag, (name, dest, op, payload, ticks) in enumerate(steps, 1):
+            frames = self.request(0, dest, op, ctag, payload, ticks)
+            reply = [f for f in frames if f[2] == op and f[4] == ctag]
+            statuses[name] = reply[0][3] if reply else None
+        return statuses
 
     def run(self, seconds=10.0, ticks=None):
         """Run for `seconds` of host time or until `ticks` timer interrupts.

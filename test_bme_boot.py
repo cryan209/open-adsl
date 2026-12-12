@@ -18,6 +18,35 @@ class FormatTests(unittest.TestCase):
         self.assertIsNone(bme_boot.string_at(bme_boot.LOAD - 4, data))
 
 
+class PayloadTests(unittest.TestCase):
+    def test_bring_up_payloads(self):
+        info = bme_boot.system_info(psd_mask=3, ports=2)
+        self.assertEqual((len(info), info[61], info[62]), (88, 3, 2))
+        prov = bme_boot.provisioning()
+        self.assertEqual(len(prov), 130)
+        self.assertEqual((prov[2:6], prov[79], prov[124]), (b"\0\0\0\1", 0x11, 1))
+
+
+@unittest.skipUnless(PINNED, "requires AVM image and QEMU")
+class LineTests(unittest.TestCase):
+    def test_enable_starts_g_hs(self):
+        with bme_boot.Boot() as boot:
+            self.assertEqual(boot.run(120, ticks=150)[0], "ticks")
+            statuses = boot.start_line()
+            self.assertEqual(statuses["system info"], bme_boot.OK)
+            self.assertEqual(statuses["provision"], bme_boot.OK)
+            self.assertEqual(boot.word(0x4018ff74), 1)        # Port 0 enabled.
+            self.assertEqual(boot.run(120, ticks=boot.events["timer0"] + 30)[0], "ticks")
+            text = [t for _, t in boot.log()]
+            # System info loads the FMC and DMC microcode engines.
+            self.assertTrue(any(t.startswith("loading FMC") for t in text))
+            self.assertTrue(any(t.startswith("loading DMC") for t in text))
+            self.assertIn("xdslProvImportDb(VTU_R) PILOTS = 360 520 700 800", text)
+            self.assertTrue(any("XDSL_PROTO_GHS_IDLE" in t for t in text))
+            self.assertIn("0 : Try Normal GHS 1:fffff7ff", text)
+            self.assertFalse(any("shut down" in t for t in text))
+
+
 @unittest.skipUnless(PINNED, "requires AVM image")
 class ImageTests(unittest.TestCase):
     def test_copy_table(self):

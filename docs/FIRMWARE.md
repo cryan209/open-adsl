@@ -306,16 +306,17 @@ host clears it.
 
 `Boot.send`, `Boot.receive` and `Boot.request` drive this. After boot the
 firmware has posted op 0x4c with payload 05 00 00 00. A reply echoes op and
-ctag and puts a status in byte 3. A sweep of ops 3 to 255 with empty
-payloads gave:
+ctag and puts a status in byte 3. The destination byte is 0 for system-wide
+ops and port + 1 for port ops. A sweep of ops 3 to 255 with destination 0
+and empty payloads gave:
 
 | Status | Ops | Reading |
 |---|---|---|
 | 0x01 | 21, 23, 24, 75, 77, 194, 198, 203 | Success, 24, 75, 77, 198 and 203 with data |
-| 0x88 | 31 ops, among them 3-6 and 192-207 | Payload length rejected |
+| 0x88 | 31 ops, among them 3-6 and 192-207 | Port op sent to destination 0 |
 | 0x89 | 204 ops | No handler |
 | 0xa0 | 48-52, 204 | Not established |
-| 0x8a | 9, 126, 196 | Not established |
+| 0x8a | 9, 126, 196 | Payload length rejected |
 
 Op 198 returns the version text:
 
@@ -330,8 +331,50 @@ IFE<num:Dev.Rev> <0:241.0>
 The AFE fields echo the modelled ID. Setting 0x402cb314 to 2 makes the
 firmware log `API: Executing src() dest() op() ctag() len()` for each frame.
 
-Not yet modelled: the payloads of the commands that need arguments, the
-DMA and channel engines behind interrupts 8 and 20 to 27, and AFE samples.
+The handlers name themselves in their log strings. Among them are
+apiProvisionPort (3), apiEnable (4), apiActivate (5), apiDeactivate (6),
+apiReset (8), apiSetSystemInfo (9), apiPortStatus (192) and apiVersions (198).
+
+#### Starting a line
+
+`Boot.start_line` sends three ops, and each step needed something modelled
+or found:
+
+1. apiSetSystemInfo, 88 bytes to destination 0. Byte 61 is a PSD mask ID
+   from the firmware's table, and 1 is accepted. Byte 62 caps the port count. The
+   log then shows the customer ID and keys, the band plan, gains and PSD
+   mask, and one port at 8,192 samples a sync and 4,096 tones. It sets port 0 in
+   the mask at 0x4018ff74, which provisioning checks. The DMT driver then
+   needs a free DMA channel. A channel at 0xe0030000 + 4·ch is free if bit 12
+   (active) is clear, or if bit 12 and bit 8 (done) are both set. Without
+   completion it logged `Selected DMA Channel not available 0` and shut down
+   with errno 314. The harness sets done and raises interrupt 20 + ch at the
+   tick after a start. No data moves. The firmware then loads microcode into two
+   engines, `FMC: CorrCRC Merged` to 0xe00a8000 and `DMC: INM changes ported
+   to AVx180` to 0xe00b0000, with data at 0xe0008040 and 0xe0020040. The
+   FMC data overwrites the `0xc0de` heartbeat at 0xe0008194, which then
+   becomes the FMC sync count that a watchdog checks. Without a model it
+   logged `Fmc Sync 0 0x0000` and shut down with errno 20. The harness advances it
+   like the RMC count.
+2. apiProvisionPort, 130 bytes to destination 1. The payload is zeros apart
+   from three fields the firmware rejects with status 0x8b when they are wrong:
+   a non-zero word at bytes 2-5, a tone configuration at byte 79 and a board
+   type of 1 or 2 at byte 124. In the tone configuration the transmit set is
+   bits 0-1 and the receive set bits 4-5, each 1 to 4. The offsets were
+   measured with breakpoints at the checks. What the values select is not
+   established. The reply is OK, preceded by an apiPortStatus frame with payload
+   fb 00.
+3. apiEnable, empty, to destination 1. The log shows `Mgr(0): 0 -> 2`,
+   `state change 2 = XDSL_PROTO_GHS_IDLE`, the VTU-R G.hs pilots 360, 520,
+   700 and 800 and `Try Normal GHS`. No reply to this op has been seen.
+   apiActivate afterwards returns 0x82 and logs `startLine: 130`.
+
+The line then waits in G.hs idle for 1,000 ticks and logs nothing more. On
+this build the Xtensa core is the controller: the sample FIFOs, the DMA
+and the microcoded FMC, DMC and RMC engines carry the signal. Their
+microcode has not been decoded. Reaching G.hs needs a receive sample path
+through them, or a model of what they report to the core.
+
 The register semantics above come from the firmware's accesses only.
 
 The Vigor .all files have no directly visible ELF header. Their version
