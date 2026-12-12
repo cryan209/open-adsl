@@ -214,6 +214,69 @@ Findings, checked by the opt-in `FindingTests`:
 The block scaling is the bench's choice. How the modem scales its
 transforms, and whether its transmit path uses this code, is not established.
 
+### Booting the whole BME image
+
+`bme_boot.py` runs the 7390 modem image from its reset vector in QEMU.
+It boots, starts its RTOS and runs every initialisation task, then idles
+waiting for the host.
+
+```sh
+python3 bme_boot.py 30                  # consoles, firmware log, devices
+OPEN_ADSL_XTENSA_TEST=1 python3 -m unittest test_bme_boot
+```
+
+The image is loaded whole at 0x40010060. Words in the image point at
+function entries 2,472 times at that base, against at most 269 at
+the other bases tried. The reset code walks a copy table at 0x4015519c and
+jumps to `_start` at 0x40108860. The table places nine vector bytes and
+literals at 0x40001000 to 0x40004000, the window handlers at 0x40005000,
+and four overlays at 0x60000000 to 0x60023fba. `_start`, at component offset 0xf8800,
+clears BSS from 0x401ac998 to 0x403fca18 and enters the scheduler.
+
+The core is XEA1. Its handlers return with RFUE, and the user vector stub
+dispatches on EXCCAUSE: 1 syscall, 4 level-1 interrupt, 5 alloca. The
+interrupt prioritiser at 0x60023f7e takes the lowest pending enabled bit,
+clears it and masks it, and the dispatcher calls the handler registered
+for that bit. In the booted image those are:
+
+| Bit | Handler | Evidence |
+|---|---|---|
+| 0 | 0x40108c04 | CCOMPARE0 tick, period 0x195460 cycles (100 Hz) |
+| 1 | 0x400cc5c0 | Disarms CCOMPARE1 |
+| 8 | 0x401067ac | Walks two descriptor channels, a DMA engine |
+| 9 | 0x600232b4 | Clears bit 0 at 0xe0070002 and posts a semaphore |
+| 20-27 | 0x60023518 | One per channel register at 0xe0030000 |
+
+QEMU's test_kc705_be core is XEA2 with another interrupt map, so the
+harness emulates the differences through the debug channel. It emulates
+RFUE, skips CACHEATTR and passes QEMU's exceptions to the firmware's stubs.
+QEMU's CCOMPARE0 and CCOMPARE1 are bits 6 and 10 at levels 2 and 3. Their
+traps set the firmware's bit 0 or 1 in virtual interrupt registers and
+gate QEMU's level-1 software interrupt, bit 7. So QEMU masks interrupts
+exactly as the firmware's PS asks. The harness emulates the 33
+INTENABLE, INTERRUPT and INTCLEAR accesses in the image against the virtual
+registers. `-icount shift=5` gives about 1.3 cycles per instruction. The
+tick then runs at about a seventh of real time.
+
+Device registers from 0xe0000000 fault on this core and the harness models
+them. A store is kept for later loads. Two 16550 UARTs, with registers 4 bytes
+apart, print `Application Init` and `Trace console init`. The firmware's own printf
+writes a 1,000-record ring at 0x403566ac, which the harness decodes.
+The log shows four ports, 4,096 samples a sync and 2,048 tones. It then
+creates the OAMP, HPI transmit and receive, EOC and slicer tasks.
+
+A watchdog at 0x400ed724 reads the receive core's 16-bit sync count at
+0xe0078780. If two readings match it logs `Rmc Sync1:1 Sync2: 1` and shuts
+down with errno 17. Without a model this happened at tick 119. The harness
+advances the counter 40 a tick, 4,000 symbols a second, plus one on each
+read. A second check wants `0xc0de` at 0xe0008194, which the firmware
+writes itself. With these models the image idles past 150 ticks with no
+fatal error.
+
+Not yet modelled: the host message interface the HPI tasks wait on, the DMA
+and channel engines behind interrupts 8, 9 and 20 to 27, and the AFE. The
+register semantics above come from the firmware's accesses only.
+
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code
 was run. The 7390 probe cannot be assumed to work on Lantiq firmware.

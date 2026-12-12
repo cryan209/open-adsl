@@ -1,0 +1,400 @@
+"""Boot the FRITZ!Box 7390 BME modem image from reset in QEMU.
+
+The image is loaded whole at 0x40010060, where its own pointers place it,
+and starts at offset zero: the reset code copies the vector stubs, window
+handlers and the 0x60000000 overlays from its copy table, clears BSS and
+starts the RTOS. QEMU's test_kc705_be core differs from the BME core, and
+this harness stands in for the differences through the debug channel:
+
+* The firmware is XEA1. RFUE, its return from a user exception, is not an
+  XEA2 instruction, so it is emulated at breakpoints on the three handler
+  exits. Exceptions QEMU raises at its own vectors are passed to the
+  firmware's stubs at 0x40001000 (kernel) and 0x40002000 (user).
+* The firmware's timers are interrupts 0 and 1 at level 1. QEMU raises
+  CCOMPARE0 and CCOMPARE1 on bits 6 and 10 at levels 2 and 3. Their traps
+  mark the firmware's bit pending and gate QEMU's level-1 software interrupt
+  (bit 7) through INTENABLE, so QEMU applies the firmware's own masking.
+  Every firmware access to INTENABLE, INTERRUPT and INTCLEAR is emulated
+  against those virtual registers.
+* CACHEATTR does not exist on this core and is skipped.
+* Device registers at 0xe0000000 fault on this core and are emulated:
+  a store keeps its value for later loads. The two 16550 UARTs collect
+  console output, and the receive core's symbol counter advances.
+
+`-icount shift=5` makes CCOUNT advance about 1.3 cycles per instruction.
+The firmware's 100 Hz tick then runs at about one seventh of real time.
+"""
+import collections
+import functools
+import os
+import re
+import struct
+import subprocess
+import sys
+import tempfile
+import time
+
+import xtensa_probe as probe
+from firmware_reference import fritz_component
+from xtensa_disasm import decode
+
+LOAD = 0x40010060
+COPY_TABLE = 0x4015519c        # (dst, end, src) triples, zero terminated.
+CODE_END = 0x127b10            # Component offset where strings begin.
+WINDOW_VECTORS = 0x190ae0      # Component offset of the firmware's 0x40005000.
+FIRMWARE_VECTORS = {"kernel": 0x40001000, "user": 0x40002000}
+RFUE = (0x40108ab2, 0x60023a31, 0x60023e82)
+
+# test_kc705_be GDB register numbers, measured against QEMU 11.1.1.
+PC, PS, EPC1, EPC2, EPC3 = 0, 42, 85, 86, 87
+EPS2, EPS3, INTENABLE, EXCCAUSE, EXCVADDR, A = 93, 94, 110, 112, 118, 124
+# This core's vectors at its reset VECBASE 0x2000.
+LEVEL2, LEVEL3, KERNEL, USER, DOUBLE = 0x2180, 0x21c0, 0x2300, 0x2340, 0x23c0
+SOFT_BIT = 0x80                # QEMU's level-1 software interrupt.
+# Firmware timer n: QEMU's CCOMPAREn bit, vector and return registers.
+TIMERS = {0: (0x40, LEVEL2, EPC2, EPS2), 1: (0x400, LEVEL3, EPC3, EPS3)}
+STUB = 0x2400                  # Scratch code below the firmware.
+
+UARTS = (0xe00a0000, 0xe00a2000)
+SYMBOL_COUNTER = 0xe0078780    # RMC sync count, checked by a watchdog.
+SYMBOLS_PER_TICK = 40          # 4000 DMT symbols a second, 100 ticks.
+LOG = 0x403566a8               # u16 head, then 1000 records of 48 bytes.
+LOG_RECORDS, LOG_SIZE = 1000, 48
+
+
+@functools.cache
+def image():
+    return fritz_component()[1]
+
+
+def copy_table(data=None):
+    """The reset code's (runtime address, component offset, length) copies."""
+    data = image() if data is None else data
+    out, o = [], COPY_TABLE - LOAD
+    while True:
+        dst, end, src = struct.unpack_from(">3I", data, o)
+        o += 12
+        if not (dst or end or src):
+            return out
+        out.append((dst, src - LOAD, end - dst))
+
+
+def code_regions(data=None):
+    """Executable (runtime address, component offset, length) ranges."""
+    data = image() if data is None else data
+    return [(LOAD, 0, CODE_END)] + [r for r in copy_table(data) if r[0] >= 0x60000000]
+
+
+def scan(pattern, data=None):
+    """Runtime addresses of RST-format instructions whose text matches."""
+    data = image() if data is None else data
+    hits = []
+    for dst, off, n in code_regions(data):
+        for i in range(off, off + n - 2):
+            if data[i] >> 4 == 0 and data[i+2] in (0x00, 0x30, 0x31):
+                if re.fullmatch(pattern, decode(data, i)[1]):
+                    hits.append((dst - off + i, decode(data, i)[1]))
+    return hits
+
+
+@functools.cache
+def sites():
+    """Interrupt-register accesses and timer writes the harness emulates."""
+    intregs = dict(scan(r"(rsr|wsr) a\d+, (intenable|interrupt|intclear)"))
+    ccompare = {a: int(t[-1]) for a, t in scan(r"wsr a\d+, ccompare[01]")}
+    return intregs, ccompare
+
+
+def cformat(fmt, args):
+    """Render a C printf format against 32-bit argument words."""
+    args = list(args)
+
+    def conv(m):
+        spec = m.group(0)
+        if spec == "%%":
+            return "%"
+        v = args.pop(0) if args else 0
+        kind = spec[-1]
+        if kind == "s":
+            text = string_at(v)
+            return text if text is not None else f"<str@{v:x}>"
+        if kind == "p":
+            return f"{v:#x}"
+        if kind == "c":
+            return chr(v & 0xff)
+        if kind in "di":
+            v -= (v & 0x80000000) << 1
+        return ("%" + spec[1:].replace("l", "").replace("u", "d")) % v
+    return re.sub(r"%[-+ #0]*\d*(?:\.\d+)?l*[diuxXcsp%]", conv, fmt)
+
+
+def string_at(addr, data=None):
+    """A NUL-terminated string from the image, or None outside it."""
+    data = image() if data is None else data
+    o = addr - LOAD
+    if 0 <= o < len(data) and b"\0" in data[o:o+512]:
+        return data[o:data.index(b"\0", o)].decode("latin1")
+    return None
+
+
+class Boot:
+    """The BME image running from reset. Use as a context manager."""
+
+    def __init__(self, log=None):
+        data = image()
+        self.file = tempfile.NamedTemporaryFile(suffix=".bin")
+        self.file.write(data)
+        self.file.flush()
+        args = ["qemu-system-xtensaeb", "-cpu", "test_kc705_be", "-M", "sim", "-m", "2G",
+                "-S", "-icount", "shift=5", "-display", "none", "-nodefaults", "-nic", "none",
+                "-monitor", "none", "-gdb", "stdio",
+                "-device", f"loader,file={self.file.name},addr={LOAD:#x},force-raw=on,cpu-num=0"]
+        if log:
+            args += ["-d", "int,unimp,guest_errors", "-D", log]
+        self.proc = subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        self.g = probe.Guest(self.proc)
+        self.events = collections.Counter()
+        self.mmio = {}
+        self.accesses = collections.Counter()
+        self.console = {u: bytearray() for u in UARTS}
+        self.venable = self.vpending = 0
+        self.armed = set()
+        self.symbols = 0
+        self.intregs, self.ccompare = sites()
+        self.write(0x2000, data[WINDOW_VECTORS:WINDOW_VECTORS+0x180])
+        # QEMU's level-1 software interrupt stays pending; INTENABLE gates it.
+        self.write(STUB, bytes.fromhex("05e231"))             # wsr a5, intset
+        self.g.put(PC, STUB)
+        self.g.put(A+5, SOFT_BIT)
+        self.g.command("s")
+        stops = [LEVEL2, LEVEL3, KERNEL, USER, DOUBLE, *RFUE, *self.intregs, *self.ccompare]
+        for bp in stops:
+            if self.g.command(f"Z0,{bp:x},3") != "OK":
+                raise RuntimeError(f"breakpoint at {bp:#x} refused")
+        self.g.put(PS, 0x1f)
+        self.g.put(PC, LOAD)
+        self.sync()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self.close()
+
+    def close(self):
+        if self.proc.poll() is None:
+            self.proc.kill()
+        self.proc.wait()
+        for pipe in (self.proc.stdin, self.proc.stdout):
+            pipe.close()
+        self.file.close()
+
+    def write(self, addr, raw):
+        if self.g.command(f"M{addr:x},{len(raw):x}:{raw.hex()}") != "OK":
+            raise RuntimeError(f"guest write at {addr:#x} failed")
+
+    def read(self, addr, n):
+        out = bytearray()
+        while len(out) < n:             # Keep replies within one packet.
+            size = min(n - len(out), 0x800)
+            out += bytes.fromhex(self.g.command(f"m{addr+len(out):x},{size:x}"))
+        return bytes(out)
+
+    def word(self, addr):
+        return struct.unpack(">I", self.read(addr, 4))[0]
+
+    def insn(self, pc):
+        return decode(self.read(pc, 4), pc, pc)
+
+    def sync(self):
+        """Program QEMU's INTENABLE from the virtual interrupt state."""
+        real = sum(TIMERS[n][0] for n in self.armed)
+        if self.vpending & self.venable:
+            real |= SOFT_BIT
+        self.g.put(INTENABLE, real)
+
+    def resume_after(self, pc, length):
+        self.g.put(PC, pc + length)
+        self.g.put(PS, self.g.get(PS) & ~0x10)       # Leave the exception.
+
+    def step_over(self, pc):
+        self.g.command(f"z0,{pc:x},3")
+        self.g.command("s")
+        self.g.command(f"Z0,{pc:x},3")
+
+    def intreg(self, pc):
+        op, t, reg = re.fullmatch(r"(rsr|wsr) a(\d+), (\w+)", self.intregs[pc]).groups()
+        t = int(t)
+        if op == "rsr":
+            self.g.put(A+t, self.venable if reg == "intenable" else self.vpending)
+        else:
+            v = self.g.get(A+t)
+            if reg == "intenable":
+                self.venable = v
+            elif reg == "interrupt":     # INTSET
+                self.vpending |= v
+            else:
+                self.vpending &= ~v
+            self.sync()
+        self.events[reg] += 1
+        self.g.put(PC, pc + 3)
+
+    def load(self, addr, size):
+        """A device register read."""
+        if addr == SYMBOL_COUNTER:
+            # Never the same on two reads, so the watchdog sees symbols.
+            self.symbols += 1
+            return (SYMBOLS_PER_TICK * self.events["timer0"] + self.symbols) & 0xffff
+        if addr & ~0xfff in self.console and addr & 0xfff == 20:
+            return 0x60                  # 16550 LSR: transmitter empty.
+        return self.mmio.get(addr, 0)
+
+    def store(self, addr, size, value):
+        """A device register write."""
+        self.mmio[addr] = value
+        uart = addr & ~0xfff
+        if uart in self.console and addr == uart and not self.mmio.get(uart+12, 0) & 0x80:
+            self.console[uart].append(value & 0xff)
+
+    def device(self, epc, length, text):
+        m = re.fullmatch(r"(l32i|s32i|l16ui|l16si|s16i|l8ui|s8i)(?:\.n)? a(\d+), a\d+, -?\d+", text)
+        if not m:
+            return False
+        op, t = m.group(1), int(m.group(2))
+        addr = self.g.get(EXCVADDR)
+        size = {"32": 4, "16": 2, "8": 1}[re.search(r"32|16|8", op).group()]
+        if op.startswith("s"):
+            self.store(addr, size, self.g.get(A+t) & ((1 << 8*size) - 1))
+            self.accesses[("w", addr)] += 1
+        else:
+            value = self.load(addr, size) & ((1 << 8*size) - 1)
+            if op == "l16si" and value & 0x8000:
+                value -= 0x10000
+            self.g.put(A+t, value & 0xffffffff)
+            self.accesses[("r", addr)] += 1
+        self.resume_after(epc, length)
+        return True
+
+    def cont(self, seconds):
+        """Continue; interrupt after `seconds` of host time. True if stopped by us."""
+        g = self.g
+        g.proc.stdin.write(b"$c#63")
+        g.proc.stdin.flush()
+        g.deadline = time.monotonic() + probe.Guest.TIMEOUT
+        if g.read(1) != b"+":
+            raise RuntimeError("QEMU packet rejected")
+        g.deadline = time.monotonic() + seconds
+        interrupted = False
+        try:
+            g.read(1)
+        except TimeoutError:
+            g.proc.stdin.write(b"\x03")
+            g.proc.stdin.flush()
+            g.deadline = time.monotonic() + probe.Guest.TIMEOUT
+            g.read(1)
+            interrupted = True
+        g.read_until(b"#")
+        g.read(2)
+        g.proc.stdin.write(b"+")
+        g.proc.stdin.flush()
+        return interrupted
+
+    def handle(self, pc):
+        """Service one stop. Returns a reason to stop, or None to carry on."""
+        g = self.g
+        if pc in self.intregs:
+            self.intreg(pc)
+            return None
+        if pc in self.ccompare:
+            # The real write clears QEMU's pending timer bit and rearms it.
+            n = self.ccompare[pc]
+            self.step_over(pc)
+            self.armed.add(n)
+            self.sync()
+            self.events[f"ccompare{n}"] += 1
+            return None
+        if pc in RFUE:
+            # XEA1 return from user exception: to EPC1, interrupts open.
+            self.events["rfue"] += 1
+            g.put(PC, g.get(EPC1))
+            g.put(PS, (g.get(PS) & ~0x1f) | 0x20)
+            return None
+        for n, (_, vector, epc, eps) in TIMERS.items():
+            if pc == vector:
+                # Disarmed until the firmware writes CCOMPAREn again.
+                self.events[f"timer{n}"] += 1
+                self.vpending |= 1 << n
+                self.armed.discard(n)
+                self.sync()
+                g.put(PC, g.get(epc))
+                g.put(PS, g.get(eps))
+                return None
+        if pc in (KERNEL, USER):
+            epc, cause = g.get(EPC1), g.get(EXCCAUSE)
+            length, text = self.insn(epc)
+            if cause == 0 and re.fullmatch(r"[rwx]sr a\d+, cacheattr", text):
+                self.events["cacheattr"] += 1
+                self.resume_after(epc, length)
+                return None
+            if cause in (13, 15) and self.device(epc, length, text):
+                return None
+            self.events[("exception", cause)] += 1
+            if cause not in (1, 4, 5):           # syscall, interrupt, alloca
+                return ("exception", epc, cause, text, g.get(EXCVADDR))
+            g.put(PC, FIRMWARE_VECTORS["user" if pc == USER else "kernel"])
+            return None
+        return ("stop", pc)
+
+    def run(self, seconds=10.0, ticks=None):
+        """Run for `seconds` of host time or until `ticks` timer interrupts.
+        Returns ("running", pc), ("ticks", pc) or the reason it stopped."""
+        end = time.monotonic() + seconds
+        while (left := end - time.monotonic()) > 0:
+            if ticks is not None and self.events["timer0"] >= ticks:
+                return ("ticks", self.g.get(PC))
+            interrupted = self.cont(min(left, 0.5) if ticks is not None else left)
+            pc = self.g.get(PC)
+            if interrupted:
+                continue
+            reason = self.handle(pc)
+            if reason:
+                return reason
+        return ("running", self.g.get(PC))
+
+    def log(self):
+        """The firmware's printf ring: (timestamp, text), oldest first."""
+        head = struct.unpack(">H", self.read(LOG, 2))[0]
+        raw = self.read(LOG + 4, LOG_RECORDS * LOG_SIZE)
+        entries = []
+        for i in range(LOG_RECORDS):
+            record = raw[LOG_SIZE*i:LOG_SIZE*(i+1)]
+            stamp, fmt = struct.unpack_from(">I4xI", record, 4)
+            if not fmt:
+                continue
+            text = string_at(fmt)
+            args = struct.unpack_from(">8I", record, 16)
+            entries.append(((i - head - 1) % LOG_RECORDS, stamp,
+                            cformat(text, args) if text is not None else f"<format {fmt:#x}>"))
+        return [(stamp, text.rstrip()) for _, stamp, text in sorted(entries)]
+
+
+def main(argv):
+    seconds = float(argv[1]) if len(argv) > 1 else 30
+    with Boot() as boot:
+        reason = boot.run(seconds)
+        print("stopped:", reason[0], *(f"{v:#x}" if isinstance(v, int) else v for v in reason[1:]))
+        for uart, text in boot.console.items():
+            print(f"UART {uart:#x}: {text.decode('latin1')!r}")
+        print("events:", dict(boot.events))
+        print(f"interrupts enabled {boot.venable:#x}, pending {boot.vpending:#x}")
+        for stamp, text in boot.log():
+            print(f"  log {stamp:>8} {text}")
+        blocks = collections.Counter()
+        for (kind, addr), n in boot.accesses.items():
+            blocks[(addr & ~0xfff, kind)] += n
+        for (block, kind), n in sorted(blocks.items()):
+            print(f"  device {block:#x} {kind} x{n}")
+
+
+if __name__ == "__main__":
+    main(sys.argv)

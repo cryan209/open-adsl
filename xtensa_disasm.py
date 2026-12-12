@@ -15,9 +15,12 @@ SR = {0: "lbeg", 1: "lend", 2: "lcount", 3: "sar", 4: "br", 5: "litbase",
       35: "m3", 72: "windowbase", 73: "windowstart", 96: "ibreakenable",
       97: "memctl", 98: "cacheattr", 99: "atomctl", 104: "ddr", 128: "ibreaka0",
       129: "ibreaka1", 144: "dbreaka0", 145: "dbreaka1", 160: "dbreakc0",
-      161: "dbreakc1", 176: "epc1", 209: "excsave1", 224: "cpenable",
-      226: "interrupt", 228: "intenable", 230: "ps", 231: "vecbase",
-      232: "exccause", 234: "ccount", 235: "prid", 238: "excvaddr"}
+      161: "dbreakc1", 177: "epc1", 178: "epc2", 179: "epc3", 192: "depc",
+      194: "eps2", 195: "eps3", 209: "excsave1", 210: "excsave2", 211: "excsave3",
+      224: "cpenable", 226: "interrupt", 227: "intclear", 228: "intenable",
+      230: "ps", 231: "vecbase", 232: "exccause", 233: "debugcause", 234: "ccount",
+      235: "prid", 236: "icount", 237: "icountlevel", 238: "excvaddr",
+      240: "ccompare0", 241: "ccompare1", 242: "ccompare2"}
 B4C = (-1, 1, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256)
 B4CU = (32768, 65536, 2, 3, 4, 5, 6, 7, 8, 10, 12, 16, 32, 64, 128, 256)
 
