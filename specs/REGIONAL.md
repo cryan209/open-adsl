@@ -92,6 +92,12 @@ the required sweep density, termination, bias, bandwidth and calibration.
   power in dBrn. C downstream requires the `reduced_next` flag.
 - `E.2.3.1.6` takes positive second- and third-order rejection in dB.
   `E.2.3.2.2` takes calibrated one-port balance with the line card.
+- `E.2.1.7` takes a metallic loop tester's signature readings in µA,
+  keyed by tip-to-ring volts (ring relative to tip, negative in normal
+  working). The CO signature takes `dc_ua`. The remote signature also
+  takes `ac_peak_ua` at `ac_hz`, keyed by peak volts. Each reading must
+  fall within the Figure E.5 tolerances, plus or minus 1 µA, and at least
+  one reading must put the signature into conduction.
 - `E.4` checks Japanese splitter or integrated equipment readings at
   either end. The modem-only configuration checks capacitance only.
 

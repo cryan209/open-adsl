@@ -260,6 +260,10 @@ def load(manifest, base="."):
      "isolation_branch_earth_mohm": 500, "lcl_db": {"15": 55, ...},
      "impedances": ["Zcomplex(1)"]}
 
+    {"check": "E.2.1.7", "end": "CO", "dc_ua": {"-60": 0, "30": 0, "45": 76}}
+    {"check": "E.2.1.7", "end": "R", "dc_ua": {"-60": 0, "60": 0},
+     "ac_hz": 20, "ac_peak_ua": {"5": 0, "50": 1180}}
+
     {"check": "A.4", "role": "ATU-R", "interface": "atu.s1p",
      "dc_resistance_ohm": 9e9, "balance_db": {"30000": 52, ...}}
 
@@ -282,6 +286,9 @@ def load(manifest, base="."):
         return "E.2 CO one-port balance", readings.one_port(manifest)
     if kind == "E.2.3.1.6":
         return "E.2 intermodulation", readings.distortion(manifest)
+    if kind == "E.2.1.7":
+        name = "CO" if manifest["end"] == "CO" else "remote"
+        return f"E.2.1.7 {name} maintenance test signature", sp.signature_reading_checks(manifest)
     nf = lambda key: manifest[key] * 1e-9 if manifest.get(key) is not None else None
     if kind in ("E.1", "E.2"):
         device = MeasuredSplitter(

@@ -126,3 +126,34 @@ class E1Test(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SignatureTest(unittest.TestCase):
+    def test_co_blocks_normal_battery_and_conducts_reversed(self):
+        co = s.SIGNATURES["CO"]
+        self.assertEqual(co.dc_current(-60), 0.0)
+        self.assertEqual(co.dc_current(30), 0.0)
+        self.assertAlmostEqual(co.dc_current(45) * 1e6, (45 - 36.6) / 110e3 * 1e6)
+
+    def test_remote_blocks_dc_and_clamps_ac(self):
+        r = s.SIGNATURES["R"]
+        self.assertEqual(r.dc_current(60), 0.0)
+        self.assertEqual(r.peak_current(5, 20), 0.0)
+        # A very large series C drops no voltage: the clamp and 33 kΩ alone.
+        stiff = s.replace(r, capacitance=1.0)
+        self.assertAlmostEqual(stiff.peak_current(50, 20) * 1e6, (50 - 7.4) / 33e3 * 1e6, places=1)
+        self.assertLess(r.peak_current(50, 20), stiff.peak_current(50, 20))
+
+    def test_four_tone_peak(self):
+        rms = math.sqrt(10 ** -0.9 / 1000 * 900)
+        self.assertAlmostEqual(s.four_tone_peak(), 4 * rms / 2 * math.sqrt(2))
+
+    def test_reference_signatures_stay_off_in_normal_working(self):
+        for end, splitter in (("CO", s.E2_CO), ("R", s.E2_REMOTE)):
+            with self.subTest(end=end):
+                self.assertEqual(failures(s.signature_checks(end, splitter)), [])
+
+    def test_bounds_cover_the_tolerance_box(self):
+        low, high = s.signature_bounds("CO", lambda sig: sig.dc_current(45))
+        self.assertAlmostEqual(low, (45 - 39.6 - 0.75) / 111.1e3)
+        self.assertAlmostEqual(high, (45 - 32.4 - 0.45) / 108.9e3)

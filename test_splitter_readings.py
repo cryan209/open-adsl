@@ -73,3 +73,31 @@ class ReadingTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class SignatureReadingTests(unittest.TestCase):
+    CO = dict(check="E.2.1.7", end="CO", dc_ua={-60: 0, 30: 0.2, 45: 76, 60: 213})
+    R = dict(check="E.2.1.7", end="R", dc_ua={-60: 0, 60: 0.1}, ac_hz=20,
+             ac_peak_ua={5: 0, 50: 1175})
+
+    def test_reference_readings_pass(self):
+        for m in (self.CO, self.R):
+            text, errors = report(m)
+            self.assertEqual(errors, 0, text)
+
+    def test_leakage_and_wrong_parts_fail(self):
+        for key, volts, value in (("dc_ua", -60, 5), ("dc_ua", 45, 130), ("dc_ua", 45, 30)):
+            m = json.loads(json.dumps(self.CO))
+            m[key][str(volts)] = value
+            with self.subTest(volts=volts, value=value):
+                self.assertEqual(report(m)[1], 1)
+        m = json.loads(json.dumps(self.R))
+        m["ac_peak_ua"]["50"] = 1600     # Beyond even a shorted series capacitor (1330 µA).
+        self.assertEqual(report(m)[1], 1)
+
+    def test_readings_must_show_the_signature(self):
+        for m in (dict(self.CO, dc_ua={-60: 0, 30: 0}), dict(self.R, ac_peak_ua={5: 0})):
+            with self.assertRaises(ValueError):
+                report(m)
+        with self.assertRaises(ValueError):
+            report(dict(self.CO, end="X"))

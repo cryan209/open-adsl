@@ -649,3 +649,147 @@ def tolerance_yield(splitter, checks, tolerance=0.02, samples=40, seed=1):
     ok = sum(all(margin(c) >= 0 for c in checks(perturbed(splitter, tolerance, rng)))
              for _ in range(samples))
     return ok / samples
+
+
+# --- E.2.1.7 maintenance test signatures (Figure E.5) -----------------------------
+# Optional. If fitted, a signature sits across tip and ring on the POTS/PSTN
+# side of the low-pass filter, where metallic loop test systems find it.
+# Voltages are tip-to-ring as E.2.2 signs them: ring relative to tip, 0 to
+# -60 V in normal working.
+
+@dataclass(frozen=True)
+class Signature:
+    """Figure E.5 signature: zener clamp, series resistor, optional series C.
+
+    CO: 1N4007, 36 V zener and 110 kΩ. The 1N4007 blocks normal battery;
+    the branch conducts once ring is about 37 V positive of tip.
+    Remote: 0.47 µF, back-to-back 6.8 V zeners and 33 kΩ. The capacitor
+    blocks DC; AC beyond about ±7.5 V conducts.
+    """
+    end: str
+    zener: float
+    resistance: float
+    capacitance: float = 0.0        # Series C; 0 means DC coupled.
+    forward: float = 0.6            # Silicon junction drop at sub-mA current.
+
+    @property
+    def threshold(self):
+        """Clamp voltage: zener plus the forward-biased junction."""
+        return self.zener + self.forward
+
+    def branch(self, u):
+        """Current through the clamp and resistor with `u` volts across them."""
+        excess = abs(u) - self.threshold
+        if excess <= 0 or (self.end == "CO" and u < 0):
+            return 0.0
+        return math.copysign(excess / self.resistance, u)
+
+    def dc_current(self, v):
+        return 0.0 if self.capacitance else self.branch(v)
+
+    def peak_current(self, amplitude, f, dc=0.0, cycles=10, steps=2000):
+        """Steady-state peak |current| for dc + amplitude·sin(2πft)."""
+        dt = 1 / (f * steps)
+        vc = peak = 0.0
+        for n in range(cycles * steps):
+            v = dc + amplitude * math.sin(2 * math.pi * n / steps)
+            i = self.branch(v - vc)
+            if self.capacitance:
+                vc += i * dt / self.capacitance
+            if n >= (cycles - 1) * steps:
+                peak = max(peak, abs(i))
+        return peak
+
+
+SIGNATURES = {"CO": Signature("CO", 36.0, 110e3),
+              "R": Signature("R", 6.8, 33e3, 0.47e-6)}
+SIGNATURE_TOLERANCE = {"zener": 0.10, "resistance": 0.01, "capacitance": 0.10}   # Figure E.5.
+FORWARD_RANGE = (0.45, 0.75)        # Bench choice: a junction at 1 µA to 5 mA.
+LEAKAGE_UA = 1.0                    # Bench choice: meter floor, ≥ 60 MΩ at 60 V.
+
+
+def signature_corners(end):
+    """Every combination of Figure E.5 tolerance extremes and junction drop."""
+    nominal = SIGNATURES[end]
+    for z in (-1, 1):
+        for r in (-1, 1):
+            for c in ((-1, 1) if nominal.capacitance else (0,)):
+                for vf in FORWARD_RANGE:
+                    t = SIGNATURE_TOLERANCE
+                    yield replace(nominal, zener=nominal.zener * (1 + z * t["zener"]),
+                                  resistance=nominal.resistance * (1 + r * t["resistance"]),
+                                  capacitance=nominal.capacitance * (1 + c * t["capacitance"]),
+                                  forward=vf)
+
+
+def signature_bounds(end, current):
+    """(lowest, highest) of `current(signature)` over the tolerance corners.
+
+    Current rises with lower zener, resistance and junction drop and with
+    higher capacitance, so the corners bound the whole tolerance box.
+    """
+    values = [current(s) for s in signature_corners(end)]
+    return min(values), max(values)
+
+
+def four_tone_peak(dbm=-9.0, ohms=ZTC):
+    """Peak of the E.2.3.1.6 4-tone set: four equal tones in phase."""
+    rms = math.sqrt(10 ** (dbm / 10) / 1000 * ohms)
+    return 4 * (rms / 2) * math.sqrt(2)
+
+
+ADSL_LINE_PEAK = math.sqrt(10 ** (20.4 / 10) / 1000 * 100) * 5.33  # 20.4 dBm in 100 Ω, 1e-7 crest.
+
+
+def signature_checks(end, splitter):
+    """E.2.1.7 on the reference signature: it stays off in normal working.
+
+    The voiceband checks of E.2 treat the splitter as linear. That holds
+    while no normal signal reaches the clamp threshold.
+    """
+    lowest = min(s.threshold for s in signature_corners(end))
+    leak = max(signature_bounds(end, lambda s: s.dc_current(v))[1] for v in range(0, -61, -1))
+    residue = ADSL_LINE_PEAK * 10 ** (-min(adsl_band_attenuation(end, splitter, f)
+                                           for f in ADSL_HZ) / 20)
+    from splitter_readings import below
+    return [("E.2.1.7 current at 0 to -60 V normal battery (µA)", leak * 1e6, None, 0.0),
+            ("E.2.1.7 4-tone peak at -9 dBm into 900 Ω (V)", four_tone_peak(), None, below(lowest)),
+            ("E.2.1.7 3.0 V p-p balance test, metallic peak (V)", 1.5, None, below(lowest)),
+            ("E.2.1.7 ADSL residue at the POTS port (V)", residue, None, below(lowest))]
+
+
+def signature_reading_checks(m):
+    """E.2.1.7 on a built signature from metallic test readings.
+
+    `dc_ua` maps tip-to-ring volts to µA. A remote signature also needs
+    `ac_peak_ua`, peak volts to peak µA at `ac_hz`. Each reading must lie
+    within the Figure E.5 tolerance bounds, give or take LEAKAGE_UA.
+    """
+    import splitter_readings as readings
+    end = m["end"]
+    if end not in SIGNATURES:
+        raise ValueError("E.2.1.7 end must be CO or R")
+    tables = [("dc_ua", "DC", lambda v: lambda s: s.dc_current(v))]
+    if end == "R":
+        hz = readings.number(m["ac_hz"], "ac_hz")
+        if hz <= 0:
+            raise ValueError("ac_hz must be positive")
+        tables.append(("ac_peak_ua", f"{hz:g} Hz peak",
+                       lambda v: lambda s: s.peak_current(abs(v), hz)))
+    checks, shown = [], False
+    for key, label, test in tables:
+        table = m[key]
+        if not isinstance(table, dict) or not table:
+            raise ValueError(f"{key}: expected a volts-to-µA object")
+        for name, reading in table.items():
+            v = float(name)
+            if not math.isfinite(v):
+                raise ValueError(f"{key}: invalid voltage {name}")
+            low, high = signature_bounds(end, test(v))
+            low, high = low * 1e6 - LEAKAGE_UA, high * 1e6 + LEAKAGE_UA
+            shown |= low > 0
+            checks.append((f"E.2.1.7 {label} at {v:g} V (µA)", readings.number(reading, key),
+                           low, high))
+    if not shown:
+        raise ValueError("no reading drives the signature into conduction")
+    return checks
