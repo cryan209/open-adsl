@@ -4,6 +4,7 @@ import unittest
 
 import bitloading
 import gdmt_data
+import maintenance
 import oam
 from oam import ATU_C, ATU_R, Eoc, EocMaster, EocSlave
 
@@ -29,6 +30,39 @@ def run(script, delay=2, slots=5000, slave=None):
             if drain < 0:
                 break
     return master, slave
+
+
+class SwapRecoveryTests(unittest.TestCase):
+    def test_exhausted_retries_require_retraining(self):
+        state = maintenance.Maintenance("R")
+        fields = [(oam.DECREASE, 1), (oam.INCREASE, 2)]
+        state.plan = lambda: (fields, ())
+        for tick in range(100):
+            state.rx_superframe = tick
+            state._maybe_request()
+        self.assertEqual([(event, tick) for _, event, tick, _ in state.swaps],
+                         [("requested", 0), ("resent", 29), ("resent", 58), ("retrain", 87)])
+        self.assertEqual(list(state.aoc_tx.queue), [oam.swap_request(fields)] * 3)
+        self.assertEqual(state.swap_counts()["downstream"], dict(requested=1, resent=2, retrain=1))
+        self.assertIsNone(state.request)
+        self.assertIsNone(state.rx_switch)
+        self.assertEqual(state.retrain_reason, "bit swap acknowledgement timeout")
+
+    def test_conflicting_request_does_not_replace_pending_swap(self):
+        state = maintenance.Maintenance("C")
+        state.start_transmit((bitloading.Entry(4, 512),) * 2)
+        fields = [(oam.DECREASE, 1), (oam.INCREASE, 2)]
+        state.tx_superframe = 245
+        state._respond(fields)
+        state.tx_superframe += 29
+        state._respond(fields)
+        state._respond([(oam.INCREASE, 1), (oam.DECREASE, 2)])
+        ack = oam.swap_ack(245 + maintenance.SWAP_DELAY)
+        self.assertEqual(list(state.aoc_tx.queue), [ack, ack, bytes([oam.AOC_UTC])])
+        state.tx_superframe = 245 + maintenance.SWAP_DELAY + 1
+        self.assertEqual([e.bits for e in state.tx_superframe_start()], [3, 5])
+        self.assertEqual(state.report()["swap_counts"]["downstream"],
+                         dict(acknowledged=1, ack_repeated=1, refused=1, applied=1))
 
 
 class EocMessageTests(unittest.TestCase):

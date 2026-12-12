@@ -31,6 +31,33 @@ class WindowTests(unittest.TestCase):
         self.assertEqual(ac.estimation_window("C", 4), None)
         self.assertEqual(ac.estimation_window("R", 4), None)
 
+    def test_exchange_waits_for_peer_crc_and_processing(self):
+        for c, r in ((0, 0), (500, 700), (1500, 1500), (331, 208)):
+            schedule = ac.exchange_schedule(c, r)
+            for side, peer_state, reply, offset, extra in (
+                    ("R", "RATES1", "SEGUE2", 208, 7),
+                    ("C", "MSG-RA", "SEGUE2", 287, 6),
+                    ("R", "RATES-RA", "SEGUE-RA", 330, 7),
+                    ("C", "MSG2", "SEGUE-RA", 300, 7),
+                    ("R", "B&G", "SEGUE4", 319, 6),
+                    ("C", "B&G", "SEGUE3", 330, 4),
+                    ("R", "SEGUE3", "SEGUE5", 332, 10)):
+                peer = "R" if side == "C" else "C"
+                end = ac.interval(peer, peer_state, schedule).stop
+                start = ac.interval(side, reply, schedule).start
+                self.assertIn(start-end, [offset + 345*n for n in range(extra+1)])
+                self.assertGreaterEqual(start-end, c if side == "C" else r)
+            for side in "CR":
+                self.assertEqual(sum(n for _, n in schedule[side]) % 345, 0)
+                for name, _ in schedule[side]:
+                    actual = ac.interval(side, name, schedule)
+                    if not name.startswith("REVERB"):
+                        self.assertEqual(actual.start % 345, ac.interval(side, name).start % 345)
+        with self.assertRaisesRegex(ValueError, "R-REVERB3"):
+            ac.exchange_schedule(0, 2624)
+        with self.assertRaisesRegex(ValueError, "C-REVERB5"):
+            ac.exchange_schedule(1800, 1800)
+
     def test_pilot_detects_shift_and_inversion(self):
         pilot = [ac.pilot(i) for i in range(345)]
         self.assertGreater(dmt.spectrum(pilot[0])[48].imag, 0)
@@ -76,6 +103,27 @@ class TrainingTests(unittest.TestCase):
             for i, block in enumerate(receive(symbols, width), -52):
                 yield (0.,) * width if i in slots else block
         path.receive = damaged
+
+    def test_silence_and_noise_cannot_train(self):
+        for noise in (0., .005):
+            for side in "CR":
+                path = bench.Path(side, 0., noise, noise, True, 17)
+                if side == "C":
+                    with self.assertRaisesRegex(msg.MessageError, "C-PILOT1"):
+                        path.acquire_pilot()
+                with self.assertRaisesRegex(msg.MessageError, "REVERB"):
+                    path.train()
+
+    def test_both_pilot_carriers_are_required(self):
+        path = bench.Path("C", -.6, .001, .005, False, 8, 511)
+        def a48_only(index):
+            return dmt.synthesize({48: complex(1, 1 if ac.fext("C", index, False) else -1)}, .15)
+        with patch.object(ac, "pilot", a48_only):
+            with self.assertRaisesRegex(msg.MessageError, "carrier 64"):
+                path.acquire_pilot()
+        with patch.object(ac, "pilot", return_value=dmt.synthesize({64: 1}, .25)):
+            with self.assertRaisesRegex(msg.MessageError, "A48"):
+                path.acquire_pilot()
 
     def test_remote_responds_to_received_reversal(self):
         for dual in (False, True):
@@ -179,6 +227,23 @@ class RateTests(unittest.TestCase):
         self.assertEqual(ac.swap_activation(252, 3), 260)
         self.assertEqual(ac.swap_activation(255, 4), 265)
 
+    def test_each_control_crc_identifies_the_failed_message(self):
+        exercised = set()
+        for side in "CR":
+            path = bench.Path(side, 1., 0., 0., True, 5)
+            path.train()
+            groups = {"RATES1": (960 if side == "C" else 352, 48),
+                      "MSG2": (32, 8), "B&G": (992 if side == "C" else 8160,)}
+            groups.update({"RATES-RA": (960, 48)} if side == "C" else {"MSG-RA": (80, 8)})
+            for name, lengths in groups.items():
+                for field in bench.CONTROL_FIELDS[name]:
+                    label = side + "-" + field
+                    path.faults = {label}
+                    with self.assertRaisesRegex(msg.MessageError, label + " CRC error"):
+                        path.exchange(name, [[0]*length for length in lengths])
+                    exercised.add(label)
+        self.assertEqual(exercised, set(bench.CONTROL_MESSAGES))
+
     def test_corrupt_control_has_bad_crc(self):
         path = bench.Path("C", 1, 0, 0, True, 42)
         path.train()
@@ -207,6 +272,31 @@ class RateTests(unittest.TestCase):
 
 
 class ControlTests(unittest.TestCase):
+    def test_pending_swap_counts_retries_and_conflicts_separately(self):
+        state = bench.Control("R", swap=False)
+        state.configure(None, None)
+        request = oam.swap_request([(2, 1), (1, 2)])
+        state.pending_tx = (260, None, request)
+        conflict = oam.swap_request([(1, 1), (2, 2)])
+        with patch.object(state.aoc_rx, "push", side_effect=[request, conflict, bytes([oam.AOC_UTC])]):
+            for _ in range(3):
+                state._aoc(0)
+        self.assertEqual(state.swap_counts(), dict(upstream=dict(ack_repeated=1, refused=1),
+                                                   downstream={}))
+        self.assertEqual(state.pending_tx, (260, None, request))
+
+    def test_lost_ack_retries_are_finite(self):
+        state = bench.Control("C", swap=False)
+        state.start_receive(data.framing(3, [0], [2], 0, 0, 0, 1), ())
+        request = oam.swap_request([(2, 1), (1, 2)])
+        state.outstanding = request, None, 0
+        for _ in range(86):
+            state.sync_symbol(None)
+        self.assertEqual(list(state.aoc_tx.queue), [request, request])
+        with self.assertRaisesRegex(bench.init.InitReset, "acknowledgement timeout"):
+            state.sync_symbol(None)
+        self.assertIsNone(state.outstanding)
+
     def test_next_slots_do_not_interrupt_fext_defect_streaks(self):
         state = maintenance.Maintenance("C", swap=False)
         state.start_receive(data.framing(3, [0], [2], 0, 0, 0, 1), ())
@@ -239,7 +329,10 @@ class ControlTests(unittest.TestCase):
         down, up = directions
         controls["C"].configure(down.tx, up.rx)
         controls["R"].configure(up.tx, down.rx)
+        for _ in range(3):
+            down.receive(down.send())
         controls["R"].request_swap(oam.swap_request([(0x82,33), (0x81,34)]))
+        controls["C"].request_swap(oam.swap_request([(2,7), (1,8)]))
         for _ in range(12):
             for state in controls.values():
                 state.boundary()
@@ -251,15 +344,41 @@ class ControlTests(unittest.TestCase):
         self.assertEqual(down.tx.maps.near[33].bits, 5)
         self.assertEqual(down.tx.maps.far[32].bits, 4)
         self.assertEqual(down.tx.maps, down.rx.maps)
+        self.assertEqual(up.tx.maps.far[6].bits, 3)
+        self.assertEqual(up.tx.maps.far[7].bits, 5)
+        self.assertEqual(up.tx.maps, up.rx.maps)
         for link in directions:
             self.assertEqual(link.delivered, [packet])
-            applied = [when for _, action, when, _ in link.peer.swaps if action == "applied"]
+            applied = [when for role, action, when, _ in link.peer.swaps
+                       if role == "receiver" and action == "applied"]
+            sent = [when for role, action, when, _ in link.local.swaps
+                    if role == "transmitter" and action == "applied"]
+            self.assertEqual(applied, sent)
             self.assertEqual(len(applied), 1)
             self.assertEqual(applied[0] % 5, 0)
             self.assertGreaterEqual(applied[0], 48)
 
 
 class LinkTests(unittest.TestCase):
+    def test_control_crc_restarts_from_handshake(self):
+        packets = ((b"downstream",), (b"upstream",))
+        with patch.object(bench, "simulate_negotiation", wraps=bench.simulate_negotiation) as handshake:
+            result = bench.run(*packets, faults={"C-MSG1"}, retries=1)
+        self.assertEqual(handshake.call_count, 2)
+        for stats, expected in zip(result, packets):
+            self.assertEqual(stats["initialization_resets"], ("C-MSG1 CRC error",))
+            self.assertEqual(stats["packets"], expected)
+            self.assertEqual(stats["crc_errors"], 0)
+        with self.assertRaisesRegex(bench.init.InitReset, "R-MSG1 CRC error"):
+            bench.run(*packets, faults={"R-MSG1"})
+
+    def test_handshake_timeout_exhausts_shared_retry_budget(self):
+        timeout = bench.NegotiationTimeout("no transaction boundary", 1000)
+        with patch.object(bench, "simulate_negotiation", side_effect=timeout) as handshake:
+            with self.assertRaisesRegex(bench.init.InitReset, "after 3 attempt"):
+                bench.run((), (), retries=2)
+        self.assertEqual(handshake.call_count, 3)
+
     def test_pending_eoc_is_distinct_from_payload_failure(self):
         stats = dict(packets=(bytes(range(256)),), aal5_errors=0, sef=False, los=False,
                      crc_errors=0, uncorrectable=0, eoc=[])
@@ -292,7 +411,11 @@ class LinkTests(unittest.TestCase):
         packets = ((bytes(range(256))*6, b"down"), (bytes(range(255,-1,-1)), b"up"))
         for dual in (True, False):
             with self.subTest(dual=dual):
-                result = bench.run(*packets, dual=dual, coded=not dual, advance=False, delays=(8534, 3151))
+                result = bench.run(*packets, dual=dual, coded=not dual, advance=False,
+                                   delays=(8534, 3151), processing=(500, 700), turnaround=13)
+                self.assertEqual(result[1]["training"]["SEGUE1"], 5)
+                self.assertEqual(result[1]["exchange_symbols"] - result[0]["exchange_symbols"], 3*345)
+                self.assertEqual([r["showtime_superframes"] for r in result], [20, 5])
                 for expected, stats in zip(packets, result):
                     self.assertEqual(stats["packets"], expected)
                     self.assertEqual(bool(stats["next_bits"]), dual)

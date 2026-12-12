@@ -423,6 +423,37 @@ class LineFaultTests(unittest.TestCase):
         self.assertEqual(r["pm"]["LOSS-L"], 0)               # Downstream signal stays up.
         self.assertGreaterEqual(r["pm"]["SES-LFE"], 1)
 
+    def test_unanswered_swap_leaves_showtime(self):
+        # Shorten the timer here. The OAM unit test checks the full 29 slots.
+        profile = Profile(showtime_superframes=16, interference=(("down", 2, 100, 0.002),))
+        with patch("maintenance.SWAP_TIMEOUT", 2), patch.object(oam.AocTransmitter, "send"):
+            result = initialize(noise=0.005, profile=profile)
+        self.assertEqual(result.showtime_exit["R"][1:],
+                         ("R-SILENT0", "bit swap acknowledgement timeout"))
+        self.assertEqual([e[1] for e in result.oam["R"]["swaps"]],
+                         ["requested", "resent", "resent", "retrain"])
+
+    def test_lost_bit_swap_ack_keeps_original_activation(self):
+        sent = []
+        send = oam.AocTransmitter.send
+
+        def drop_first_ack(sender, message):
+            if len(message) == 3 and message[0] == oam.SWAP:
+                sent.append(message)
+                if len(sent) == 1:
+                    return
+            send(sender, message)
+
+        profile = Profile(showtime_superframes=56, interference=(("down", 2, 100, 0.002),))
+        with patch.object(oam.AocTransmitter, "send", drop_first_ack):
+            result = initialize(noise=0.005, profile=profile)
+        self.assertEqual(len(sent), 2)
+        self.assertEqual(sent[0], sent[1])
+        self.assertEqual([e[1] for e in result.oam["R"]["swaps"]],
+                         ["requested", "resent", "acknowledged", "applied"])
+        self.assertEqual(result.downstream["crc_errors"], 0)
+        self.assertEqual(result.downstream["damaged_cells"], 0)
+
     def test_bit_swap_moves_bits_off_an_interfered_tone(self):
         profile = Profile(showtime_superframes=56, interference=(("down", 2, 100, 0.002),))
         result = initialize(noise=0.005, profile=profile)

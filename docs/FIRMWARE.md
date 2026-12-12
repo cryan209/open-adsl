@@ -1,0 +1,155 @@
+# DSL firmware references
+
+Run `python3 firmware_reference.py` from the checkout. It reads five archives
+in the ignored `specs/pdfs/` directory and prints JSON. Keep original filenames.
+No firmware is executed, flashed or included in Git. SHA-256 checks pin the files
+inspected here. Only the driver hash was independently matched to a published
+[OpenWrt build recipe](https://github.com/openwrt/openwrt/blob/main/package/kernel/lantiq/ltq-vdsl-vr9/Makefile).
+
+## DrayTek Vigor 130
+
+Get [3.8.5.1 STD, modem 8 and modem 9](https://www.draytek.com.au/support/downloads/vigor130/).
+The scanner reads only the .all member of each ZIP. It lists complete
+six-component version markers in file order. Compressed data can hide markers.
+
+| Build | Published ADSL | Published VDSL2 | Observed in .all |
+| --- | --- | --- | --- |
+| STD | 544401 | 548006 | VDSL2 marker twice, incomplete ADSL marker |
+| 8 | 573F01 | 579F17 | Both published versions and VRX MEI 1.4.4.3 |
+| 9 (NZ) | 571801 | 574307 | Both published versions and VRX MEI 1.4.4.3 |
+
+8 and 9 also share 5.7.3.3.0.7 and 5.7.1.5.0.2 markers. Their presence
+doesn't establish which code runs. STD has a different MEI version string
+and a V4.9.2.1 marker where 8 and 9 show V4.16.6.X. Compare 8 and 9 first.
+For a line test record the active firmware version, negotiated standard,
+annex, DSLAM identity, margin, bits per carrier and error counts across
+several retrains. A build change alone doesn't isolate the ADSL algorithm.
+
+## Lantiq VRX200
+
+The [OpenWrt driver source](https://sources.openwrt.org/drv_dsl_cpe_api_vrx-4.17.18.6.tar.gz)
+provides host-side reference code. In src/device/drv_dsl_cpe_msg_vrx.c,
+lines 206, 2220 and 2892 start the bit, SNR and gain readers respectively.
+The G.997 wrapper in src/g997/drv_dsl_cpe_api_g997_vrx.c checks SHOWTIME
+before querying SNR. The bench additionally requires TC sync.
+
+Beware of using one gain conversion for both directions. In this driver
+the ADSL upstream path shifts unsigned Q3.13 values right by four. The
+downstream path handles Q8.8 dB and excess margin reduction. Check the
+specific driver and any subsequent API conversions before feeding these
+values to the allocator. The [snapshot reader](HARDWARE.md) assumes unity
+gain and compares SNR against loaded tones only.
+
+## FRITZ!Box Fon WLAN 7390
+
+Use AVM's [international 06.88 image](https://download.avm.de/fritzbox/fritzbox-7390/other/fritz.os/).
+The German build has the same filename and different contents.
+The [AVM source archive index](https://osp.avm.de/fritzbox/fritzbox-7390/)
+lists 06.86 as the newest source bundle seen during this review.
+That bundle was not used to infer 06.88 behavior.
+
+At byte 9,133,865 within var/tmp/kernel.image a gzip stream expands to
+1,689,382 bytes with Ikanos, VX180 and BME firmware markers. It includes
+G.992.1 Annex A and B descriptions, 72 distinct XDSL_PROTO labels including
+a MAX_STATES sentinel, and diagnostics for SEGUE detection, R-RATES-RA,
+and successful and rejected bitswaps by direction. Multiple DSL standards
+share this component. String order cannot establish timing or transitions.
+
+Use this as an independent checklist for traces. In particular, distinguish
+handshake gain acquisition, pre-training equalization, REVERB, MEDLEY and
+entry to SHOWTIME. Compare bitswap rejections separately from accepted
+changes. A stock 7390 would need its own telemetry adapter. The Lantiq CPE
+pipe is not established on this platform. None of these files provides a
+verified path to raw line samples or proves interoperability.
+
+## Matching a simulated trace
+
+```sh
+python3 gdmt_init.py > /tmp/gdmt-trace.txt
+python3 firmware_reference.py --trace /tmp/gdmt-trace.txt
+```
+
+This mode needs only the international 7390 image. Each row is a transmitted
+simulator event with a corresponding firmware label. The matcher groups
+PILOT1A with PILOT1 and maps SHOWTIME to SHOW_TIME. It retains both sides
+and repeated entries and excludes receiver detection messages. Times are
+simulated milliseconds. The output measures neither hardware timing nor
+standard coverage. For real spectrum data see [offline comparison](HARDWARE.md).
+
+## Executing a small part of the 7390 modem image
+
+Run with the pinned international image above and QEMU's big-endian Xtensa
+system emulator (tested with 11.1.1).
+
+```sh
+python3 xtensa_probe.py
+OPEN_ADSL_XTENSA_TEST=1 python3 -m unittest test_xtensa_disasm test_xtensa_probe test_firmware_reference
+```
+
+The probe uses the sim machine and test_kc705_be CPU. It copies only the
+startup prefix, an inspected arithmetic fragment and the inverse FFT below
+to temporary guest RAM.
+QEMU starts paused, with no NIC, and steps over a private stdio connection.
+Offsets below are relative to the decompressed modem component. Guest base
+0x100000 is arbitrary. This experiment does not establish the board memory map.
+
+* At offset zero the first jump targets 0x14. The prefix initializes processor
+  state and loads 0x22222222. At 0x60 the bytes 02 62 31 decode as
+  WSR a2, CACHEATTR. After 24 successful steps QEMU raises a kernel exception
+  and transfers to 0x2300, consistent with this CPU model having no CACHEATTR.
+  The probe stops there. QEMU's own big-endian disassembler had reported the
+  instruction as unknown.
+* Separately the original CALL8 at 0xdf241 targets 0xdf220. The function
+  extracts two 14-bit fields at shifts 15 and 0, adds the size to the high
+  field, subtracts the low field and masks with size minus one. Six inputs
+  with power-of-two sizes match modular subtraction. The probe checks the
+  return PC and register window. The function's use in the modem is unknown.
+* At 0x14af98 the 1,024 big-endian signed 16-bit pairs match the real and
+  imaginary parts of exp(-2πik/1024) scaled by 32767 and truncated toward zero.
+  Every second pair agrees with the 512-point bench FFT of an impulse at
+  index one within quantization error. This checks the phase convention.
+  Code that reads this table is executed separately, as described below.
+
+### The firmware's inverse FFT
+
+`python3 xtensa_disasm.py START STOP` lists big-endian Xtensa code from the
+component. It decodes the base ISA, windowed calls, loops, MUL16 and the AR
+forms of MAC16, and prints `?` for anything else. In big-endian encoding the
+4-bit fields appear in mirrored order. CALL, CALLX and ENTRY put n above m.
+Narrow branches keep i and z in the top bits. Each rule was confirmed by
+QEMU execution.
+
+Strings and the coefficient table are addressed at component offset plus
+0x40010060. Pointer tables of format strings land on string starts under
+this mapping. The literal at 0x84ec8 holds 0x4015aff8, the table's address.
+It is loaded by L32R at 0x9a87e. Nearby strings mention channel estimation, holes
+logic and TSSI. The caller at 0x99fa1 is in that routine.
+
+The function at 0x9a860 matches a KISS FFT allocation followed by a transform.
+It stores the size and inverse = 1. It copies the radix schedule
+(4, 256), (4, 64), (4, 16), (4, 4), (4, 1) from offset 0x14bfac rather than
+factoring. It conjugates the first 1,024 table pairs as twiddles at state offset 264.
+Then it calls the recursive kf_work at 0x9c290. That dispatches radix 2, 3, 4
+and 5 butterflies and a generic one. 0xfb31c multiplies and 0xfb1a8 divides.
+The radix-4 butterfly at 0x9b864 divides each input by four with C truncation.
+It forms complex products with MUL16S and MAC16, adding 2^14 and shifting
+right by 15. Everything else matches KISS FFT with 16-bit samples.
+
+`emulate_ifft` copies only the code ranges listed in `IFFT_CODE`, their L32R
+literals and the tables. Literals that point into the data segment are rewritten
+to the copied tables in guest RAM. A synthetic CALL8 at 0xa0000 enters
+0x9a860. Recursion overflows the 32 physical registers, but the component has no
+window exception handlers. The standard spill handlers are therefore
+assembled at the CPU's reset VECBASE, 0x2000. One QEMU session runs each
+input to a breakpoint after the call.
+
+`ifft_model` reproduces the output bit for bit. The opt-in test covers an
+impulse, positive and negative full-scale constants and two full-scale noise
+inputs. The output is the inverse DFT divided by 1,024. Full-scale noise errs
+by up to about six counts. This establishes the arithmetic of one routine on
+supplied inputs. It doesn't establish which tones, scaling or data the
+channel estimator passes in, or that the modem's other transforms share it.
+
+The Vigor .all files have no directly visible ELF header. Their version
+markers alone do not establish an executable entry point. No Vigor code
+was run. The 7390 probe cannot be assumed to work on Lantiq firmware.

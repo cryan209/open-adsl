@@ -349,7 +349,7 @@ class Hyperframe:
             yield dmt.with_prefix(dmt.synthesize(points, scale))
         next(words, None)  # Validate the end of the point-B input.
 
-    def receive(self, symbols, gains, *, monitor=False):
+    def receive(self, symbols, gains, *, monitor=False, timing=None):
         """Remove the CP, equalize and unpack. Check only FEXT syncs for SEF."""
         words = []
         self.observations = {}
@@ -364,6 +364,8 @@ class Hyperframe:
             if i % 69 == 68:
                 if far:
                     ref = self.sync(i)
+                    if timing:
+                        timing.observe(spectrum, ref, gains)
                     energy = sum(abs(z)**2 for k, z in ref.items() if k != 64)
                     corr = sum((spectrum[k] / gains[k] * z.conjugate()).real
                                for k, z in ref.items() if k != 64)
@@ -377,13 +379,16 @@ class Hyperframe:
             points = {k: spectrum[k] / gains[k] for k, e in enumerate(table, 1) if e.bits}
             words.append(trellis.decode_bits(points, table) if self.coded and points
                          else gdmt_data.unmap_bits(points, table))
-            if monitor and far:
+            if (monitor or timing) and far:
                 decided = (trellis.encode_bits(words[-1], table) if self.coded
                            else gdmt_data.map_bits(words[-1], table))
                 pilot = 64 if self.maps.side == "C" else None
                 if pilot:
                     points[pilot] = spectrum[pilot] / gains[pilot]
-                self.observations[i] = points, decided, pilot
+                if timing:
+                    timing.observe(spectrum, decided, gains)
+                if monitor:
+                    self.observations[i] = points, decided, pilot
         if count != SYMBOLS:
             raise ValueError("short hyperframe")
         return self.converter.unpack(words)
@@ -399,6 +404,14 @@ TRAINING = {
 }
 
 
+def central_training(ack1):
+    """Aligned portion of Figure C.21 starting at remote REVERB1."""
+    if not ack1:
+        return TRAINING["C"]
+    quiet = {"PILOT1": "QUIET3A", "PILOT3": "QUIET5"}
+    return tuple((quiet.get(label, label), length) for label, length in TRAINING["C"])
+
+
 def remote_training(response_length):
     """Figure C.21. R-REVERB2 and R-SEGUE1 share a fixed 3648 slots."""
     if type(response_length) is not int or not 5 <= response_length <= 14:
@@ -406,32 +419,93 @@ def remote_training(response_length):
     return TRAINING["R"][:-2] + (("REVERB2", 3648-response_length), ("SEGUE1", response_length))
 
 
-EXCHANGE = {
-    "C": (("RATES1", 2884), ("MEDLEY", 49152), ("REVERB4", 345*10-304),
-          ("SEGUE2", 18), ("RATES-RA", 347), ("REVERB-RA", 345*3-20),
-          ("SEGUE-RA", 18), ("MSG2", 22), ("B&G", 336), ("REVERB5", 345*12-31),
-          ("SEGUE3", 18)),
-    "R": (("REVERB3", 345*10-13), ("SEGUE2", 13), ("RATES1", 1254),
-          ("MEDLEY", 49152), ("REVERB4", 296), ("SEGUE3", 13), ("MSG-RA", 40),
-          ("REVERB-RA", 345*4-53), ("SEGUE-RA", 13), ("MSG2", 27),
-          ("REVERB5", 345*4-40), ("SEGUE4", 13), ("B&G", 2757),
-          ("REVERB6", 345*5-10), ("SEGUE5", 13)),
-}
+# Each entry names a received transition, its responding REVERB timer
+# (peer offset, extra cycles, local subtraction, minimum and maximum cycles)
+# and the next local states released by that transition. Figures C.21–C.22.
+_RESPONSES = (
+    ("C", "RATES1", "REVERB3", (208, 7, 13, 9, 16),
+     (("SEGUE2", 13), ("RATES1", 1254), ("MEDLEY", 49152),
+      ("REVERB4", 296), ("SEGUE3", 13), ("MSG-RA", 40))),
+    ("R", "MSG-RA", "REVERB4", (287, 6, 304, 7, 20),
+     (("SEGUE2", 18), ("RATES-RA", 347))),
+    ("C", "RATES-RA", "REVERB-RA", (330, 7, 53, 3, 16),
+     (("SEGUE-RA", 13), ("MSG2", 27))),
+    ("R", "MSG2", "REVERB-RA", (300, 7, 20, 2, 16),
+     (("SEGUE-RA", 18), ("MSG2", 22), ("B&G", 336))),
+    ("C", "B&G", "REVERB5", (319, 6, 40, 3, 16),
+     (("SEGUE4", 13), ("B&G", 2757))),
+    ("R", "B&G", "REVERB5", (330, 4, 31, 10, 20), (("SEGUE3", 18),)),
+    ("C", "SEGUE3", "REVERB6", (332, 10, 10, 2, 16), (("SEGUE5", 13),)),
+)
 
 
-def interval(side, name):
+class Exchange:
+    """Two local symbol timelines advanced by decoded peer events."""
+
+    def __init__(self, central=0, remote=0):
+        if any(type(t) is not int or t < 0 for t in (central, remote)):
+            raise ValueError("invalid exchange processing time")
+        self.processing = {"C": central, "R": remote}
+        self.segments = {"C": (("RATES1", 2884), ("MEDLEY", 49152)), "R": ()}
+        self.events = []
+
+    @property
+    def pending(self):
+        if len(self.events) < len(_RESPONSES):
+            return _RESPONSES[len(self.events)][:2]
+        return None
+
+    def receive(self, sender, signal, delay_samples=0):
+        """Release a reply after the CRC/reversal and local processing."""
+        if self.pending != (sender, signal):
+            raise msg.MessageError(f"unexpected {sender}-{signal}, waiting for {self.pending}")
+        if type(delay_samples) is not int or delay_samples < 0:
+            raise ValueError("invalid receive delay")
+        side = "R" if sender == "C" else "C"
+        _, _, name, limits, following = _RESPONSES[len(self.events)]
+        offset, extra, subtract, low, high = limits
+        local = sum(length for _, length in self.segments[side])
+        peer_end = interval(sender, signal, self.segments).stop
+        arrived = peer_end + (delay_samples + dmt.SYMBOL - 1) // dmt.SYMBOL
+        first = peer_end + offset
+        minimum = max(arrived + self.processing[side], local + low*SYMBOLS - subtract)
+        cycles = max(0, (minimum - first + SYMBOLS - 1) // SYMBOLS)
+        response = first + cycles*SYMBOLS
+        duration = response - local
+        if cycles > extra or duration > high*SYMBOLS - subtract:
+            raise msg.MessageError(f"{side}-{name} exceeded its response window")
+        if (duration + subtract) % SYMBOLS:
+            raise msg.MessageError(f"misaligned {side}-{name}")
+        self.segments[side] += ((name, duration),) + following
+        self.events.append((sender+"-"+signal, arrived, side+"-"+following[0][0], response))
+
+
+def exchange_schedule(central=0, remote=0):
+    """Reference schedule with instantaneous receipt and no line faults."""
+    exchange = Exchange(central, remote)
+    while exchange.pending:
+        exchange.receive(*exchange.pending)
+    return exchange.segments
+
+
+def interval(side, name, schedule=None):
+    if schedule is None:
+        schedule = EXCHANGE
     start = 0
-    for label, length in EXCHANGE[side]:
+    for label, length in schedule[side]:
         if name == label:
             return range(start, start + length)
         start += length
     raise ValueError("unknown exchange segment")
 
 
-def medley_indices(side, dual, advance=True):
+EXCHANGE = exchange_schedule()
+
+
+def medley_indices(side, dual, advance=True, schedule=EXCHANGE):
     """(NSWF, PRD/PRU symbol number or None). Cor.2 permits two FEXT policies."""
     counter = 0
-    for index in interval(side, "MEDLEY"):
+    for index in interval(side, "MEDLEY", schedule):
         active = dual or fext(side, index)
         yield index % SYMBOLS, counter if active else None
         if active or advance:
@@ -445,12 +519,12 @@ def medley_reference(side, index):
     return medley_bins("up", index % 63)
 
 
-def analyze(side, symbols, dual):
+def analyze(side, symbols, dual, schedule=EXCHANGE, timing=None, training_gains=None):
     """Estimate gain and SNR separately. Try both PRBS conventions on FEXT-only lines."""
     tones = training.C_BINS if side == "C" else training.R_BINS
-    candidates = [medley_indices(side, dual)]
+    candidates = [medley_indices(side, dual, schedule=schedule)]
     if not dual:
-        candidates.append(medley_indices(side, dual, False))
+        candidates.append(medley_indices(side, dual, False, schedule))
     sums = [dict.fromkeys(tones, 0j) for _ in candidates]
     near = dict.fromkeys(tones, 0j)
     energy = {key: dict.fromkeys(tones, 0.) for key in ("FEXT", "NEXT")}
@@ -463,6 +537,13 @@ def analyze(side, symbols, dual):
             continue
         count[window] += 1
         points = dmt.spectrum(symbol[dmt.CP:])
+        if timing and window == "FEXT":
+            # FEXT-only PRBS phase is ambiguous until the receiver compares
+            # both hypotheses. Use the one most correlated on this symbol.
+            refs = [medley_reference(side, sequence) for _, sequence in indices]
+            def correlation(ref):
+                return sum((points[k] * (training_gains[k]*ref[k]).conjugate()).real for k in tones)
+            timing.observe(points, max(refs, key=correlation), training_gains)
         for k in tones:
             energy[window][k] += abs(points[k])**2 / 2
         for total, (_, sequence) in zip(sums if window == "FEXT" else [near], indices):

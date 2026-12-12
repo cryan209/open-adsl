@@ -3,3 +3,7 @@ __pycache__/
 .DS_Store
 /specs/pdfs/
 .test-durations.json
+
+# Local DSL recordings may contain subscriber data
+*.f32le
+/captures/

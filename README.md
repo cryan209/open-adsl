@@ -6,6 +6,9 @@ simulated links. Annex A over POTS is the default. The [regional
 profiles](specs/REGIONAL.md) cover Annex B over ISDN and Annex C alongside
 TCM-ISDN. See the [clause matrix](specs/COVERAGE.md) for limitations.
 
+See [reference modem and PCM replay](docs/HARDWARE.md) for OpenWrt
+line measurements and offline packet verification.
+
 ## Run the bench
 
 The bench uses Python 3 and the standard library.

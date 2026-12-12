@@ -984,10 +984,10 @@ class Endpoint:
             payload_errors.append(sum(b.crc_errors + b.uncorrectable
                                       for b in deframer.buffers.values() if any(b.buffer.bearers)))
             persistent = m.monitor.persistent()
-            if persistent:
-                # Annex D (D.2.2, D.2.3): persistent LOS or LOF ends SHOWTIME.
+            if persistent or m.retrain_reason:
+                # Annex D LOS/LOF or exhausted 11.2.6 swap retries.
                 m.monitor.stop_showtime()
-                self.leave_showtime(f"persistent {persistent}")
+                self.leave_showtime(f"persistent {persistent}" if persistent else m.retrain_reason)
                 superframes = n + 1
                 break
         states = {d.state for d in cells.values()}

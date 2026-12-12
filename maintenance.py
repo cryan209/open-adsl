@@ -24,6 +24,7 @@ LOS_DROP = 0.25         # 6 dB below the reference power.
 SEF_SCORE = 0.5         # Sync symbol correlation below this does not match.
 SWAP_TRIGGER_DB = 3.0   # Request a bit swap when a tone falls this far below target.
 SWAP_TIMEOUT = 29       # Superframes in 500 ms (11.2.6).
+SWAP_RETRIES = 2        # Vendor policy (11.2.6). Retrain if the ACK never arrives.
 SWAP_DELAY = 48         # Acknowledged counter: at least 47 ahead (11.2.5).
 TEST_WINDOW = 58        # Superframes in 1 s, the ATN averaging period (9.5.1).
 NTR_CYCLES = 69 * 544   # 2.208 MHz cycles per superframe (17 ms).
@@ -73,6 +74,8 @@ class Maintenance(gdmt_data.Overhead):
         self.tx_superframe = self.rx_superframe = 0
         self.tx_table = self.rx_table = None
         self.tx_switch = self.rx_switch = None
+        self.swap_retries = 0
+        self.retrain_reason = None
         self.request = None             # (fields, new table, sent at rx superframe)
         self.swaps = []                 # Log of (role, event, superframe, detail).
         self.margins = {}
@@ -488,7 +491,7 @@ class Maintenance(gdmt_data.Overhead):
         if message is None:
             return
         if message[0] == oam.AOC_UTC:
-            if self.request:
+            if self.request and not self.rx_switch:
                 self.swaps.append(("receiver", "refused", self.rx_superframe, None))
                 self.request = None
         elif message[0] == oam.SWAP and len(message) == 3:
@@ -500,13 +503,23 @@ class Maintenance(gdmt_data.Overhead):
 
     def _respond(self, fields):
         """Transmitter side of a bit swap (11.2.7)."""
+        if self.tx_switch:
+            # A retry after a lost ACK must keep the original counter.
+            if tuple(fields) == self.tx_switch[2]:
+                self.aoc_tx.send(oam.swap_ack(self.tx_switch[0]))
+                event = "ack_repeated"
+            else:
+                self.aoc_tx.send(bytes([oam.AOC_UTC]))
+                event = "refused"
+            self.swaps.append(("transmitter", event, self.tx_superframe, fields))
+            return
         table = oam.apply_swap(self.tx_table, fields, bitloading.Entry)
         if not self._valid(self.tx_table, table, self.tx_max):
             self.aoc_tx.send(bytes([oam.AOC_UTC]))
             self.swaps.append(("transmitter", "refused", self.tx_superframe, fields))
             return
         counter = (self.tx_superframe + SWAP_DELAY) % 256
-        self.tx_switch = (counter, table)
+        self.tx_switch = (counter, table, tuple(fields))
         self.aoc_tx.send(oam.swap_ack(counter))
         self.swaps.append(("transmitter", "acknowledged", self.tx_superframe, fields))
 
@@ -522,15 +535,27 @@ class Maintenance(gdmt_data.Overhead):
             return False
         return self._data_bits(new) == self._data_bits(old)
 
+    def retry_swap(self, message):
+        """Retry the original bytes or retrain if the peers may disagree."""
+        if self.swap_retries >= SWAP_RETRIES:
+            self.retrain_reason = "bit swap acknowledgement timeout"
+            self.swaps.append(("receiver", "retrain", self.rx_superframe, None))
+            return False
+        self.swap_retries += 1
+        self.aoc_tx.send(message)
+        self.swaps.append(("receiver", "resent", self.rx_superframe, None))
+        return True
+
     def _maybe_request(self):
         """Receiver side of a bit swap (11.2.3, 11.2.6)."""
-        if self.rx_switch:
+        if self.rx_switch or self.retrain_reason:
             return
         if self.request:
             if self.rx_superframe - self.request[2] >= SWAP_TIMEOUT:
-                self.aoc_tx.send(self.request[3])
-                self.request = self.request[:2] + (self.rx_superframe, self.request[3])
-                self.swaps.append(("receiver", "resent", self.rx_superframe, None))
+                if self.retry_swap(self.request[3]):
+                    self.request = self.request[:2] + (self.rx_superframe, self.request[3])
+                else:
+                    self.request = None
             return
         plan = self.plan()
         if plan is None:
@@ -538,6 +563,7 @@ class Maintenance(gdmt_data.Overhead):
         fields, table = plan
         message = oam.swap_request(fields)
         self.aoc_tx.send(message)
+        self.swap_retries = 0
         self.request = (fields, table, self.rx_superframe, message)
         self.swaps.append(("receiver", "requested", self.rx_superframe, fields))
 
@@ -594,11 +620,20 @@ class Maintenance(gdmt_data.Overhead):
             self.clear_eoc.received(bytes(received[self._autonomous_seen:]))
             self._autonomous_seen = len(received)
 
+    def swap_counts(self):
+        """Group local AOC events by the bearer direction being modified."""
+        counts = {"upstream": {}, "downstream": {}}
+        for role, event, _, _ in self.swaps:
+            down = (role == "transmitter") == (self.side == "C")
+            group = counts["downstream" if down else "upstream"]
+            group[event] = group.get(event, 0) + 1
+        return counts
+
     def report(self):
         self._clear_eoc_receive()
         out = {"near": dict(self.near), "far": dict(self.far),
                "ntr": self.ntr_estimate(), "pm": self.monitor.report(),
-               "defects": dict(self.defects), "swaps": list(self.swaps),
+               "defects": dict(self.defects), "swaps": list(self.swaps), "swap_counts": self.swap_counts(),
                "test": {k: round(v, 1) for k, v in self.test.items()}}
         if self.side == "C":
             out.update(eoc=list(self.eoc_endpoint.results), lpr=self.eoc_endpoint.lpr, gasps=self.eoc_endpoint.gasps,
