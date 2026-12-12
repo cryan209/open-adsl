@@ -9,6 +9,9 @@ import wave
 FS = 1_104_000
 GRID = 4312.5
 CARRIERS = {"r": (9, 17, 25), "c": (40, 56, 64)}
+CARRIER_SETS = {"A": CARRIERS,
+                "B": {"r": (37, 45, 53), "c": (72, 88, 96)},
+                "C": {"r": (7, 9), "c": (12, 14, 64)}}
 SPS = 2048  # 8 grid periods
 REVERSAL = 17_664  # 16 ms
 FLAG, ESC = 0x7e, 0x7d
@@ -63,8 +66,8 @@ def startup(side, milliseconds=128, *, signal=None):
             for n in range(sample_count)]
 
 
-def table(side):
-    return [sum(math.cos(math.tau * k * n / 256) for k in CARRIERS[side]) / 3
+def table(side, annex="A"):
+    return [sum(math.cos(math.tau * k * n / 256) for k in CARRIER_SETS[annex][side]) / 3
             for n in range(256)]
 
 
@@ -170,10 +173,10 @@ def modulate(side, data):
     return out
 
 
-def correlators(side):
+def correlators(side, annex="A"):
     return [(tuple(math.cos(math.tau * k * n / 256) for n in range(256)),
              tuple(math.sin(math.tau * k * n / 256) for n in range(256)))
-            for k in CARRIERS[side]]
+            for k in CARRIER_SETS[annex][side]]
 
 
 def project(samples, offset, length, refs):

@@ -1,9 +1,9 @@
 """Shared 512-point DMT signal processing for the G.992.1 bench.
 
-Both directions run on the 2.208 MS/s downstream clock. Upstream signals use
-only subcarriers 1-31 of the same grid, which equals the 64-point IDFT of
-A.2.1 followed by ideal 8x interpolation. The 32-sample cyclic prefix (7.12)
-is likewise 8x the upstream 4-sample prefix (A.2.3).
+Both directions run on the 2.208 MS/s downstream clock. Upstream uses
+the same grid with ideal interpolation. Annexes A and C use a 64-point
+IDFT and 4-sample prefix at 8x. Annex B uses a 128-point IDFT and
+8-sample prefix at 4x.
 """
 import cmath
 import math

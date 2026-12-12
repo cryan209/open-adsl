@@ -1,4 +1,4 @@
-"""Transmitter PSD masks, SHOWTIME power rules and dynamic range (Annex A).
+"""Transmitter PSD masks, SHOWTIME power rules and dynamic range (Annexes A and B).
 
 - Figures A.1, A.2 and A.3: the ATU-C, reduced-NEXT ATU-C and ATU-R
   transmit PSD masks as functions of frequency.
@@ -18,10 +18,11 @@ bench's Nyquist frequency and are not checked. Neither is the voiceband
 import math
 import random
 
+import annex_b
 import dmt
 from bitloading import UNITY
 from gdmt_training import (DOWN_PSD, DOWN_TONE_POWER, PILOT_LEVEL, TONE_HZ,
-                           UP_PSD, UP_TONE_POWER, c_reverb_bins, r_reverb_bins)
+                           UP_PSD, UP_TONE_POWER, c_reverb_bins, pseudo_random, qam4_bins)
 
 CLIP_LIMIT = 1e-7               # 7.13.1: 0.00001 % of the time.
 GAUSS_CLIP_DB = 20 * math.log10(5.33)   # Crest factor clipped 1e-7 of the time (Gaussian).
@@ -63,7 +64,8 @@ def mask(side, f_hz, reduced_next=False):
 class Rules:
     """The per-direction constants of A.1.2.3 (ATU-C) or A.2.4.3 (ATU-R)."""
 
-    def __init__(self, side, n_pcb=0, reduced_next=False):
+    def __init__(self, side, n_pcb=0, reduced_next=False, annex="A"):
+        self.annex = annex
         self.side, self.reduced_next = side, reduced_next
         self.n_pcb = n_pcb if side == "C" else 0
         down = side == "C"
@@ -72,6 +74,9 @@ class Rules:
         self.max_aggregate = (20.4 if down else 12.5) - 2 * self.n_pcb
         self.passband_peak = self.nominal + 3.5      # A.1.2.1 / A.2.4.1 ripple.
         self.band = (25.875e3, 1104e3) if down else (25.875e3, 138e3)
+        if annex == "B":
+            self.max_aggregate = (19.9 if down else 13.3) - 2 * self.n_pcb
+            self.band = (138e3, 1104e3 if down else 276e3)
         self.ref_psd = DOWN_PSD if down else UP_PSD
         self.ref_power = DOWN_TONE_POWER if down else UP_TONE_POWER
 
@@ -83,7 +88,7 @@ class Rules:
 
     def limit(self, k):
         f = k * TONE_HZ
-        m = mask(self.side, f, self.reduced_next)
+        m = annex_b.mask(self.side, f) if self.annex == "B" else mask(self.side, f, self.reduced_next)
         if m is None:
             return None
         if self.band[0] <= f <= self.band[1]:
@@ -97,10 +102,17 @@ def gsync(table):
     return sum(loaded) / len(loaded) / UNITY if loaded else 1.0
 
 
-def sync_bins(side, table, g_sync):
+def sync_bins(side, table, g_sync, annex="A"):
     """Sync symbol: the REVERB pattern on gi > 0 tones at the sync reference
     level (gsync), nothing on gi = 0 tones (A.1.2.3.4, A.2.4.3.4)."""
-    reverb = c_reverb_bins(1) if side == "C" else r_reverb_bins()
+    pilot = annex_b.PILOT if annex == "B" else 64
+    if side == "C":
+        reverb = c_reverb_bins(1, pilot)
+    else:
+        # The negotiated table decides which tones are used, independently
+        # of the bench's narrower training band.
+        end = 64 if annex == "B" else 32
+        reverb = qam4_bins(pseudo_random(2 * end, (5, 6), 6), range(1, end))
     return {k: z * g_sync for k, z in reverb.items() if table[k - 1].gain}
 
 
@@ -108,8 +120,8 @@ class TransmitMonitor:
     """Per-subcarrier power of the SHOWTIME data and sync symbols one ATU sends,
     and how often its samples reach a clip level."""
 
-    def __init__(self, side, scale, n_pcb=0, clip_db=None, reduced_next=False):
-        self.rules = Rules(side, n_pcb, reduced_next)
+    def __init__(self, side, scale, n_pcb=0, clip_db=None, reduced_next=False, annex="A"):
+        self.rules = Rules(side, n_pcb, reduced_next, annex)
         self.scale = scale
         self.data = {}
         self.data_symbols = 0

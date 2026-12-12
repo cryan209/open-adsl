@@ -1,4 +1,4 @@
-"""G.992.1 Annex A initialization from G.hs cleardown to SHOWTIME (§§10.4-10.9).
+"""G.992.1 Annex A/B initialization from G.hs cleardown to SHOWTIME (§§10.4-10.9).
 
 The ATU-C and ATU-R are independent state machines joined only by sampled
 waveforms. Each has a transmitter that emits one DMT symbol at a time and a
@@ -15,6 +15,8 @@ from functools import lru_cache
 import math
 import random
 
+import annex_b
+import aal5
 import atm
 import bitloading
 import clock_recovery
@@ -69,6 +71,25 @@ class InitReset(RuntimeError):
 
 
 # --- Bench configuration -----------------------------------------------------
+
+def remote_registers(down, up, attenuation, margin):
+    """Table 9-3 register bank for the selected pair of rate options."""
+    config = []
+    for i in range(7):
+        config += [down.bf[i], down.bi[i]]
+    config.append(0)
+    for i in range(7, 10):
+        config += [up.bf[i], up.bi[i]]
+    config.append(0)
+    for latency in (down.down, up.up):
+        config += [latency.rsf, latency.rsi, latency.s, latency.depth]
+    return {
+        0: BENCH_VENDOR_ID, 1: b"\x00", 2: b"OPEN-ADSL-BENCH".ljust(32, b" "),
+        3: b"\x00", 4: bytes(4), 5: bytes(4),
+        6: bytes([min(127, half_db(attenuation, 7))]),
+        7: bytes([max(-128, min(127, round(2 * margin))) & 0xFF]),
+        8: bytes(min(255, v) for v in config)}
+
 
 def option(as0, ls0, down=Latency(rsi=16, depth=32), up=Latency(rsi=8, depth=8), fast=False):
     """A single-latency option: AS0 downstream and LS0 upstream.
@@ -196,6 +217,10 @@ class Profile:
     clock_ppm: float = 0.0            # Free-running ATU-R sample clock relative to ATU-C.
     clock_recovery: bool = True       # False for a free-running control run.
     clock_start: str = "acquisition" # Apply drift from startup, or just during SHOWTIME.
+    annex: str = "A"                 # G.dmt band plan after the G.hs handoff.
+    atm_up_offset: int = 0           # Simulate loss of T-R byte alignment in framing mode 0.
+    aal5_down: tuple = None          # Optional packets on the first downstream bearer (0/35).
+    aal5_up: tuple = None            # Optional packets on the first upstream bearer (0/36).
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -205,13 +230,13 @@ def _scale_down(n_pcb):
 
 
 @lru_cache(maxsize=None)
-def down_signal(kind, n_pcb, low=C_LOW_FDM):
-    return with_prefix({"reverb": c_reverb, "segue": c_segue}[kind](n_pcb, low))
+def down_signal(kind, n_pcb, low=C_LOW_FDM, pilot=PILOT_BIN):
+    return with_prefix({"reverb": c_reverb, "segue": c_segue}[kind](n_pcb, low, pilot))
 
 
 @lru_cache(maxsize=None)
-def up_signal(kind):
-    return with_prefix({"reverb": r_reverb, "segue": r_segue}[kind]())
+def up_signal(kind, annex="A"):
+    return with_prefix({"reverb": r_reverb, "segue": r_segue}[kind](annex))
 
 
 @lru_cache(maxsize=None)
@@ -225,35 +250,37 @@ def _pru_period():
 
 
 @lru_cache(maxsize=1024)
-def medley_bins(direction, index, low=C_LOW_FDM):
+def medley_bins(direction, index, low=C_LOW_FDM, annex="A"):
     """10.6.6 / 10.7.8: the PRD or PRU stream continues across symbols.
     Downstream tones run from `low` (the lowest transmitted tone) to 255."""
     if direction == "down":
         period, width, bins = _prd_period(), N, range(low, 256)
+    elif annex == "B":
+        period, width, bins = _pru_period(), 128, annex_b.UPSTREAM
     else:
         period, width, bins = _pru_period(), 64, R_BINS
     start = width * index % len(period)
     bits = [period[(start + i) % len(period)] for i in range(width)]
     out = qam4_bins(bits, bins)
     if direction == "down":
-        out[PILOT_BIN] = complex(1, 1)
+        out[annex_b.PILOT if annex == "B" else PILOT_BIN] = complex(1, 1)
     return out
 
 
-def c_medley(index, n_pcb, low=C_LOW_FDM):
+def c_medley(index, n_pcb, low=C_LOW_FDM, annex="A"):
     """C-MEDLEY symbol `index`; the PRD repeats every 511 symbols."""
-    return _medley("down", index % 511, n_pcb, low)
+    return _medley("down", index % 511, n_pcb, low, annex)
 
 
-def r_medley(index):
+def r_medley(index, annex="A"):
     """R-MEDLEY symbol `index`; the PRU repeats every 63 symbols."""
-    return _medley("up", index % 63, None, None)
+    return _medley("up", index % 63, None, None, annex)
 
 
 @lru_cache(maxsize=None)
-def _medley(direction, index, n_pcb, low):
+def _medley(direction, index, n_pcb, low, annex):
     scale = _scale_down(n_pcb) if direction == "down" else 1 / 64
-    bins = medley_bins(direction, index, low) if direction == "down" else medley_bins(direction, index)
+    bins = medley_bins(direction, index, low, annex)
     return with_prefix(synthesize(bins, scale))
 
 
@@ -268,15 +295,15 @@ def byte_bins(value, carriers):
 
 
 @lru_cache(maxsize=None)
-def c_byte(value, n_pcb):
-    bins = byte_bins(value, C_MSG_CARRIERS)
-    bins[PILOT_BIN] = complex(1, 1)
+def c_byte(value, n_pcb, annex="A"):
+    bins = byte_bins(value, annex_b.C_MSG if annex == "B" else C_MSG_CARRIERS)
+    bins[annex_b.PILOT if annex == "B" else PILOT_BIN] = complex(1, 1)
     return with_prefix(synthesize(bins, _scale_down(n_pcb)))
 
 
 @lru_cache(maxsize=None)
-def r_byte(value):
-    return with_prefix(synthesize(byte_bins(value, R_MSG_CARRIERS), 1 / 64))
+def r_byte(value, annex="A"):
+    return with_prefix(synthesize(byte_bins(value, annex_b.R_MSG if annex == "B" else R_MSG_CARRIERS), 1 / 64))
 
 
 # --- Waveform path -----------------------------------------------------------
@@ -447,7 +474,8 @@ class Equalizer:
     where d is the far symbol boundary within the block. The phase slope of
     M_k/S_k across adjacent tones gives d; removing it leaves c_k.
     """
-    def __init__(self, mean, sent, bins):
+    def __init__(self, mean, sent, bins, pilot=PILOT_BIN):
+        self.pilot = pilot
         q = {k: mean[k] / sent[k] for k in bins}
         lag = sum(q[k + 1] * q[k].conjugate() for k in bins if k + 1 in q)
         self.boundary = round(-cmath.phase(lag) * N / (2 * math.pi)) % N
@@ -456,7 +484,7 @@ class Equalizer:
         # The prefixed window starts WINDOW samples into a 544-sample symbol.
         self.inverse = {k: 1 / (g * rotation(k, WINDOW - CP)) for k, g in self.gain.items()}
         ref = {k: self.gain[k] * sent[k] * rotation(k, WINDOW - CP)
-               for k in bins if k != PILOT_BIN}
+               for k in bins if k != self.pilot}
         self.template = synthesize(ref, 1.0)
         self.energy = sum(x * x for x in self.template)
         self._sync_templates = {}
@@ -488,7 +516,7 @@ class Equalizer:
         cache = self._sync_templates
         if key not in cache:
             ref = {k: self.gain[k] * z * rotation(k, WINDOW - CP)
-                   for k, z in bins.items() if k != PILOT_BIN and k in self.gain}
+                   for k, z in bins.items() if k != self.pilot and k in self.gain}
             template = synthesize(ref, 1.0)
             cache[key] = template, sum(x * x for x in template)
         template, energy = cache[key]
@@ -519,15 +547,15 @@ def block_score(coefficients, reference):
 
 class MedleyMeter:
     """Per-tone channel and noise estimate from known MEDLEY symbols."""
-    def __init__(self, direction, bins, low=C_LOW_FDM):
+    def __init__(self, direction, bins, low=C_LOW_FDM, annex="A"):
+        self.annex = annex
         self.direction, self.bins, self.low = direction, tuple(bins), low
         self.sum = dict.fromkeys(self.bins, 0j)
         self.square = dict.fromkeys(self.bins, 0.0)
         self.count = 0
 
     def push(self, equalizer, symbol, index):
-        sent = (medley_bins(self.direction, index, self.low) if self.direction == "down"
-                else medley_bins(self.direction, index))
+        sent = medley_bins(self.direction, index, self.low, self.annex)
         coefficients = spectrum(symbol[WINDOW:WINDOW + N])
         for k in self.bins:
             x = sent.get(k)
@@ -615,6 +643,34 @@ def test_payload(sequence):
     return sequence.to_bytes(4, "big") + bytes((sequence * 7 + i) & 0xFF for i in range(44))
 
 
+def traffic(vci, packets):
+    """Finite AAL5 traffic or an endless sequence of numbered test cells."""
+    if packets is not None:
+        for packet in packets:
+            yield from aal5.segment(packet, vci)
+        return
+    head = atm.header(0, vci)
+    sequence = 0
+    while True:
+        yield head, test_payload(sequence)
+        sequence = (sequence + 1) & 0xffffffff
+
+
+@dataclass
+class NumberedCells:
+    """Check a single test bearer without retaining the whole session."""
+    expected: int = 0
+    damaged: int = 0
+    gaps: int = 0
+
+    def push(self, cell):
+        payload = cell[atm.HEADER:]
+        sequence = int.from_bytes(payload[:4], "big")
+        self.damaged += payload != test_payload(sequence)
+        self.gaps += sequence != self.expected
+        self.expected = (sequence + 1) & 0xffffffff
+
+
 def streams(config):
     """(buffer, bearer index, bytes per frame) of each bearer carrying data."""
     return [(name, i, count) for name in ("fast", "interleaved")
@@ -643,6 +699,16 @@ class Endpoint:
         self.canceller = echo_cancel.Canceller() if capable else None
         # Overlapped spectrum: downstream tones from the lowest upstream tone.
         self.c_low = C_LOW_OVERLAP if self.side == "C" and capable else C_LOW_FDM
+        self.annex = p.annex
+        self.isdn = self.annex == "B"
+        self.pilot = annex_b.PILOT if self.isdn else PILOT_BIN
+        self.up_bins = annex_b.UPSTREAM if self.isdn else R_BINS
+        self.down_bins = annex_b.DOWNSTREAM if self.isdn else C_BINS
+        self.cutback_bins = annex_b.CUTBACK if self.isdn else CUTBACK_BINS
+        self.c_msg_bins = annex_b.C_MSG if self.isdn else C_MSG_CARRIERS
+        self.r_msg_bins = annex_b.R_MSG if self.isdn else R_MSG_CARRIERS
+        if self.isdn:
+            self.c_low = 33 if self.side == "C" and capable else self.down_bins[0]
         self.trace = trace
         self._maintenance = None
         self.stm = False            # STM rather than ATM transport (from G.hs).
@@ -734,15 +800,15 @@ class Endpoint:
     def send_data(self, config, table, scale, vci, coded, pilot=None):
         """Data frames 0..67 then the sync symbol, superframe after superframe.
 
-        Each bearer channel carries its own ATM cell stream (VCI vci, vci+2,
-        ...) of numbered test cells after a few idle cells. Overhead bytes
+        Each ATM bearer carries an independent stream (VCI vci, vci+2, ...).
+        AAL5 can replace numbered cells on the first bearer. Overhead bytes
         (indicator bits, EOC, AOC) come from this modem's Maintenance state.
         """
         m = self.maintenance
         m.start_transmit(table)
         monitor = self.tx_monitor = psd.TransmitMonitor(
             self.side, scale, self.n_pcb if self.side == "C" else 0, self.profile.tx_clip_db,
-            reduced_next=self.side == "C" and self.profile.c_reduced_next)
+            reduced_next=self.side == "C" and self.profile.c_reduced_next, annex=self.annex)
         # The sync reference level is fixed at initialization (A.1.2.3.4).
         monitor.g_sync = psd.gsync(table)
         syncs = {}
@@ -756,8 +822,11 @@ class Endpoint:
             mux = stm.Mux(framer, rates, 4 if direction == "down" else 0)
             self.stm_mux = mux
         sources = []
-        for n, (name, i, count) in enumerate(() if mux else streams(config)):
-            sources.append([name, count, atm.CellSource(lead_in=8), 0, vci + 2 * n])
+        offset = self.profile.atm_up_offset if direction == "up" else 0
+        packets = self.profile.aal5_down if direction == "down" else self.profile.aal5_up
+        for n, (name, _, count) in enumerate(() if mux else streams(config)):
+            cells = traffic(vci + 2 * n, packets if n == 0 else None)
+            sources.append((name, count, atm.CellSource(lead_in=8, bit_offset=offset), cells))
         frame = 0
         while True:
             if self.showtime_exit:
@@ -777,11 +846,12 @@ class Endpoint:
                 payload = {"fast": b"", "interleaved": b""}
                 if mux:
                     payload["fast"], payload["interleaved"] = mux.frame()
-                for entry in sources:
-                    name, count, source, _, channel = entry
+                for name, count, source, cells in sources:
                     while len(source.queue) < count // atm.CELL + 2:
-                        source.submit(atm.header(0, channel), test_payload(entry[3]))
-                        entry[3] += 1
+                        cell = next(cells, None)
+                        if cell is None:
+                            break
+                        source.submit(*cell)
                     payload[name] += source.take(count)
                 line = framer.push(payload["fast"], payload["interleaved"])
                 bins = (trellis.encode(line, table) if coded
@@ -796,7 +866,7 @@ class Endpoint:
                 frame += 1
             used = tuple(k for k, e in enumerate(table, 1) if e.gain)
             if used not in syncs:
-                bins = psd.sync_bins(self.side, table, monitor.g_sync)
+                bins = psd.sync_bins(self.side, table, monitor.g_sync, self.annex)
                 syncs[used] = bins, with_prefix(synthesize(bins, scale))
             bins, sync = syncs[used]
             samples = monitor.sync_symbol(bins, sync)
@@ -813,8 +883,28 @@ class Endpoint:
         self.rx_config = config
         self.rx_frame_times = {}        # {buffer: {frame: sample time it leaves the deframer}}
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
-        pilot = PILOT_BIN if self.side == "R" else None
+        pilot = self.pilot if self.side == "R" else None
         direction = "down" if self.side == "R" else "up"
+        cells = m.cells
+        numbered = []
+        packet_mode = (self.profile.aal5_down is not None if direction == "down"
+                       else self.profile.aal5_up is not None)
+        if packet_mode:
+            receiver = aal5.Reassembler(35 if direction == "down" else 36)
+            packets = []
+
+            def receive_packet_cell(cell):
+                packet = receiver.push(cell)
+                if packet is not None:
+                    packets.append(packet)
+
+        for n, (name, i, _) in enumerate(streams(config) if not self.stm else ()):
+            if n == 0 and packet_mode:
+                cells[name, i].on_cell = receive_packet_cell
+            else:
+                sink = NumberedCells()
+                cells[name, i].on_cell = sink.push
+                numbered.append(sink)
         g_sync = psd.gsync(table)
         sampler = self.link_in.sampler
         timing = (clock_recovery.TimingLoop(rate=self.training_rate)
@@ -881,7 +971,7 @@ class Endpoint:
                     self.rx_frame_times.setdefault(report.buffer, {})[report.frame] = self.rx_pos
                     if demux and not report.erased:
                         demux.push(report)
-            expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync)
+            expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync, self.annex)
             if any(d == direction and start <= n < start + length
                    for d, start, length in self.profile.sync_outage):
                 self.link_in.add_outage(self.link_in.taken, SYMBOL)
@@ -900,14 +990,8 @@ class Endpoint:
                 self.leave_showtime(f"persistent {persistent}")
                 superframes = n + 1
                 break
-        damaged = gaps = 0
-        cells = m.cells
-        for delineator in cells.values():
-            sequences = [int.from_bytes(c[5:9], "big") for c in delineator.cells]
-            damaged += sum(c[5:] != test_payload(q) for c, q in zip(delineator.cells, sequences))
-            gaps += sum(b != a + 1 for a, b in zip(sequences, sequences[1:]))
         states = {d.state for d in cells.values()}
-        total = sum(len(d.cells) for d in cells.values())
+        total = sum(d.user_cells for d in cells.values())
         self.data = dict(
             frames=max(b.frame for b in deframer.buffers.values()),
             corrected=deframer.count("corrected"), uncorrectable=deframer.count("uncorrectable"),
@@ -916,8 +1000,12 @@ class Endpoint:
             cells=total, idle_cells=sum(d.idle for d in cells.values()),
             hec_errors=sum(d.hec_errors for d in cells.values()),
             cell_state="SYNC" if states == {"SYNC"} else "/".join(sorted(states)),
-            damaged_cells=damaged, sequence_gaps=gaps,
-            streams={f"{name}:{i}": len(d.cells) for (name, i), d in cells.items()})
+            damaged_cells=sum(sink.damaged for sink in numbered),
+            sequence_gaps=sum(sink.gaps for sink in numbered),
+            streams={f"{name}:{i}": d.user_cells for (name, i), d in cells.items()})
+        if packet_mode:
+            self.data.update(aal5_packets=tuple(packets), aal5_errors=receiver.errors,
+                             aal5_partial=bool(receiver.pending or receiver.discarding))
         if sampler:
             self.data["clock"] = {"enabled": timing is not None,
                                   "displacement_samples": sampler.displacement + sampler.fraction - displacement,
@@ -960,7 +1048,7 @@ class Central(Endpoint):
     def transmit(self):
         for i in range(C_QUIET):
             yield SILENCE, "C-QUIET2" if i == 0 else None
-        pilot = c_pilot()
+        pilot = c_pilot(pilot=self.pilot)
         name = "C-PILOT1A" if self.ack1 else "C-PILOT1"
         first = True
         while self.sync is None:
@@ -981,9 +1069,9 @@ class Central(Endpoint):
                 name, kind = "C-QUIET5", "quiet"
             if name == "C-ECT" and self.canceller:
                 kind = "reverb"         # Vendor-defined (10.4.7): wideband for EC training.
-            signal = {"reverb": c_reverb(self.n_pcb, self.c_low),
-                      "segue": c_segue(self.n_pcb, self.c_low),
-                      "pilot": c_pilot(self.n_pcb), "quiet": SILENCE}[kind]
+            signal = {"reverb": c_reverb(self.n_pcb, self.c_low, self.pilot),
+                      "segue": c_segue(self.n_pcb, self.c_low, self.pilot),
+                      "pilot": c_pilot(self.n_pcb, self.pilot), "quiet": SILENCE}[kind]
             if name == "C-REVERB1":
                 name = f"C-REVERB1 (nPCB={self.n_pcb})"
             for i in range(start, end):
@@ -991,7 +1079,7 @@ class Central(Endpoint):
 
         # Channel analysis (10.6), the first prefixed signals.
         self.cp_tx = True
-        reverb, segue = down_signal("reverb", self.n_pcb, self.c_low), down_signal("segue", self.n_pcb, self.c_low)
+        reverb, segue = down_signal("reverb", self.n_pcb, self.c_low, self.pilot), down_signal("segue", self.n_pcb, self.c_low, self.pilot)
         p = self.profile
         msg1 = C_MSG1.encode(margin=p.down_margin, framing=p.c_framing, trellis=int(p.c_trellis),
                              ntr=int(p.ntr_ppm is not None),
@@ -1003,7 +1091,7 @@ class Central(Endpoint):
         for i, bit in enumerate(bits):
             yield segue if bit else reverb, labels.get(i)
         for i in range(MEDLEY):
-            yield c_medley(i, self.n_pcb, self.c_low), "C-MEDLEY" if i == 0 else None
+            yield c_medley(i, self.n_pcb, self.c_low, self.annex), "C-MEDLEY" if i == 0 else None
 
         # Exchange (10.8).
         n = 0
@@ -1052,7 +1140,7 @@ class Central(Endpoint):
             up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
             margin = round(bitloading.margin_for(self.snr_up, up_bits,
                                                  max_bits=self.r_msg1["max_bits"], **code))
-        attenuation = UP_MAX_POWER - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
+        attenuation = (13.3 if self.isdn else UP_MAX_POWER) - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
         msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
                              bmax=min(511, bmax))
         self.rates.update(up_bmax=bmax, up_attenuation=attenuation, up_margin=margin)
@@ -1066,12 +1154,12 @@ class Central(Endpoint):
                               up_kbps=self.c_rates_ra[up - 1].kbps("up"))
             self.rates.update(framing=self.mode, trellis=self.coded)
             self.up_table = bitloading.fit(
-                "c", self.snr_up, up_bits, margin_db=p.up_margin,
+                "c", self.snr_up, up_bits, margin_db=p.up_margin, annex=self.annex,
                 max_bits=self.r_msg1["max_bits"], **code,
                 keep=[k for k, s in self.snr_up.items() if s is not None and s > IN_BAND_SNR])
-            bg = with_crc(bytes_to_bits(bitloading.encode("c", self.up_table)))
+            bg = with_crc(bytes_to_bits(bitloading.encode("c", self.up_table, annex=self.annex)))
             bits += flipped(bg, "C-B&G", p.faults)
-            labels.update({9: "C-B&G", 71: "C-CRC5"})
+            labels.update({9: "C-B&G", 9 + 2 * len(self.up_table): "C-CRC5"})
         yield from self.send_bytes(bits, labels)
         if not up:
             self.reset("no upstream option in C-RATES-RA can be implemented")
@@ -1091,11 +1179,11 @@ class Central(Endpoint):
         self.final = "C-SHOWTIME"
         yield from self.send_data(self.c_rates_ra[down - 1].framing("down", self.mode),
                                   self.down_table, _scale_down(self.n_pcb), 35,
-                                  self.coded, pilot=PILOT_BIN)
+                                  self.coded, pilot=self.pilot)
 
     def send_bytes(self, bits, labels):
         for i in range(0, len(bits), 8):
-            yield c_byte(value_of(bits[i:i + 8]), self.n_pcb), labels.get(i // 8)
+            yield c_byte(value_of(bits[i:i + 8]), self.n_pcb, self.annex), labels.get(i // 8)
 
     def rate_adaptive_options(self):
         """Bench C-RATES-RA policy: fractions of both measured capacities.
@@ -1155,7 +1243,7 @@ class Central(Endpoint):
     # ATU-C receiver ----------------------------------------------------------
     def receive(self):
         yield ("skip", C_QUIET * N)
-        detector = Detector("reverb")
+        detector = Detector("reverb", self.annex)
         limit = C_PILOT1A_MAX if self.ack1 else C_PILOT1_MAX
         while True:
             block = self.rx_pos // N
@@ -1168,17 +1256,17 @@ class Central(Endpoint):
                 return
 
         # 512-symbol timer: measure R-REVERB1 for cut-back and timing.
-        mean = yield from self.reverb_mean(C_SCHEDULE[0][0] - 1, R_BINS)
-        power = sum(abs(mean[k]) ** 2 / 2 for k in CUTBACK_BINS)
+        mean = yield from self.reverb_mean(C_SCHEDULE[0][0] - 1, self.up_bins)
+        power = sum(abs(mean[k]) ** 2 / 2 for k in self.cutback_bins)
         self.upstream_dbm = self.rx_dbm(power, UP_PSD, UP_TONE_POWER)
-        self.n_pcb = power_cutback(self.upstream_dbm)
-        self.eq = Equalizer(mean, r_reverb_bins(), R_BINS)
+        self.n_pcb = (annex_b.power_cutback if self.isdn else power_cutback)(self.upstream_dbm)
+        self.eq = Equalizer(mean, r_reverb_bins(self.annex), self.up_bins, self.pilot)
 
         # From C-REVERB3 on, watch for the R-REVERB2 to R-SEGUE1 reversal.
         if self.canceller:
             yield from self.train_canceller(self.sync + C_SCHEDULE[2][0] + EC_MARGIN, "C-ECT")
         yield ("skip", (self.sync + C_SCHEDULE[-3][0]) * N - self.rx_pos)
-        reference = {k: mean[k] for k in CUTBACK_BINS}
+        reference = {k: mean[k] for k in self.cutback_bins}
         before = 1.0
         while True:
             block = self.rx_pos // N
@@ -1212,7 +1300,7 @@ class Central(Endpoint):
         self.log(self.rx_pos, f"received R-RATES1/R-MSG1 (Nupmax={self.r_msg1['max_bits']})")
 
         # R-MEDLEY: estimate upstream SNR on the first MEDLEY_WINDOW symbols.
-        meter = MedleyMeter("up", range(1, 32))
+        meter = MedleyMeter("up", self.up_bins if self.isdn else range(1, 32), annex=self.annex)
         for i in range(MEDLEY_WINDOW):
             meter.push(eq, (yield ("read", SYMBOL)), i)
         self.snr_up, self.power_up = meter.result()
@@ -1222,7 +1310,7 @@ class Central(Endpoint):
         if (yield from self.watch_segue(eq, "R-SEGUE3")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(15)), R_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(15)), self.r_msg_bins)
         try:
             ra = R_MSG_RA.decode(check_crc(bits[:96], "R-CRC-RA1"), "R-MSG-RA")
             ra["option"] = parse_pattern(value_of(check_crc(bits[96:], "R-CRC-RA2")),
@@ -1238,7 +1326,7 @@ class Central(Endpoint):
             return
         self.r_segue_ra = start
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), R_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), self.r_msg_bins)
         try:
             msg2 = R_MSG2.decode(check_crc(bits[:48], "R-CRC3"), "R-MSG2")
             msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "R-CRC4")))
@@ -1254,7 +1342,7 @@ class Central(Endpoint):
         if (yield from self.watch_segue(eq, "R-SEGUE4")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(512)), R_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(512)), self.r_msg_bins)
         try:
             table = bitloading.decode("r", bits_to_bytes(check_crc(bits, "R-CRC5")))
             self.check_down_table(table)
@@ -1281,7 +1369,7 @@ class Central(Endpoint):
         if any(e.bits == 1 or e.bits > self.profile.n_down_max for e in table):
             raise MessageError("R-B&G exceeds the downstream constellation limits")
         gsync = round(sum(e.gain for e in loaded) / len(loaded))
-        if table[PILOT_BIN - 1] != bitloading.Entry(0, gsync):
+        if table[self.pilot - 1] != bitloading.Entry(0, gsync):
             raise MessageError("R-B&G pilot entry must be b=0, g=gsync")
 
 
@@ -1307,12 +1395,12 @@ class Remote(Endpoint):
         for (start, name, kind), (end, _, _) in zip(R_SCHEDULE, R_SCHEDULE[1:]):
             if name == "R-ECT" and self.canceller:
                 kind = "reverb"         # Vendor-defined (10.5.4): wideband for EC training.
-            signal = {"reverb": r_reverb(), "segue": r_segue(), "quiet": SILENCE}[kind]
+            signal = {"reverb": r_reverb(self.annex), "segue": r_segue(self.annex), "quiet": SILENCE}[kind]
             for i in range(start, end):
                 yield signal, name if i == start else None
 
         self.cp_tx = True
-        reverb, segue = up_signal("reverb"), up_signal("segue")
+        reverb, segue = up_signal("reverb", self.annex), up_signal("segue", self.annex)
         p = self.profile
         n = 0
         while self.c_msg1 is None:
@@ -1338,7 +1426,7 @@ class Remote(Endpoint):
         for i, bit in enumerate(bits):
             yield segue if bit else reverb, labels.get(i)
         for i in range(MEDLEY):
-            yield r_medley(i), "R-MEDLEY" if i == 0 else None
+            yield r_medley(i, self.annex), "R-MEDLEY" if i == 0 else None
         for i in range(128):
             yield reverb, "R-REVERB4" if i == 0 else None
         for i in range(SEGUE):
@@ -1359,7 +1447,7 @@ class Remote(Endpoint):
                 self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down", self.mode),
                 max_bits=self.c_msg1["max_bits"], **self.code))
         k = max(0, data // 8 - rsi)
-        attenuation = (DOWN_MAX_POWER - 2 * self.c_msg1["n_pcb"]
+        attenuation = ((19.9 if self.isdn else DOWN_MAX_POWER) - 2 * self.c_msg1["n_pcb"]
                        - self.rx_dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
         self.rates.update(down_attenuation=attenuation)
         msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
@@ -1408,7 +1496,7 @@ class Remote(Endpoint):
         self.rates.update(framing=self.mode, trellis=self.coded)
         self.down_table = bitloading.fit(
             "r", self.snr_without_pilot(), down_bits, margin_db=margin, **self.code,
-            max_bits=self.c_msg1["max_bits"], pilots={PILOT_BIN: bitloading.UNITY},
+            max_bits=self.c_msg1["max_bits"], pilots={self.pilot: bitloading.UNITY},
             keep=[k for k, s in self.snr_without_pilot().items()
                   if s is not None and s > IN_BAND_SNR])
         bg = with_crc(bytes_to_bits(bitloading.encode("r", self.down_table)))
@@ -1425,7 +1513,7 @@ class Remote(Endpoint):
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
-        reverb = up_signal("reverb")
+        reverb = up_signal("reverb", self.annex)
         n = 0
         while not ready():
             if self.final:
@@ -1442,10 +1530,10 @@ class Remote(Endpoint):
 
     def send_bytes(self, bits, labels):
         for i in range(0, len(bits), 8):
-            yield r_byte(value_of(bits[i:i + 8])), labels.get(i // 8)
+            yield r_byte(value_of(bits[i:i + 8]), self.annex), labels.get(i // 8)
 
     def snr_without_pilot(self):
-        return {k: s for k, s in self.snr_down.items() if k != PILOT_BIN}
+        return {k: s for k, s in self.snr_down.items() if k != self.pilot}
 
     def loading(self, margin):
         """(sum of b_i, loaded tones, data bits) at `margin` downstream."""
@@ -1473,21 +1561,8 @@ class Remote(Endpoint):
         p = self.profile
         down = self.c_rates_ra[self.down_option - 1]
         up = self.c_rates_ra[self.c_msg2["option"][1] - 1]
-        config = []
-        for i in range(7):
-            config += [down.bf[i], down.bi[i]]
-        config.append(0)
-        for i in range(7, 10):
-            config += [up.bf[i], up.bi[i]]
-        config.append(0)
-        for latency in (down.down, up.up):
-            config += [latency.rsf, latency.rsi, latency.s, latency.depth]
-        registers = {
-            0: BENCH_VENDOR_ID, 1: b"\x00", 2: b"OPEN-ADSL-BENCH".ljust(32, b" "),
-            3: b"\x00", 4: bytes(4), 5: bytes(4),
-            6: bytes([min(127, half_db(self.rates.get("down_attenuation", 0), 7))]),
-            7: bytes([max(-128, min(127, 2 * self.rates.get("down_margin", 0))) & 0xFF]),
-            8: bytes(min(255, v) for v in config)}
+        registers = remote_registers(down, up, self.rates.get("down_attenuation", 0),
+                                     self.rates.get("down_margin", 0))
         return maintenance.Maintenance(
             "R", registers=registers, target_margin=self.c_msg_ra["margin"],
             coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
@@ -1498,7 +1573,7 @@ class Remote(Endpoint):
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
-        pilot = Detector("pilot")
+        pilot = Detector("pilot", self.annex)
         while True:
             block = self.rx_pos // N
             if pilot.push((yield ("read", N))):
@@ -1509,7 +1584,7 @@ class Remote(Endpoint):
                 self.reset("R-QUIET2 timed out before C-PILOT1 detection")
                 return
         yield ("skip", self.start * N - self.rx_pos)
-        detector = Detector("c-reverb")
+        detector = Detector("c-reverb", self.annex)
         while True:
             block = self.rx_pos // N
             if detector.push((yield ("read", N))):
@@ -1521,11 +1596,11 @@ class Remote(Endpoint):
                 return
 
         # 255 blocks well inside C-REVERB1 at any delay: level, timing, FEQ.
-        mean = yield from self.reverb_mean(255, C_BINS)
-        probe = C_BINS[::16]
+        mean = yield from self.reverb_mean(255, self.down_bins)
+        probe = self.down_bins[::16]
         power = sum(abs(mean[k]) ** 2 / 2 for k in probe) / len(probe)
         self.downstream_psd = DOWN_PSD + 10 * math.log10(power / DOWN_TONE_POWER)
-        self.eq = Equalizer(mean, c_reverb_bins(), C_BINS)
+        self.eq = Equalizer(mean, c_reverb_bins(self.down_bins[0], self.pilot), self.down_bins, self.pilot)
 
         # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
         if self.canceller:
@@ -1567,13 +1642,14 @@ class Remote(Endpoint):
 
         # The reference runs from tone 7, so an overlapped C-MEDLEY measures
         # there too; without it those tones read noise or echo alone.
-        meter = MedleyMeter("down", range(1, 256), low=C_LOW_OVERLAP)
+        low = 33 if self.isdn else C_LOW_OVERLAP
+        meter = MedleyMeter("down", range(low if self.isdn else 1, 256), low, self.annex)
         for i in range(MEDLEY_WINDOW):
             meter.push(eq, (yield ("read", SYMBOL)), i)
         self.snr_down, self.power_down = meter.result()
         # C-REVERB1 arrived under our own R-REVERB1 echo, so tones below the
         # FDM edge take their equalizer gain from C-MEDLEY, after R-ECT.
-        for k in range(C_LOW_OVERLAP, C_LOW_FDM):
+        for k in range(low, self.down_bins[0]):
             if k not in eq.gain and self.snr_down.get(k) is not None:
                 eq.add_tone(k, meter.sum[k] / meter.count)
         yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
@@ -1582,7 +1658,7 @@ class Remote(Endpoint):
         if (yield from self.watch_segue(eq, "C-SEGUE2")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(130)), C_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(130)), self.c_msg_bins)
         try:
             rates = decode_c_rates(bits_to_bytes(check_crc(bits[:976], "C-CRC-RA1")),
                                    extended=True)
@@ -1597,7 +1673,7 @@ class Remote(Endpoint):
         if (yield from self.watch_segue(eq, "C-SEGUE-RA")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), C_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), self.c_msg_bins)
         try:
             msg2 = C_MSG2.decode(check_crc(bits[:48], "C-CRC3"), "C-MSG2")
             msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "C-CRC4")),
@@ -1613,9 +1689,9 @@ class Remote(Endpoint):
             self.reset("C-RATES2 changed the downstream option")
             return
         self.c_msg2 = msg2
-        bits = self.bytes_8(eq, (yield from self.read_symbols(64)), C_MSG_CARRIERS)
+        bits = self.bytes_8(eq, (yield from self.read_symbols(128 if self.isdn else 64)), self.c_msg_bins)
         try:
-            table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")))
+            table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")), annex=self.annex)
             up = self.c_rates_ra[msg2["option"][1] - 1].bits("up", self.mode)
             if table_data_bits(table, self.coded) != up:
                 raise MessageError("C-B&G does not carry the selected upstream rate")
@@ -1751,9 +1827,24 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     reverse_ values the downstream path. With until="training" the run stops
     at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
     """
+    if profile.annex not in ("A", "B"):
+        raise ValueError("initialization supports Annex A or B")
     training = selection & (AnnexA.R_ACK1 | AnnexA.R_ACK2)
     if training not in (AnnexA.R_ACK1, AnnexA.R_ACK2):
         raise ValueError("select exactly one of R-ACK1 and R-ACK2")
+    if not isinstance(profile.atm_up_offset, int) or profile.atm_up_offset not in range(8):
+        raise ValueError("ATM bit offset must be in 0..7")
+    if profile.atm_up_offset:
+        if selection & AnnexA.STM or min(profile.c_framing, profile.r_framing) != 0:
+            raise ValueError("upstream bit offset requires ATM framing mode 0")
+    for packets in (profile.aal5_down, profile.aal5_up):
+        if packets is not None:
+            if selection & AnnexA.STM:
+                raise ValueError("AAL5 requires ATM transport")
+            if not isinstance(packets, tuple):
+                raise ValueError("AAL5 traffic must be a tuple of packets")
+            for packet in packets:
+                aal5.validate(packet)
     trace = []
     ppm = profile.clock_ppm
     if profile.clock_start not in ("acquisition", "showtime"):
@@ -1847,7 +1938,7 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
         try:
             r, c = simulate_negotiation(
                 delay_samples, gain, noise, reverse_gain, reverse_delay,
-                remote_capabilities=caps, central_capabilities=central,
+                remote_capabilities=caps, central_capabilities=central, annex=profile.annex,
                 clock_ppm=ppm, recover_clock=profile.clock_recovery,
                 mute_samples={path: (length + 1) // 2 for path, length in mute.items() if length})
         except NegotiationTimeout as exc:
@@ -1892,6 +1983,7 @@ def run(delay_samples=387, gain=1.0, noise=0.0, reverse_gain=None, reverse_delay
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--annex", choices=("A", "B"), default="A")
     p.add_argument("--delay-samples", type=int, default=387, help="G.hs path samples")
     p.add_argument("--gain", type=float, default=1.0, help="upstream path gain")
     p.add_argument("--reverse-gain", type=float, default=None, help="downstream path gain")
@@ -1935,7 +2027,34 @@ def main():
                    help="start the offset at acquisition or only at SHOWTIME")
     p.add_argument("--no-clock-recovery", action="store_true",
                    help="leave the receive clocks free-running as a control")
+    p.add_argument("--atm-up-offset", type=int, choices=range(8), default=0,
+                   help="offset the upstream ATM stream by this many bits (framing 0)")
+    for direction in ("down", "up"):
+        p.add_argument(f"--aal5-{direction}", action="append", metavar="FILE",
+                       help="send one binary packet per file and verify delivery (repeatable)")
     a = p.parse_args()
+    if a.atm_up_offset and (a.stm or a.framing != 0):
+        p.error("--atm-up-offset requires --framing 0 and ATM transport")
+    if a.superframes <= 0:
+        p.error("--superframes must be positive")
+    packet_options = {}
+    for direction in ("down", "up"):
+        key = f"aal5_{direction}"
+        paths = getattr(a, key)
+        if not paths:
+            continue
+        if a.stm:
+            p.error("AAL5 requires ATM transport")
+        packets = []
+        for path in paths:
+            try:
+                with open(path, "rb") as fh:
+                    packet = fh.read(aal5.MAX_PACKET + 1)
+                aal5.validate(packet)
+            except (OSError, ValueError) as exc:
+                p.error(f"{path}: {exc}")
+            packets.append(packet)
+        packet_options[key] = tuple(packets)
     if not math.isfinite(a.clock_ppm) or abs(a.clock_ppm) > clock_recovery.MAX_PPM:
         p.error(f"--clock-ppm must be within ±{clock_recovery.MAX_PPM} ppm")
     for flag, outage in (("--outage", a.outage), ("--sync-outage", a.sync_outage)):
@@ -1952,8 +2071,8 @@ def main():
                             Latency(rsf=2, rsi=4, depth=4)),) * 4
         a.framing = 0
         stm_options = dict(stm_rates=(("down", 0, 1544),))
-    profile = Profile(c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
-                      ntr_ppm=a.ntr_ppm, **stm_options,
+    profile = Profile(annex=a.annex, c_framing=a.framing, r_framing=a.framing, r_trellis=not a.no_trellis,
+                      ntr_ppm=a.ntr_ppm, atm_up_offset=a.atm_up_offset, **stm_options, **packet_options,
                       c_rates1=rates, showtime_superframes=a.superframes,
                       c_half_s=a.half_s, r_half_s=a.half_s,
                       eoc_script=tuple(("read", r) for r in a.eoc_read),
@@ -1994,7 +2113,18 @@ def main():
           f"(option {rates['up_option']}, margin {rates['up_margin']} dB, "
           f"attenuation {rates['up_attenuation']:.1f} dB); framing structure "
           f"{rates['framing']}, trellis {'on' if rates['trellis'] else 'off'}")
-    for name, counts in (("downstream", result.downstream), ("upstream", result.upstream)):
+    delivery_failed = False
+    for name, counts, expected in (("downstream", result.downstream, profile.aal5_down),
+                                   ("upstream", result.upstream, profile.aal5_up)):
+        if expected is not None:
+            received = (counts or {}).get("aal5_packets", ())
+            errors = (counts or {}).get("aal5_errors", 0)
+            partial = (counts or {}).get("aal5_partial", False)
+            verified = received == expected and not errors and not partial
+            delivery_failed |= not verified
+            print(f"{name} AAL5: {len(received)}/{len(expected)} packets, "
+                  f"{sum(map(len, received))} bytes, {errors} invalid, "
+                  f"partial={partial}, {'verified' if verified else 'FAILED'}")
         if counts:
             print(f"{name} SHOWTIME: {counts['frames']} frames, {counts['cells']} cells, "
                   f"{counts['corrected']} RS corrections, {counts['uncorrectable']} uncorrectable, "
@@ -2051,6 +2181,8 @@ def main():
                 print(f"ATU-C far-end LPR: {report['gasps']} dying gasp messages")
     if not result.link_up:
         p.exit(1, "Link ended in an Annex D silent state\n")
+    if delivery_failed:
+        p.exit(1, "AAL5 delivery failed. For incomplete transfers try more --superframes.\n")
 
 
 if __name__ == "__main__":

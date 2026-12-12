@@ -209,7 +209,7 @@ class Maintenance(gdmt_data.Overhead):
             buffer = getattr(config, name)
             streams = [i for i, n in enumerate(buffer.bearers) if n]
             for i in streams:
-                self.cells[name, i] = atm.Delineator()
+                self.cells[name, i] = atm.Delineator(bit_hunt=self.side == "C" and config.mode == 0)
             if buffer.k and buffer.overhead:
                 self._buffers[name] = {"fec": False, "hec": 0, "ocd": False,
                                        "synced": False, "lcd_run": 0, "clear_run": 0}
@@ -252,7 +252,11 @@ class Maintenance(gdmt_data.Overhead):
     def sync_symbol(self, score):
         """End of a received superframe: SEF, LOS, margins and bit swap."""
         # SEF: two consecutive sync symbols that do (not) correlate (9.3.1.3).
-        if score < SEF_SCORE:
+        # C.6.1: NEXT syncs advance superframe time without a correlation
+        # observation. Keep the FEXT streak intact across these slots.
+        if score is None:
+            pass
+        elif score < SEF_SCORE:
             self._sync_misses, self._sync_hits = self._sync_misses + 1, 0
         else:
             self._sync_hits, self._sync_misses = self._sync_hits + 1, 0
@@ -277,7 +281,7 @@ class Maintenance(gdmt_data.Overhead):
         if self._symbols:
             mse = {k: v / self._symbols for k, v in self._mse.items()}
             self.margins = oam.tone_margins(mse, self.rx_table, self.gap_db)
-        if self._nominal_power and not self.defects["los"]:
+        if self._nominal_power and self._rx_power and not self.defects["los"]:
             self._gain.append(self._rx_power / self._nominal_power)
             gain = sum(self._gain) / len(self._gain)
             self.test["attenuation"] = self.trained_attenuation - 10 * math.log10(gain)
@@ -331,7 +335,7 @@ class Maintenance(gdmt_data.Overhead):
         if not self.stm and self.cells:
             totals = (sum(d.hec_errors for d in self.cells.values()),
                       sum(d.delineated for d in self.cells.values()),
-                      sum(len(d.cells) for d in self.cells.values()),
+                      sum(d.user_cells for d in self.cells.values()),
                       sum(d.idle_bit_errors for d in self.cells.values()))
             cells = {k: b - a for k, a, b in zip(("HEC-P", "CD-P", "CU-P", "IBE-P"),
                                                   self._cell_totals, totals)}

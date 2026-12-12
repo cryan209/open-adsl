@@ -71,17 +71,23 @@ class Entry:
             raise ValueError("gain must fit twelve bits")
 
 
-def encode(sender, entries):
+def tone_count(sender, annex):
+    if annex not in ("A", "B", "C"):
+        raise ValueError("unknown G.992.1 annex")
+    return 63 if annex == "B" and sender == "c" else TONES[sender]
+
+
+def encode(sender, entries, *, annex="A"):
     """Pack ascending bins 1..N; first transmitted bits are b1's low bits."""
     rows = tuple(entries)
-    if len(rows) != TONES[sender]:
-        raise ValueError("wrong number of entries for Annex A")
+    if len(rows) != tone_count(sender, annex):
+        raise ValueError(f"wrong number of entries for Annex {annex}")
     return b"".join((row.bits | row.gain << 4).to_bytes(2, "little") for row in rows)
 
 
-def decode(sender, payload):
-    if len(payload) != 2 * TONES[sender]:
-        raise ValueError("wrong Annex A B&G payload length")
+def decode(sender, payload, *, annex="A"):
+    if len(payload) != 2 * tone_count(sender, annex):
+        raise ValueError(f"wrong Annex {annex} B&G payload length")
     words = (int.from_bytes(payload[i:i + 2], "little") for i in range(0, len(payload), 2))
     return tuple(Entry(word & 15, word >> 4) for word in words)
 
@@ -99,7 +105,7 @@ def tone_bits(snr, margin_db=6.0, gap_db=9.8, max_bits=15, min_bits=2):
 
 
 def allocate(sender, snr_db, *, margin_db=6.0, gap_db=9.8,
-             max_bits=15, masked=(), pilots=None, min_bits=2):
+             max_bits=15, masked=(), pilots=None, min_bits=2, annex="A"):
     """Simple fixed-power lab policy, not a standard-mandated loading algorithm.
 
     snr_db is indexed by physical bin. None means unmeasured. Explicit pilot
@@ -108,7 +114,7 @@ def allocate(sender, snr_db, *, margin_db=6.0, gap_db=9.8,
     below min_bits carries none. FEC and a total power budget are not
     modelled.
     """
-    top = TONES[sender]
+    top = tone_count(sender, annex)
     masked = frozenset(masked)
     pilots = dict(pilots or {})
     if not isinstance(max_bits, int) or not 0 <= max_bits <= 15:
@@ -162,7 +168,7 @@ def margin_for(snr_db, target_bits, *, step_db=0.5, ceiling_db=31.0, trellis=Fal
 
 
 def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=GAP_DB, max_bits=15,
-        masked=(), pilots=None, keep=(), trellis=False):
+        masked=(), pilots=None, keep=(), trellis=False, annex="A"):
     """Bits and gains carrying exactly target_bits of data at margin_db or more.
 
     Start from the full allocation and remove bits from the tone with the
@@ -173,9 +179,9 @@ def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=GAP_DB, max_bits=1
     target_bits.
     """
     rows = list(allocate(sender, snr_db, margin_db=margin_db, gap_db=gap_db,
-                         max_bits=max_bits, masked=masked, pilots=pilots))
+                         max_bits=max_bits, masked=masked, pilots=pilots, annex=annex))
     pilots = dict(pilots or {})
-    bits = {k: rows[k - 1].bits for k in range(1, TONES[sender] + 1) if k not in pilots}
+    bits = {k: rows[k - 1].bits for k in range(1, len(rows) + 1) if k not in pilots}
 
     def surplus():
         loaded = sum(1 for b in bits.values() if b)

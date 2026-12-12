@@ -1,12 +1,12 @@
-"""Two G.hs endpoints negotiating G.dmt Annex A over simulated PCM."""
+"""Two G.hs endpoints negotiating G.dmt over simulated PCM."""
 import argparse
 from collections import deque
 from itertools import islice
 import random
 
 import clock_recovery
-from ghs import CARRIERS, FS, REVERSAL, SPS, BitLane, correlators, frame, project, table
-from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, MODE_NAME, Negotiation
+from ghs import CARRIER_SETS, FS, REVERSAL, SPS, BitLane, correlators, frame, project, table
+from ghs_negotiation import ANNEX_OPTION, AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_startup import FLAG, GALF, Signal, Startup
 
 BLOCK = 256              # One period of the 4.3125 kHz grid.
@@ -33,8 +33,8 @@ WORDS = {octet: rotations(octet) for octet in (GALF, FLAG)}
 
 
 class Transmitter:
-    def __init__(self, side):
-        self.positive = tuple(table(side))
+    def __init__(self, side, annex="A"):
+        self.positive = tuple(table(side, annex))
         self.negative = tuple(-x for x in self.positive)
         self.signal = None
         self.elapsed = 0
@@ -70,9 +70,10 @@ class Transmitter:
 
 
 class Receiver:
-    def __init__(self, peer_side, recover_clock=False):
+    def __init__(self, peer_side, recover_clock=False, annex="A"):
         self.side = peer_side
-        self.refs = correlators(peer_side)
+        self.bins = CARRIER_SETS[annex][peer_side]
+        self.refs = correlators(peer_side, annex)
         self.n = -1
         self.zero_count = 0
         self.phase_ref = None
@@ -178,7 +179,7 @@ class Receiver:
         if current is None:
             self.clock_measurement = None
             return
-        bins = CARRIERS[self.side]
+        bins = self.bins
         if self.clock_measurement is None:
             self.clock_measurement = clock_recovery.ReverbClock(bins)
         measurement = self.clock_measurement
@@ -247,18 +248,18 @@ class Pair:
 
 
 class Modem:
-    def __init__(self, side, capabilities, recover_clock=False):
+    def __init__(self, side, capabilities, recover_clock=False, annex="A"):
         self.startup = Startup(side)
-        self.tx = Transmitter(side)
-        self.rx = Receiver("c" if side == "r" else "r", recover_clock)
-        self.negotiation = Negotiation(side, capabilities)
+        self.tx = Transmitter(side, annex)
+        self.rx = Receiver("c" if side == "r" else "r", recover_clock, annex)
+        self.negotiation = Negotiation(side, capabilities, annex)
         self.clear_at = None
         self.done = False
         self.epoch_samples = 0
 
     @property
     def mode(self):
-        return MODE_NAME if self.done and self.negotiation.selection else None
+        return f"G.dmt Annex {self.negotiation.annex}" if self.done and self.negotiation.selection else None
 
     def step(self, now, samples, negotiate):
         self.observe(now, samples, negotiate)
@@ -331,11 +332,11 @@ def _nominal_exchange(r, c, up, down, negotiate, limit):
 
 
 def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilities=None,
-              *, clock_ppm=0.0, recover_clock=True, mute_samples=None):
+              *, clock_ppm=0.0, recover_clock=True, mute_samples=None, annex="A"):
     negotiate = capabilities is not None
     remote_caps, central_caps = capabilities or (DEFAULT_CAPABILITIES, DEFAULT_CAPABILITIES)
     track = bool(clock_ppm) and recover_clock
-    r, c = Modem("r", remote_caps, track), Modem("c", central_caps, track)
+    r, c = Modem("r", remote_caps, track, annex), Modem("c", central_caps, track, annex)
     up = Pair(delay_samples, gain, noise, 17)
     down = Pair(delay_samples if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 83)
@@ -352,7 +353,7 @@ def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilit
             if r.negotiation.selection != c.negotiation.selection:
                 raise RuntimeError("endpoints disagree on the negotiated mode")
             if not r.mode:
-                raise RuntimeError("no common G.dmt Annex A mode")
+                raise RuntimeError(f"no common G.dmt Annex {annex} mode")
             r.epoch_samples = c.epoch_samples = elapsed
             return r, c
         if not negotiate and r.startup.ready and c.startup.ready:
@@ -365,24 +366,25 @@ def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilit
 
 
 def simulate(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
-             *, clock_ppm=0.0, recover_clock=True):
-    """Run the original startup-only PCM bench."""
+             *, clock_ppm=0.0, recover_clock=True, annex="A"):
+    """Run startup on the selected carrier set."""
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
-                     clock_ppm=clock_ppm, recover_clock=recover_clock)
+                     clock_ppm=clock_ppm, recover_clock=recover_clock, annex=annex)
 
 
 def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
                          *, remote_capabilities=DEFAULT_CAPABILITIES,
                          central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True,
-                         mute_samples=None):
-    """Run startup, Annex A negotiation and cleardown over PCM in both directions."""
+                         mute_samples=None, annex="A"):
+    """Run startup, mode negotiation and cleardown over PCM in both directions."""
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),
-                     clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples)
+                     clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples, annex=annex)
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__)
+    p.add_argument("--annex", choices=("A", "B", "C"), default="A")
     p.add_argument("--delay-samples", type=int, default=387)
     p.add_argument("--gain", type=float, default=1)
     p.add_argument("--noise", type=float, default=0)
@@ -392,10 +394,10 @@ def main():
     a = p.parse_args()
     try:
         if a.startup_only:
-            endpoints = simulate(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm)
+            endpoints = simulate(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm, annex=a.annex)
             negotiation = ()
         else:
-            negotiation = simulate_negotiation(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm)
+            negotiation = simulate_negotiation(a.delay_samples, a.gain, a.noise, clock_ppm=a.clock_ppm, annex=a.annex)
             endpoints = [modem.startup for modem in negotiation]
         for end in endpoints:
             for ms, tx, state in end.trace:
@@ -409,6 +411,8 @@ def main():
         for modem in negotiation:
             options = ", ".join(option.name.replace("_", "-") for option in AnnexA
                                 if option & modem.negotiation.selection)
+            if a.annex == "C":
+                options += ", FEXT-only" if modem.negotiation.selection & ANNEX_OPTION else ", dual bitmap"
             print(f"{modem.startup.side} selected {modem.mode} ({options})")
             if a.clock_ppm:
                 print(f"{modem.startup.side} clock offset: "

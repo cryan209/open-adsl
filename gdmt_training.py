@@ -1,9 +1,10 @@
-"""G.992.1 Annex A training signals, detectors and the training-only run."""
+"""G.992.1 Annex A and B training signals, detectors and the training-only run."""
 import argparse
 from collections import deque, namedtuple
 from functools import lru_cache
 import math
 
+import annex_b
 import dmt
 
 FS = 2_208_000
@@ -60,14 +61,16 @@ def qam4_bins(bits, bins):
     return {k: complex(1 - 2 * bits[2 * k], 1 - 2 * bits[2 * k + 1]) for k in bins}
 
 
-def r_reverb_bins():
+def r_reverb_bins(annex="A"):
+    if annex == "B":
+        return qam4_bins(pseudo_random(128, (5, 6), 6), annex_b.UPSTREAM)
     return qam4_bins(pru(), R_BINS)
 
 
-def c_reverb_bins(low=C_LOW_FDM):
+def c_reverb_bins(low=C_LOW_FDM, pilot=PILOT_BIN):
     """C-REVERB tones i..255 (A.1.2.3.1; i is vendor discretionary)."""
     bins = qam4_bins(prd(), range(low, 256))
-    bins[PILOT_BIN] = complex(1, 1)  # Bits 129 and 130 are overwritten by {0,0}.
+    bins[pilot] = complex(1, 1)
     return bins
 
 
@@ -81,30 +84,30 @@ def cutback_gain(n_pcb):
     return 10 ** (-n_pcb / 10)
 
 
-def c_pilot(n_pcb=0):
+def c_pilot(n_pcb=0, pilot=PILOT_BIN):
     level = PILOT_LEVEL * cutback_gain(n_pcb)
-    return tuple(level * math.cos(math.tau * PILOT_BIN * n / N) for n in range(N))
+    return tuple(level * math.cos(math.tau * pilot * n / N) for n in range(N))
 
 
-def r_reverb():
-    return synthesize(r_reverb_bins(), 1 / 64)
+def r_reverb(annex="A"):
+    return synthesize(r_reverb_bins(annex), 1 / 64)
 
 
-def r_segue():
+def r_segue(annex="A"):
     """10.7.1: tone-by-tone 180 degree reversal of R-REVERB1."""
-    return tuple(-x for x in r_reverb())
+    return tuple(-x for x in r_reverb(annex))
 
 
 @lru_cache(maxsize=None)
-def c_reverb(n_pcb=0, low=C_LOW_FDM):
+def c_reverb(n_pcb=0, low=C_LOW_FDM, pilot=PILOT_BIN):
     """C-REVERB1 with every tone at the C-PILOT1 per-subcarrier level."""
-    return synthesize(c_reverb_bins(low), PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
+    return synthesize(c_reverb_bins(low, pilot), PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
 
 
 @lru_cache(maxsize=None)
-def c_segue(n_pcb=0, low=C_LOW_FDM):
+def c_segue(n_pcb=0, low=C_LOW_FDM, pilot=PILOT_BIN):
     """10.6.1: C-REVERB1 with every tone except the pilot reversed."""
-    bins = {k: (z if k == PILOT_BIN else -z) for k, z in c_reverb_bins(low).items()}
+    bins = {k: (z if k == pilot else -z) for k, z in c_reverb_bins(low, pilot).items()}
     return synthesize(bins, PILOT_LEVEL / math.sqrt(2) * cutback_gain(n_pcb))
 
 
@@ -126,14 +129,17 @@ def coefficient(samples, refs):
 
 class Detector:
     """Bench acquisition at nominal clocks, tolerant of fractional-symbol delay."""
-    def __init__(self, name):
+    def __init__(self, name, annex="A"):
+        pilot = annex_b.PILOT if annex == "B" else PILOT_BIN
+        upstream = annex_b.UPSTREAM if annex == "B" else R_BINS
+        downstream = annex_b.DOWNSTREAM if annex == "B" else C_BINS
         if name == "pilot":
-            bins, self.need, self.windows, self.threshold = (PILOT_BIN,), 1, 4, 0.018
+            bins, self.need, self.windows, self.threshold = (pilot,), 1, 4, 0.018
         elif name == "reverb":
-            bins, self.need, self.windows, self.threshold = R_BINS[::3], 6, 3, 0.0018
+            bins, self.need, self.windows, self.threshold = upstream[::3], 6, 3, 0.0018
         elif name == "c-reverb":
             # The pilot keeps running through C-REVERB1, so leave its bin out.
-            bins, self.need, self.windows, self.threshold = C_BINS[::16], 6, 3, 0.006
+            bins, self.need, self.windows, self.threshold = downstream[::16], 6, 3, 0.006
         else:
             raise ValueError("unknown training detector")
         self.refs = [reference(k) for k in bins]
@@ -141,8 +147,8 @@ class Detector:
         self.power = 0.0
         self.is_pilot = name == "pilot"
         # Bins around the pilot: it must stand out of the noise near it.
-        self.near = [reference(k) for k in range(PILOT_BIN - 8, PILOT_BIN + 9)
-                     if k != PILOT_BIN] if self.is_pilot else []
+        self.near = [reference(k) for k in range(pilot - 8, pilot + 9)
+                     if k != pilot] if self.is_pilot else []
         self.vectors = deque(maxlen=4)
 
     def push(self, samples):
