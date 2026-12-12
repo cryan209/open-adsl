@@ -58,6 +58,21 @@ STUB = 0x2400                  # Scratch code below the firmware.
 UARTS = (0xe00a0000, 0xe00a2000)
 SYMBOL_COUNTER = 0xe0078780    # RMC sync count, checked by a watchdog.
 SYMBOLS_PER_TICK = 40          # 4000 DMT symbols a second, 100 ticks.
+# Host port interface (HPI). A host frame is src, dest, op, -, ctag, len
+# and up to 249 payload bytes, in a buffer the firmware allocates.
+HPI_RX_BUFFER, HPI_TX_BUFFER = 0x40192848, 0x4019284c   # Pointers.
+HPI_RX_READY = 0xe007000c      # Bit 0: a host frame is waiting.
+HPI_TX_FULL = 0xe0070000       # Bit 7: the firmware posted a frame.
+SYNC_STATUS = 0xe0070002       # Bit 0: sync interrupt, virtual bit 9.
+SYNC_BIT = 9
+# Serial register port to the analogue front end: command (bit 31 read,
+# bit 30 write, register in the low 5 bits), read data, write data, status.
+AFE_PORT = 0xe0018000
+AFE_STATUS_DONE = 0x4          # Bit 0 busy clear, bit 2 read done.
+# Register 0 bits 4-12 are the device ID. The driver accepts 225 and 241.
+# Which part the 7390 carries is not known: 241 is an assumption.
+AFE_ID = 241
+HPI_DEBUG = 0x402cb314         # 2 or more logs every executed host frame.
 LOG = 0x403566a8               # u16 head, then 1000 records of 48 bytes.
 LOG_RECORDS, LOG_SIZE = 1000, 48
 
@@ -160,6 +175,8 @@ class Boot:
         self.venable = self.vpending = 0
         self.armed = set()
         self.symbols = 0
+        self.afe = [0] * 32
+        self.afe[0] = AFE_ID << 4
         self.intregs, self.ccompare = sites()
         self.write(0x2000, data[WINDOW_VECTORS:WINDOW_VECTORS+0x180])
         # QEMU's level-1 software interrupt stays pending; INTENABLE gates it.
@@ -247,11 +264,20 @@ class Boot:
             return (SYMBOLS_PER_TICK * self.events["timer0"] + self.symbols) & 0xffff
         if addr & ~0xfff in self.console and addr & 0xfff == 20:
             return 0x60                  # 16550 LSR: transmitter empty.
+        if addr == AFE_PORT + 12:
+            return AFE_STATUS_DONE
         return self.mmio.get(addr, 0)
 
     def store(self, addr, size, value):
         """A device register write."""
         self.mmio[addr] = value
+        if addr == AFE_PORT:
+            reg = value & 0x1f
+            if value & 0x80000000:
+                self.mmio[AFE_PORT + 4] = self.afe[reg]
+            elif value & 0x40000000:
+                self.afe[reg] = self.mmio.get(AFE_PORT + 8, 0)
+            self.events["afe"] += 1
         uart = addr & ~0xfff
         if uart in self.console and addr == uart and not self.mmio.get(uart+12, 0) & 0x80:
             self.console[uart].append(value & 0xff)
@@ -324,6 +350,8 @@ class Boot:
                 # Disarmed until the firmware writes CCOMPAREn again.
                 self.events[f"timer{n}"] += 1
                 self.vpending |= 1 << n
+                if n == 0:
+                    self.sync_interrupt()
                 self.armed.discard(n)
                 self.sync()
                 g.put(PC, g.get(epc))
@@ -344,6 +372,52 @@ class Boot:
             g.put(PC, FIRMWARE_VECTORS["user" if pc == USER else "kernel"])
             return None
         return ("stop", pc)
+
+    def raise_interrupt(self, bit):
+        self.vpending |= 1 << bit
+        self.sync()
+
+    def sync_interrupt(self):
+        """Wake the firmware's sync task. Raised once a tick, which is a
+        guess at the rate: it polls the HPI mailbox in both directions."""
+        self.mmio[SYNC_STATUS] = self.mmio.get(SYNC_STATUS, 0) | 1
+        self.raise_interrupt(SYNC_BIT)
+
+    def send(self, src, dest, op, ctag=0, payload=b""):
+        """Post one host frame to the firmware's receive buffer."""
+        if len(payload) > 249:
+            raise ValueError("HPI payloads are at most 249 bytes")
+        if self.mmio.get(HPI_RX_READY, 0) & 1:
+            raise RuntimeError("the previous host frame is still waiting")
+        frame = bytes([src, dest, op, 0, ctag, len(payload)]) + payload
+        self.write(self.word(HPI_RX_BUFFER), frame)
+        self.mmio[HPI_RX_READY] = self.mmio.get(HPI_RX_READY, 0) | 1
+        self.sync_interrupt()
+
+    def receive(self):
+        """The frame the firmware posted to the host, or None. Frees the slot."""
+        if not self.mmio.get(HPI_TX_FULL, 0) & 0x80:
+            return None
+        base = self.word(HPI_TX_BUFFER)
+        head = self.read(base, 6)
+        frame = head + self.read(base + 6, head[5]) if head[5] else head
+        self.mmio[HPI_TX_FULL] &= ~0x80
+        return frame
+
+    def request(self, src, dest, op, ctag=0, payload=b"", ticks=10):
+        """Send a host frame and return the firmware's frames for it, waiting
+        up to `ticks` timer ticks for the one that echoes op and ctag."""
+        self.send(src, dest, op, ctag, payload)
+        frames, deadline = [], self.events["timer0"] + ticks
+        while self.events["timer0"] < deadline:
+            reason = self.run(30, ticks=self.events["timer0"] + 1)
+            if reason[0] != "ticks":
+                raise RuntimeError(f"firmware stopped: {reason}")
+            while (frame := self.receive()) is not None:
+                frames.append(frame)
+                if frame[2] == op and frame[4] == ctag:
+                    return frames
+        return frames
 
     def run(self, seconds=10.0, ticks=None):
         """Run for `seconds` of host time or until `ticks` timer interrupts.

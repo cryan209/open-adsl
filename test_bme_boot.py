@@ -60,6 +60,23 @@ class BootTests(unittest.TestCase):
         self.assertTrue(any(t.startswith("HPI: Init rxTaskID") for t in self.text))
         self.assertIn("initBME : slicer task creation ... done.", self.text)
 
+    def test_afe_identified(self):
+        # Without the AFE port the driver timed out and shut down, errno 307.
+        self.assertIn(" AFE Version = 0xf1", self.text)
+        self.assertEqual(self.boot.afe[3], 0x40000)
+
+    def test_host_messages(self):
+        boot = self.boot
+        boot.receive()                       # Posted during boot.
+        version = boot.request(0, 0, 198, ctag=5)[-1]
+        self.assertEqual(version[:6], bytes([0, 0, 198, 0x01, 5, len(version) - 6]))
+        self.assertTrue(version[6:].startswith(b"Firmware-VTU-R:9.5.10.8.ENGIKF6850"))
+        self.assertIn(b"IFE<num:Dev.Rev> <0:241.0>", version)
+        self.assertEqual(boot.request(0, 0, 7, ctag=6)[-1], bytes([0, 0, 7, 0x89, 6, 0]))
+        self.assertEqual(boot.request(0, 0, 3, ctag=7)[-1], bytes([0, 0, 3, 0x88, 7, 0]))
+        executed = [t for _, t in boot.log() if "API: Executing" in t]
+        self.assertEqual(executed, [])        # HPI debug logging is off by default.
+
     def test_interrupt_map(self):
         # Timers 0 and 1, the DMA engine, bit 9 and the eight channels 20-27.
         self.assertEqual(self.boot.venable, 0xff00303)

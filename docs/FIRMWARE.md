@@ -273,9 +273,66 @@ read. A second check wants `0xc0de` at 0xe0008194, which the firmware
 writes itself. With these models the image idles past 150 ticks with no
 fatal error.
 
-Not yet modelled: the host message interface the HPI tasks wait on, the DMA
-and channel engines behind interrupts 8, 9 and 20 to 27, and the AFE. The
-register semantics above come from the firmware's accesses only.
+Initialisation continues only while the sync task runs. That task is
+created as `sync` with entry 0x600230e8 and is woken by interrupt 9 after bit 0 of 0xe0070002
+is set. The harness raises interrupt 9 once a tick. The real rate is not
+known. The task then reaches the AFE driver. It talks to the AFE through a serial port at
+0xe0018000:
+
+| Address | Use |
+|---|---|
+| 0xe0018000 | Command: bit 31 read, bit 30 write, register in bits 0-4 |
+| 0xe0018004 | Read data |
+| 0xe0018008 | Write data |
+| 0xe001800c | Status: bit 0 busy, bit 2 read done |
+
+Bits 4 to 12 of AFE register 0 are a device ID, and only 225 and 241 are
+accepted. Without the port the driver timed out, logged `AFE Device ID 0x0
+not supported` and shut down with errno 307. The harness answers 241, which
+is the simplest path. Which part the 7390 carries is not established. The
+driver then writes AFE registers 3, 9, 10, 18 and 27.
+
+#### Host messages
+
+The host and the firmware exchange frames through a 256-byte mailbox. Its
+buffers are at the addresses held in 0x40192848 (receive) and 0x4019284c
+(transmit). Both are 0x40008000 and 0x40008100 after boot. A frame is source,
+destination, op, status, ctag and length, then up to 249 payload bytes. The
+host sets bit 0 of 0xe007000c. On the sync interrupt the task gives the HPI
+receive semaphore. The receive task dispatches ops 3 to 275 through a jump
+table at 0x40148be0, and the release clears the bit. Replies go out when bit 7 of
+0xe0070000 is clear. The firmware copies the frame and sets the bit, and the
+host clears it.
+
+`Boot.send`, `Boot.receive` and `Boot.request` drive this. After boot the
+firmware has posted op 0x4c with payload 05 00 00 00. A reply echoes op and
+ctag and puts a status in byte 3. A sweep of ops 3 to 255 with empty
+payloads gave:
+
+| Status | Ops | Reading |
+|---|---|---|
+| 0x01 | 21, 23, 24, 75, 77, 194, 198, 203 | Success, 24, 75, 77, 198 and 203 with data |
+| 0x88 | 31 ops, among them 3-6 and 192-207 | Payload length rejected |
+| 0x89 | 204 ops | No handler |
+| 0xa0 | 48-52, 204 | Not established |
+| 0x8a | 9, 126, 196 | Not established |
+
+Op 198 returns the version text:
+
+```
+Firmware-VTU-R:9.5.10.8.ENGIKF6850 Time Jul 10 2017, 12:51:20
+RTOS 1.13.1
+1.68.26.61 AVM4
+BME R:0 AFE<num, ver>  <0:f1>
+IFE<num:Dev.Rev> <0:241.0>
+```
+
+The AFE fields echo the modelled ID. Setting 0x402cb314 to 2 makes the
+firmware log `API: Executing src() dest() op() ctag() len()` for each frame.
+
+Not yet modelled: the payloads of the commands that need arguments, the
+DMA and channel engines behind interrupts 8 and 20 to 27, and AFE samples.
+The register semantics above come from the firmware's accesses only.
 
 The Vigor .all files have no directly visible ELF header. Their version
 markers alone do not establish an executable entry point. No Vigor code
