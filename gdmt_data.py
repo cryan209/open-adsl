@@ -122,10 +122,17 @@ def map_frame(frame, table):
     Returns {tone: complex point including g_i}.
     """
     bits = {i: e.bits for i, e in enumerate(table, 1)}
-    stream = int.from_bytes(frame, "little")
     total = sum(bits.values())
     if total != 8 * len(frame):
         raise ValueError(f"frame has {8 * len(frame)} bits, table carries {total}")
+    return map_bits(int.from_bytes(frame, "little"), table)
+
+
+def map_bits(stream, table):
+    """Map an integer in extraction order, including non-octet Annex C bitmaps."""
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    if stream < 0 or stream.bit_length() > sum(bits.values()):
+        raise ValueError("symbol exceeds bitmap capacity")
     out = {}
     for k in tone_order(bits):
         b = bits[k]
@@ -137,6 +144,14 @@ def map_frame(frame, table):
 
 def unmap_frame(points, table):
     """Inverse of map_frame for equalized received points."""
+    total = sum(e.bits for e in table)
+    if total % 8:
+        raise ValueError("bitmap does not carry whole bytes")
+    return unmap_bits(points, table).to_bytes(total // 8, "little")
+
+
+def unmap_bits(points, table):
+    """Recover an integer with the first transmitted bit at bit zero."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     stream, shift = 0, 0
     for k in tone_order(bits):
@@ -144,7 +159,7 @@ def unmap_frame(points, table):
         gain = table[k - 1].gain / 512
         stream |= demodulate(points[k] / gain, b) << shift
         shift += b
-    return stream.to_bytes(shift // 8, "little")
+    return stream
 
 
 # --- Scrambler (7.5) and superframe CRC (7.4.1.5) ----------------------------

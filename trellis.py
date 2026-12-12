@@ -75,11 +75,18 @@ def _split(u, x, y, zprime):
 def encode(frame, table):
     """Constellation points {tone: complex} for one DMT symbol's data frame."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
-    groups = pairs(bits)
     need = data_bits(bits)
     if need != 8 * len(frame):
         raise ValueError(f"frame has {8 * len(frame)} bits, table carries {need}")
-    stream = int.from_bytes(frame, "little")
+    return encode_bits(int.from_bytes(frame, "little"), table)
+
+
+def encode_bits(stream, table):
+    """Integer input for rate converters whose outputs need not be octet aligned."""
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    groups = pairs(bits)
+    if stream < 0 or stream.bit_length() > data_bits(bits):
+        raise ValueError("symbol exceeds coded bitmap capacity")
     state = 0
     out = {}
     for n, (xt, yt) in enumerate(groups):
@@ -152,6 +159,13 @@ def _nearest(z, b):
 
 def decode(points, table):
     """Viterbi decoding of equalized points back to the data frame bytes."""
+    size = data_bits({i: e.bits for i, e in enumerate(table, 1)})
+    if size % 8:
+        raise ValueError("coded bitmap does not carry whole bytes")
+    return decode_bits(points, table).to_bytes(size // 8, "little")
+
+
+def decode_bits(points, table):
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     groups = pairs(bits)
     metrics = [0.0] + [math.inf] * 15
@@ -215,4 +229,4 @@ def decode(points, table):
         for bit in t:
             stream |= bit << shift
             shift += 1
-    return stream.to_bytes(shift // 8, "little")
+    return stream
