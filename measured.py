@@ -31,7 +31,9 @@ import math
 import os
 import sys
 
+import spectrum_readings
 import splitter as sp
+import splitter_readings as readings
 
 UNITS = {"HZ": 1.0, "KHZ": 1e3, "MHZ": 1e6, "GHZ": 1e9}
 
@@ -270,6 +272,16 @@ def load(manifest, base="."):
         if key.endswith(("_ohm", "_mohm", "_nf")) and value is not None:
             if isinstance(value, bool) or not math.isfinite(value) or value < 0:
                 raise ValueError(f"{key} must be finite and nonnegative")
+    if kind == "PSD":
+        checks = spectrum_readings.checks(manifest)
+        return f"Annex {manifest['annex']} ATU-{manifest['side']} steady-state spectrum", checks
+    if kind == "E.4":
+        checks = readings.japan(manifest)
+        return f"E.4 {manifest['end']} {manifest['configuration']}", checks
+    if kind == "E.2.3.2.2":
+        return "E.2 CO one-port balance", readings.one_port(manifest)
+    if kind == "E.2.3.1.6":
+        return "E.2 intermodulation", readings.distortion(manifest)
     nf = lambda key: manifest[key] * 1e-9 if manifest.get(key) is not None else None
     if kind in ("E.1", "E.2"):
         device = MeasuredSplitter(
@@ -292,13 +304,21 @@ def load(manifest, base="."):
     raise ValueError(f"unknown check {kind!r}")
 
 
+def limit_label(value, lower):
+    if value is None:
+        return ""
+    # Avoid rounding strict Annex E limits back to inclusive limits in the report.
+    strict = isinstance(value, readings.StrictLimit)
+    op = (">" if lower else "<") + ("" if strict else "=")
+    return f"{op} {value:g}"
+
+
 def report(title, checks):
     lines = [title]
     failed = 0
     for check in checks:
         name, value, low, high = check
-        limits = " ".join(s for s in (f">= {low:g}" if low is not None else "",
-                                      f"<= {high:g}" if high is not None else "") if s)
+        limits = " ".join(s for s in (limit_label(low, True), limit_label(high, False)) if s)
         passed = not math.isnan(value) and sp.margin(check) >= 0
         failed += not passed
         lines.append(f"  {'ok  ' if passed else 'FAIL'} {name}: {value:.4g} ({limits})")
