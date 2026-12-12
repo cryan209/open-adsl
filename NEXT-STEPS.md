@@ -10,7 +10,7 @@ See [the data path](STARTUP.md#showtime-data-path) for ATM and STM support.
 Hardware sync and interoperability with an independent peer remain open.
 
 ```sh
-python3 -m unittest -q
+python3 run_tests.py
 python3 gdmt_init.py --help
 python3 gdmt_init.py
 ```

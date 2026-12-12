@@ -10,8 +10,14 @@ TCM-ISDN. See the [clause matrix](specs/COVERAGE.md) for limitations.
 
 The bench uses Python 3 and the standard library.
 
+`run_tests.py` runs the unit tests across all cores (about 3.5 minutes on
+10 cores, against about 17 minutes for plain `unittest`). `--quick` leaves
+out tests that took over 10 s in the previous run (about 40 s), and
+`--durations N` lists the slowest tests.
+
 ```sh
-python3 -m unittest -v
+python3 run_tests.py
+python3 run_tests.py --quick
 OPEN_ADSL_LONG_TESTS=1 python3 -m unittest test_gdmt_init.LineFaultTests
 python3 ghs_startup.py
 python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
