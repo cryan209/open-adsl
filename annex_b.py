@@ -1,10 +1,13 @@
 """G.992.1 Annex B, ADSL over ISDN. Frequencies in Hz, levels in dBm/Hz."""
 import math
 
-PILOT = 96
-UPSTREAM = tuple(range(33, 64))
-DOWNSTREAM = tuple(range(65, 256))  # Bench FDM choice
-CUTBACK = tuple(range(36, 48))       # B.3.3 permits 12 consecutive bins in 36..51
+import phy
+
+PHY = phy.G992_1_B
+PILOT = PHY.pilot
+UPSTREAM = PHY.upstream
+DOWNSTREAM = PHY.downstream
+CUTBACK = PHY.cutback
 C_MSG = (75, 91)
 R_MSG = (44, 49)
 

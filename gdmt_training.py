@@ -6,11 +6,13 @@ import math
 
 import annex_b
 import dmt
+import phy
 
-FS = 2_208_000
-N = 512                  # One unprefixed DMT symbol, common waveform clock.
-GRID = FS / N
-PILOT_BIN = 64
+PHY = phy.G992_1_A
+FS = PHY.sample_rate
+N = PHY.size             # One unprefixed DMT symbol, common waveform clock.
+GRID = PHY.spacing
+PILOT_BIN = PHY.pilot
 C_QUIET = 128
 R_WAIT = 128
 C_PILOT1_MAX = 4436
@@ -19,17 +21,17 @@ SEGUE = 10
 R_REVERB2_DURATION = 1024    # Bench choice within the 1024-1056 of 10.5.5.
 SEGUE_WAIT = 64              # Bench limit on the far SEGUE1 after our own.
 SILENCE = (0.0,) * N
-R_BINS = tuple(range(7, 32))   # Bench choice of usable upstream lower edge.
-C_BINS = tuple(range(33, 256))  # Bench FDM choice: downstream above upstream.
-C_LOW_FDM, C_LOW_OVERLAP = 33, 7   # Lowest downstream tone without / with echo cancelling.
-CUTBACK_BINS = tuple(range(7, 19))  # A.3.1 measures subcarriers 7-18.
+R_BINS = PHY.upstream
+C_BINS = PHY.downstream
+C_LOW_FDM, C_LOW_OVERLAP = C_BINS[0], PHY.overlap_low   # Lowest downstream tone without / with echo cancelling.
+CUTBACK_BINS = PHY.cutback
 PILOT_LEVEL = 0.25            # Normalised digital units; not a physical PSD.
 
 # Bench level calibration. Each transceiver maps its digital units to dBm
 # with the nominal level of the signal it expects: an R-REVERB1 tone is
 # -38 dBm/Hz (-1.65 dBm in one subcarrier), a downstream tone at PILOT_LEVEL
 # is -40 dBm/Hz. A unity path gain is therefore a lossless loop.
-TONE_HZ = 4312.5
+TONE_HZ = PHY.spacing
 UP_PSD, DOWN_PSD = -38.0, -40.0
 UP_TONE_POWER = abs(complex(1, 1) / 64) ** 2 / 2
 DOWN_TONE_POWER = PILOT_LEVEL ** 2 / 2

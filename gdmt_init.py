@@ -23,6 +23,7 @@ import clock_recovery
 import echo_cancel
 import gdmt_data
 import maintenance
+import phy
 import psd
 import stm
 import trellis
@@ -698,17 +699,16 @@ class Endpoint:
         capable = p.c_echo_canceller if self.side == "C" else p.r_echo_canceller
         self.canceller = echo_cancel.Canceller() if capable else None
         # Overlapped spectrum: downstream tones from the lowest upstream tone.
-        self.c_low = C_LOW_OVERLAP if self.side == "C" and capable else C_LOW_FDM
         self.annex = p.annex
         self.isdn = self.annex == "B"
-        self.pilot = annex_b.PILOT if self.isdn else PILOT_BIN
-        self.up_bins = annex_b.UPSTREAM if self.isdn else R_BINS
-        self.down_bins = annex_b.DOWNSTREAM if self.isdn else C_BINS
-        self.cutback_bins = annex_b.CUTBACK if self.isdn else CUTBACK_BINS
+        self.phy = phy.for_annex(self.annex)
+        self.pilot = self.phy.pilot
+        self.up_bins = self.phy.upstream
+        self.down_bins = self.phy.downstream
+        self.cutback_bins = self.phy.cutback
+        self.c_low = self.phy.overlap_low if self.side == "C" and capable else self.down_bins[0]
         self.c_msg_bins = annex_b.C_MSG if self.isdn else C_MSG_CARRIERS
         self.r_msg_bins = annex_b.R_MSG if self.isdn else R_MSG_CARRIERS
-        if self.isdn:
-            self.c_low = 33 if self.side == "C" and capable else self.down_bins[0]
         self.trace = trace
         self._maintenance = None
         self.stm = False            # STM rather than ATM transport (from G.hs).
