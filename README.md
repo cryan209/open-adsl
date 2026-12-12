@@ -147,3 +147,6 @@ corruption reported as far-end FEBE and as errored seconds at both ends,
 a dying gasp followed by LOS and SEF, G.997.1 failure timing and
 retroactive unavailable time, and a bit swap that moves bits off an interfered tone without errors.
 Hardware interoperability is still pending.
+
+For ISP-side firmware research, see the [Zyxel DSLAM host upload trace and
+replay](docs/ZYXEL-HOST-UPLOAD.md). It verifies firmware transfer, not DSL sync.
