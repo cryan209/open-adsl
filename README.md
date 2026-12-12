@@ -61,6 +61,21 @@ python3 gdmt_init.py --aal5-down README.md --aal5-up atm.py --superframes 6
 See [Sending binary packets over ATM](STARTUP.md#sending-binary-packets-over-atm)
 for packet sizes, bearer selection and the Python API.
 
+### Run an ADSL2+ physical layer
+
+`adsl2plus_link.py` runs a G.992.5 Annex A physical layer on 1024-point
+symbols (512 tones at 4.416 MS/s, 64-sample prefix) over a G.996.1 PIC
+loop with white noise in dBm/Hz. Each receiver finds the far symbol
+timing from samples, measures per-tone SNR, loads bits and decodes
+random data, with or without the trellis code. It is a bench of its own
+rather than G.992.3/5 initialization or framing; the module notes list
+what it leaves out. The DMT numbers of each standard live in `phy.py`.
+
+```sh
+python3 adsl2plus_link.py --metres 1000 --noise -130
+python3 adsl2plus_link.py --metres 3000 --noise -125 --trellis
+```
+
 ### Generate and inspect WAV vectors
 
 `r` is the remote endpoint and `c` is the central endpoint. With no

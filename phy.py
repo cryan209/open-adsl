@@ -3,8 +3,9 @@
 A PhyProfile holds the waveform clock, transform size, cyclic prefix and
 the subcarrier sets a transceiver uses. The G.992.1 profiles below are the
 single source for the constants `dmt`, `gdmt_training` and `annex_b`
-export, so a later recommendation (G.992.3/5, G.993.2) adds a profile
-instead of new module globals.
+export, so a later recommendation adds a profile instead of new module
+globals. G992_5_A is the first: ADSL2+ on 1024-point symbols, used by
+adsl2plus_link.py.
 
 Tone sets marked "bench choice" are vendor discretionary in G.992.1; the
 ones here are the bench's documented choices (specs/COVERAGE.md).
@@ -22,7 +23,7 @@ class PhyProfile:
     upstream: tuple         # Usable upstream subcarriers.
     downstream: tuple       # Downstream subcarriers with FDM.
     overlap_low: int        # Lowest downstream subcarrier with echo cancelling.
-    cutback: tuple          # Subcarriers measured for power cut-back.
+    cutback: tuple = ()     # Subcarriers measured for G.992.1 power cut-back.
 
     def __post_init__(self):
         if self.size < 2 or self.size & (self.size - 1):
@@ -86,6 +87,18 @@ G992_1_C = PhyProfile(
     prefix=G992_1_A.prefix, pilot=G992_1_A.pilot, upstream=G992_1_A.upstream,
     downstream=G992_1_A.downstream, overlap_low=G992_1_A.overlap_low,
     cutback=G992_1_A.cutback)
+
+# G.992.5 Annex A, ADSL2+ over POTS: NSCds = 512 and NSCus = 32 (Tables A.1,
+# A.2), a 2 x NSC = 1024-point IDFT at 1024 x 4.3125 kHz, and a cyclic prefix
+# of NSC/8 = 64 samples (8.8.3). Upstream shares the clock with ideal
+# interpolation, as in the G.992.1 profiles. The ATU-R picks the C-TREF pilot
+# in R-MSG-PCB (Table 8-32, C-PILOT); 64 is the bench's choice. G.992.3 sets power cut-back from
+# C-COMB rather than measured tones, so `cutback` is empty.
+G992_5_A = PhyProfile(
+    name="G.992.5 Annex A", sample_rate=4_416_000, size=1024, prefix=64, pilot=64,
+    upstream=tuple(range(7, 32)),       # Bench choice, as G.992.1 Annex A.
+    downstream=tuple(range(33, 512)),   # Bench FDM choice; the A.1.3 passband starts at 138 kHz.
+    overlap_low=7)
 
 DEFAULT = G992_1_A
 G992_1 = {"A": G992_1_A, "B": G992_1_B, "C": G992_1_C}
