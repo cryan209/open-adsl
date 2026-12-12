@@ -1,8 +1,10 @@
 # Open ADSL bench
 
 Open ADSL is a software bench for bringing up an ADSL link one layer at a
-time. The first target is the A43 signalling family in the 1999 edition of
-ITU-T G.994.1 (G.hs), followed by G.992.1 Annex A (G.dmt over POTS).
+time. It implements the 1999 G.994.1 handshake and G.992.1 G.dmt on
+simulated links. Annex A over POTS is the default. The [regional
+profiles](specs/REGIONAL.md) cover Annex B over ISDN and Annex C alongside
+TCM-ISDN. See the [clause matrix](specs/COVERAGE.md) for limitations.
 
 ## Run the bench
 
@@ -15,6 +17,9 @@ python3 ghs_startup.py
 python3 ghs_pcm.py --delay-samples 8534 --gain=-0.27 --noise 0.075
 python3 gdmt_training.py --gain=-0.27 --noise 0.05
 python3 gdmt_init.py
+python3 gdmt_init.py --annex B --superframes 4
+python3 annex_c_bench.py --trellis
+python3 annex_c_bench.py --stm --fext-only
 python3 gdmt_init.py --r-ack1 --gain=-0.5 --reverse-gain 0.42 --noise 0.005
 python3 gdmt_init.py --framing 1 --dual-latency --no-trellis
 python3 gdmt_init.py --noise 0.001 --half-s
@@ -34,6 +39,18 @@ report `G.dmt Annex A (R-ACK2, ATM)` under the default capabilities after
 G.hs cleardown. Use `python3 ghs_pcm.py --startup-only` to stop at the first
 transaction boundary. See the [startup notes](STARTUP.md) for the message flow
 and channel assumptions.
+
+### Transfer binary packets
+
+Send a file in each direction over the simulated G.dmt link and verify
+the recovered bytes. Repeat either file option to queue more packets.
+
+```sh
+python3 gdmt_init.py --aal5-down README.md --aal5-up atm.py --superframes 6
+```
+
+See [Sending binary packets over ATM](STARTUP.md#sending-binary-packets-over-atm)
+for packet sizes, bearer selection and the Python API.
 
 ### Generate and inspect WAV vectors
 

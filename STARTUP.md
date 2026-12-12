@@ -1,5 +1,8 @@
 # G.hs offline startup sequencer
 
+This guide follows the default Annex A path. See [regional profiles](specs/REGIONAL.md)
+for B43, C43, Annex B initialization and the Annex C hyperframe bench.
+
 Run `python3 ghs_startup.py` to show the remote and central endpoint traces.
 
 The model covers the remote-initiated A43 duplex sequence of ITU-T
@@ -246,6 +249,10 @@ CRC-32 before delivering a packet. No PPP, LLC or IP header is added.
 ```sh
 python3 gdmt_init.py --aal5-down README.md --aal5-down atm.py --aal5-up aal5.py --superframes 6
 ```
+
+To exercise bit-level acquisition, add `--framing 0 --atm-up-offset 5`.
+The ATU-R shifts the continuous upstream cell stream by five bits before
+the G.dmt framer. The ATU-C acquires alignment from the HEC alone.
 
 Each file is one packet of 1–65535 bytes. The first active bearer (fast
 before interleaved) carries the packets on VPI/VCI 0/35 downstream or

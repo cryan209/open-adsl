@@ -20,7 +20,7 @@ document.
 | Edition | Where it applies | Official files |
 | --- | --- | --- |
 | [G.994.1 (1999)](https://www.itu.int/rec/T-REC-G.994.1-199907-S/en) | G.hs handshake used by this bench. The PDF says 06/99 and the catalogue says 07/99. | [Base PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.994.1-199907-S%21%21PDF-E&lang=e&type=items), [Corrigendum 1](https://www.itu.int/rec/dologin.asp?id=T-REC-G.994.1-200004-S%21Cor1%21PDF-E&lang=e&type=items) |
-| [G.992.1 (1999)](https://www.itu.int/rec/T-REC-G.992.1/en) | G.dmt. Annex A is the planned target for ADSL over POTS. | [Base PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items), [Corrigendum 1](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200111-I%21Cor1%21PDF-E&lang=e&type=items), [Corrigendum 2](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200207-I%21Cor2%21PDF-E&lang=e&type=items) |
+| [G.992.1 (1999)](https://www.itu.int/rec/T-REC-G.992.1/en) | G.dmt. Annex A over POTS and [regional profiles](REGIONAL.md) B and C. | [Base PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items), [Corrigendum 1](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200111-I%21Cor1%21PDF-E&lang=e&type=items), [Corrigendum 2](https://www.itu.int/rec/dologin.asp?id=T-REC-G.992.1-200207-I%21Cor2%21PDF-E&lang=e&type=items) |
 
 | Implementation area | G.994.1 (1999) reference |
 | --- | --- |
