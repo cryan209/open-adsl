@@ -180,19 +180,23 @@ class Scrambler:
         self.descramble = descramble
 
     def __call__(self, data):
+        # Both taps reach back further than a byte, so a whole byte's
+        # feedback comes from the state before it: bit i of the byte uses
+        # state bits 17 - i and 22 - i.
         out = bytearray()
         state = self.state
+        descramble = self.descramble
         for byte in data:
-            result = 0
-            for i in range(8):
-                bit = (byte >> i) & 1
-                feedback = ((state >> 17) ^ (state >> 22)) & 1   # d'n-18, d'n-23
-                result |= (bit ^ feedback) << i
-                line = bit if self.descramble else bit ^ feedback  # The scrambled bit.
-                state = ((state << 1) | line) & ((1 << 23) - 1)
+            feedback = _REVERSE[(state >> 10) & 0xFF] ^ _REVERSE[(state >> 15) & 0xFF]
+            result = byte ^ feedback
+            line = byte if descramble else result           # The scrambled byte.
+            state = ((state << 8) | _REVERSE[line]) & 0x7FFFFF
             out.append(result)
         self.state = state
         return bytes(out)
+
+
+_REVERSE = bytes(int(f"{v:08b}"[::-1], 2) for v in range(256))
 
 
 def crc8(data):

@@ -105,13 +105,21 @@ python3 adsl2_init.py --metres 3000 --noise -125 --no-trellis --margin 8
 from `phy.g993_2`: 17a on 998ADE17 by default, with 8192-point symbols at
 35.328 MS/s and three downstream and three upstream bands (US0 included).
 Profiles 8a-8d, 12a, 12b, 17a and 30a, and band plans 998ADE17 and 997
-are available. Initialization, framing and PTM are not modelled yet; the
-module notes list what else it leaves out.
+are available.
+
+With `--framed N`, each direction carries N Ethernet-sized packets in the
+64/65-octet PTM-TC (`ptm_tc.py`) through the G.993.2 PMS-TC
+(`vdsl2_pmstc.py`): mux data frames with the OH frame (CRC, Syncbyte,
+indicator bits, NTR and HDLC eoc messages), the scrambler, Reed-Solomon
+code and the I x D convolutional interleaver on one latency path, with
+framing checked against Table 9-8 and the clause 9 rules. Initialization
+is not modelled yet; the module notes list what else they leave out.
 
 ```sh
 python3 vdsl2_link.py --metres 500
 python3 vdsl2_link.py --profile 8b --metres 1000 --trellis
 python3 vdsl2_link.py --profile 12a --plan 997 --no-us0
+python3 vdsl2_link.py --framed 30
 ```
 
 ### Generate and inspect WAV vectors

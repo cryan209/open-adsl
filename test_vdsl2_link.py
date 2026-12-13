@@ -86,5 +86,32 @@ class LinkTests(unittest.TestCase):
         self.assertGreater(d.rate, 20e6)
 
 
+class FramedLinkTests(unittest.TestCase):
+    def test_17a_carries_packets_and_eoc(self):
+        loop = g9961.Loop("26 AWG 500 m", [("section", 26, 500)])
+        for direction, seed in (("down", 1), ("up", 2)):
+            packets = v.bench_packets(12, seed=seed)
+            d = v.run_direction(direction, loop=loop, noise_psd=-140.0, framed=True, packets=packets,
+                                seed=seed, eoc=[b"\x41\x01inventory"])
+            self.assertEqual(d.packets, packets)
+            self.assertEqual(d.messages, [b"\x41\x01inventory"])
+            self.assertEqual(d.bit_errors, 0)
+            self.assertGreaterEqual(d.report.crc_checked, 2)
+            self.assertEqual((d.report.crc_errors, d.report.sync_errors), (0, 0))
+            self.assertEqual((d.ptm.crc_errors, d.ptm.coding_violations), (0, 0))
+            self.assertEqual(d.framing.problems(v.PROFILE, direction=direction), [])
+
+    def test_reed_solomon_corrects_line_errors(self):
+        loop = g9961.Loop("26 AWG 800 m", [("section", 26, 800)])
+        packets = v.bench_packets(8, seed=3)
+        d = v.run_direction("up", loop=loop, noise_psd=-130.0, margin_db=-4.0,
+                            profile=phy.g993_2("8b"), framed=True, packets=packets, seed=4,
+                            depth=32, delay=700)
+        self.assertGreater(d.bit_errors, 0)
+        self.assertGreater(d.report.corrected, 0)
+        self.assertEqual(d.report.uncorrectable, 0)
+        self.assertEqual(d.packets, packets)
+
+
 if __name__ == "__main__":
     unittest.main()
