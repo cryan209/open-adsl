@@ -22,6 +22,18 @@ standards coverage and limitations.
 
 The bench uses Python 3 and the standard library.
 
+Optional native kernels in Rust (`native/`) speed up the FFT, synthesis
+and spectrum about fourteenfold. A VDSL2 8b initialization drops from
+86 s to 23 s, and the test suite runs in about half the time. They give
+results identical to the Python code, bit for bit. At load time `dmt.py`
+checks a test transform against its own and falls back to Python if they
+differ, or if the library has not been built. `OPEN_ADSL_NATIVE=0` turns
+them off. Building needs only `cargo`; the crate has no dependencies.
+
+```sh
+cargo build --release --manifest-path native/Cargo.toml
+```
+
 `run_tests.py` runs the unit tests across all cores (about 3.5 minutes on
 10 cores, against about 17 minutes for plain `unittest`). `--quick` leaves
 out tests that took over 10 s in the previous run (about 40 s), and

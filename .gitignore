@@ -7,3 +7,6 @@ __pycache__/
 # Local DSL recordings may contain subscriber data
 *.f32le
 /captures/
+
+# Native kernel build output
+/native/target/

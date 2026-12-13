@@ -7,10 +7,13 @@ same grid with ideal interpolation. Annexes A and C use a 64-point IDFT
 and 4-sample prefix at 8x. Annex B uses a 128-point IDFT and 8-sample
 prefix at 4x.
 """
+from array import array
 import cmath
+import ctypes
 from functools import lru_cache
 import math
 import os
+import sys
 
 import phy
 
@@ -62,8 +65,115 @@ def fft(x):
     return float_fft(x)
 
 
+# Native kernels (native/, Rust): the same transforms, bit for bit, built with
+#     cargo build --release --manifest-path native/Cargo.toml
+# Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
+NATIVE_VERSION = 2
+_native = None
+_fused = 0                       # Rounding of complex products that matches CPython's.
+
+
+def _library_path():
+    name = {"darwin": "libopen_adsl_dsp.dylib", "win32": "open_adsl_dsp.dll"}.get(
+        sys.platform, "libopen_adsl_dsp.so")
+    here = os.path.dirname(os.path.abspath(__file__))
+    return os.path.join(here, "native", "target", "release", name)
+
+
+def native():
+    """The native kernel library, or None (not built, or disabled)."""
+    global _native
+    if _native is None:
+        setting = os.environ.get("OPEN_ADSL_NATIVE", "")
+        path = setting if setting not in ("", "0", "1") else _library_path()
+        _native = False
+        if setting != "0" and os.path.exists(path):
+            lib = ctypes.CDLL(path)
+            if lib.oa_version() == NATIVE_VERSION:
+                p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
+                lib.oa_fft.argtypes = [n, p, i, p, p, i, p]
+                for f in (lib.oa_spectrum, lib.oa_synthesize):
+                    f.argtypes = [n, p, ctypes.c_double, p, p, i, p]
+                _native = _calibrate(lib)
+    return _native or None
+
+
+def _calibrate(lib):
+    """Pick the complex-product rounding that reproduces python_fft exactly
+    (CPython may or may not use fused multiply-adds); False if neither does."""
+    global _fused
+    x = [math.sin(1.7 * n * n + 0.3) for n in range(256)]
+    expect = [(v.real, v.imag) for v in python_fft(x)]
+    rev, tw = _native_plan(len(x))
+    buf = array("d", x)
+    for fused in (1, 0):
+        out = array("d", bytes(16 * len(x)))
+        lib.oa_fft(len(x), _addr(buf), 0, _addr(rev), _addr(tw), fused, _addr(out))
+        if list(zip(out[0::2], out[1::2])) == expect:
+            _fused = fused
+            return lib
+    return False
+
+
+def use_native(enabled):
+    """Turn the native kernels on (if built) or off. Returns the previous state."""
+    global _native
+    previous = native() is not None
+    _native = None if enabled else False
+    return previous
+
+
+@lru_cache(maxsize=None)
+def _native_plan(size):
+    """_plan() as flat buffers: bit-reversal indices and interleaved twiddles."""
+    reverse, stages = _plan(size)
+    tw = array("d")
+    for twiddles in stages:
+        for w in twiddles:
+            tw.extend((w.real, w.imag))
+    return array("I", reverse), tw
+
+
+def _addr(buf):
+    return buf.buffer_info()[0]
+
+
+def _as_reals(x):
+    if isinstance(x, array) and x.typecode == "d":
+        return x
+    try:
+        return array("d", x)
+    except TypeError:
+        return None
+
+
+def _complex_list(out):
+    return list(map(complex, out[0::2], out[1::2]))
+
+
 def float_fft(x):
-    """The bench's own radix-2 floating-point FFT, any power-of-two length."""
+    """The bench's own radix-2 floating-point FFT, any power-of-two length:
+    native when built, else Python, with identical results."""
+    lib = native()
+    if lib is None:
+        return python_fft(x)
+    n = len(x)
+    rev, tw = _native_plan(n)
+    reals = _as_reals(x)
+    if reals is None:
+        buf = array("d")
+        for v in x:
+            v = complex(v)
+            buf.extend((v.real, v.imag))
+    else:
+        buf = reals
+    out = array("d", bytes(16 * n))
+    lib.oa_fft(n, _addr(buf), reals is None, _addr(rev), _addr(tw), _fused, _addr(out))
+    return _complex_list(out)
+
+
+def python_fft(x):
+    """float_fft in Python: the reference for the native kernel."""
     n = len(x)
     reverse, stages = _plan(n)
     a = [complex(x[r]) for r in reverse]
@@ -82,7 +192,21 @@ def float_fft(x):
 
 def spectrum(samples):
     """Subcarrier coefficients scaled so a tone A·cos(2πkn/N + θ) reads A·e^{jθ}."""
-    return [2 / len(samples) * z for z in fft(samples)]
+    n = len(samples)
+    lib = native()
+    if lib is not None and (n != N or _uses_float_fft()):
+        reals = _as_reals(samples)
+        if reals is not None:
+            rev, tw = _native_plan(n)
+            out = array("d", bytes(16 * n))
+            lib.oa_spectrum(n, _addr(reals), 2 / n, _addr(rev), _addr(tw), _fused, _addr(out))
+            return _complex_list(out)
+    return [2 / n * z for z in fft(samples)]
+
+
+def _uses_float_fft():
+    """Whether fft() at the default size is the float FFT (no firmware backend)."""
+    return _backend is None and os.environ.get("OPEN_ADSL_FFT") != "firmware"
 
 
 def analyse(samples):
@@ -93,6 +217,18 @@ def analyse(samples):
 
 def synthesize(bins, scale, size=N):
     """Real IDFT of a {subcarrier: value} map with Hermitian symmetry (7-22)."""
+    lib = native()
+    if lib is not None and (size != N or _uses_float_fft()):
+        buf = array("d", bytes(16 * size))
+        for k, value in bins.items():
+            if not 0 < k < size // 2:
+                raise ValueError(f"subcarrier outside 1..{size // 2 - 1}")
+            value = complex(value).conjugate()
+            buf[2 * k], buf[2 * k + 1] = value.real, value.imag
+        rev, tw = _native_plan(size)
+        out = array("d", bytes(8 * size))
+        lib.oa_synthesize(size, _addr(buf), scale, _addr(rev), _addr(tw), _fused, _addr(out))
+        return tuple(out)
     z = [0j] * size
     for k, value in bins.items():
         if not 0 < k < size // 2:

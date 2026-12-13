@@ -1,0 +1,17 @@
+[package]
+name = "open_adsl_dsp"
+version = "0.1.0"
+edition = "2021"
+description = "Native DSP kernels for the open-adsl bench, loaded by dmt.py through ctypes"
+license = "MIT"
+publish = false
+
+[lib]
+crate-type = ["cdylib"]
+path = "src/lib.rs"
+
+[profile.release]
+opt-level = 3
+codegen-units = 1
+lto = true
+panic = "abort"
