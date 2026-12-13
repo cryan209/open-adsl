@@ -842,10 +842,78 @@ class OAck:
         return cls()
 
 
+# --- Training (12.3.4.2) ---------------------------------------------------------------
+
+@dataclass(frozen=True)
+class RTaUpdate:
+    """Table 12-42. Timing advances in samples; SOC octets per MEDLEY symbol."""
+    current: int = 0
+    correction: int = 0
+    maximum: int = 0
+    bex_down: int = 2
+    bex_up: int = 2
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    code = R_TA_UPDATE
+
+    def encode(self):
+        _bex(self.bex_down, self.bex_up)
+        w = _Writer(self.code).u(_s16(self.current), 2).u(_s16(self.correction), 2)
+        w.u(_s16(self.maximum), 2).u(self.bex_down).u(self.bex_up)
+        return w.var(self.g998_4).var(self.g993_5).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        head = _read_s16(r), _read_s16(r), _read_s16(r), r.u(), r.u()
+        _bex(*head[3:])
+        return cls(*head, r.var(), r.var())
+
+
+@dataclass(frozen=True)
+class OTaUpdate:
+    """Table 12-41."""
+    correction: int = 0
+    bex_down: int = 2
+    bex_up: int = 2
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    code = O_TA_UPDATE
+
+    def encode(self):
+        _bex(self.bex_down, self.bex_up)
+        w = _Writer(self.code).u(_s16(self.correction), 2).u(self.bex_down).u(self.bex_up)
+        return w.var(self.g998_4).var(self.g993_5).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        head = _read_s16(r), r.u(), r.u()
+        _bex(*head[1:])
+        return cls(*head, r.var(), r.var())
+
+
+def _bex(*values):
+    if any(v not in (1, 2) for v in values):
+        raise MessageError(f"SOC octets per MEDLEY symbol must be 1 or 2, not {values}")
+
+
+@dataclass(frozen=True)
+class RAck:
+    """12.3.4.2.2.2: the message code alone."""
+    code = R_ACK
+
+    def encode(self):
+        return bytes([self.code])
+
+    @classmethod
+    def decode(cls, r):
+        return cls()
+
+
 MESSAGES = {m.code: m for m in (OSignature, RMsg1, OUpdate, RUpdate, OPrm, RPrm, OAck,
-                                OMsg1, RMsg2, OTps, RTpsAck, OPms, RPms, OPmd, RPmd)}
+                                RTaUpdate, OTaUpdate, RAck, OMsg1, RMsg2, OTps, RTpsAck, OPms, RPms, OPmd, RPmd)}
 NAMES = {O_SIGNATURE: "O-SIGNATURE", R_MSG1: "R-MSG 1", O_UPDATE: "O-UPDATE",
          R_UPDATE: "R-UPDATE", O_PRM: "O-PRM", R_PRM: "R-PRM", O_ACK: "O-ACK",
+         R_TA_UPDATE: "R-TA_UPDATE", O_TA_UPDATE: "O-TA_UPDATE", R_ACK: "R-ACK",
          O_MSG1: "O-MSG 1", R_MSG2: "R-MSG 2", O_TPS: "O-TPS", R_TPS_ACK: "R-TPS-ACK",
          O_PMS: "O-PMS", R_PMS: "R-PMS", O_PMD: "O-PMD", R_PMD: "R-PMD"}
 

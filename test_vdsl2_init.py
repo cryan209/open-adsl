@@ -34,32 +34,66 @@ class ShortLoop(unittest.TestCase):
         self.assertTrue(self.result.showtime)
         self.assertEqual([s for s, _, _ in self.o.states],
                          ["O-P-QUIET1", "O-P-CHANNEL-DISCOVERY1", "O-P-SYNCHRO1", "O-P-PERIODIC1",
-                          "O-P-SYNCHRO2", "O-P-CHANNEL-DISCOVERY2", "O-P-SYNCHRO3", "O-P-MEDLEY",
-                          "O-P-SYNCHRO6", "O-SHOWTIME"])
+                          "O-P-SYNCHRO2", "O-P-CHANNEL-DISCOVERY2", "O-P-SYNCHRO3",
+                          "O-P-TRAINING1", "O-P-SYNCHRO4", "O-P-PILOT2", "O-P-TEQ", "O-P-PERIODIC2",
+                          "O-P-TRAINING2", "O-P-SYNCHRO5", "O-P-MEDLEY", "O-P-SYNCHRO6",
+                          "O-SHOWTIME"])
         self.assertEqual([s for s, _, _ in self.r.states],
                          ["R-P-QUIET1", "R-P-CHANNEL-DISCOVERY1", "R-P-SYNCHRO1", "R-P-PERIODIC1",
-                          "R-P-SYNCHRO2", "R-P-CHANNEL-DISCOVERY2", "R-P-SYNCHRO3", "R-P-MEDLEY",
+                          "R-P-SYNCHRO2", "R-P-CHANNEL-DISCOVERY2", "R-P-SYNCHRO3",
+                          "R-P-QUIET2", "R-P-TRAINING1", "R-P-SYNCHRO4", "R-P-TEQ", "R-P-QUIET3",
+                          "R-P-PERIODIC2", "R-P-TRAINING2", "R-P-SYNCHRO5", "R-P-MEDLEY",
                           "R-P-SYNCHRO6", "R-SHOWTIME"])
         o, r = durations(self.o), durations(self.r)
         self.assertEqual(o["O-P-QUIET1"], init.QUIET1)
         for e, side in ((o, "O"), (r, "R")):
             self.assertEqual(e[f"{side}-P-PERIODIC1"], init.PERIODIC)
-            for n in (1, 2, 3, 6):
+            for n in (1, 2, 3, 4, 5, 6):
                 self.assertEqual(e[f"{side}-P-SYNCHRO{n}"], 15)
         # O-IDLE (1500 to 2000 symbols) before O-SIGNATURE; R-IDLE (>= 512) before R-MSG 1.
         self.assertGreaterEqual(o["O-P-CHANNEL-DISCOVERY1"], init.O_IDLE)
         self.assertGreaterEqual(r["R-P-CHANNEL-DISCOVERY1"], init.R_IDLE)
 
+    def test_training_durations(self):
+        # 12.3.4.1: TEQ, EC and periodic stages from the O-PRM and R-PRM requests.
+        o_prm, r_prm = self.r.got[msg.O_PRM], self.o.got[msg.R_PRM]
+        self.assertEqual((o_prm.teq_o, o_prm.teq_r, o_prm.ec, o_prm.periodic), (64, 0, 0, 256))
+        self.assertEqual((r_prm.teq_r, r_prm.teq_o, r_prm.ec, r_prm.periodic, r_prm.train_min),
+                         (64, 0, 0, 256, 128))
+        self.assertEqual(self.o.durations(), (64, 64, 0, 0, 256))
+        self.assertEqual(self.r.durations(), self.o.durations())
+        o, r = durations(self.o), durations(self.r)
+        self.assertEqual(o["O-P-PILOT2"], 64)            # T_VTU-O_TEQ
+        self.assertEqual(r["R-P-TEQ"], 64)
+        self.assertEqual(o["O-P-TEQ"], 64)               # T_VTU-R_TEQ
+        self.assertEqual(r["R-P-QUIET3"], 64)            # T_VTU-R_TEQ + T_VTU-O_EC
+        self.assertEqual(o["O-P-PERIODIC2"], 256)
+        self.assertEqual(r["R-P-PERIODIC2"], 256)
+        self.assertNotIn("O-P-ECT", o)                   # T_VTU-O_EC = T_VTU-R_EC = 0.
+        self.assertEqual(r["R-P-QUIET2"], init.R_QUIET2)
+        self.assertLessEqual(r["R-P-QUIET2"], 4096)
+        self.assertGreater(r["R-P-TRAINING1"], r_prm.train_min)
+        # O-P-SYNCHRO 4 only after TMIN-R-P-Train R-P-TRAINING 1 symbols were received.
+        start = next(i for s, i, _ in self.o.states if s == "O-P-SYNCHRO4")
+        self.assertGreaterEqual(start, self.o.far["tmin"][1])
+
     def test_synchro_handovers(self):
-        # R-P-SYNCHRO 1 and 6 follow O's within 64 symbols of detection (12.3.3.1, 12.3.5.1);
-        # O-P-SYNCHRO 3 follows R-P-SYNCHRO 3 within 64 symbols.
+        # R-P-SYNCHRO 1, 5 and 6 follow O's within 64 symbols of detection (12.3.3.1, 12.3.4.1,
+        # 12.3.5.1); O-P-SYNCHRO 3 follows R-P-SYNCHRO 3 within 64 symbols.
         for e, key, state in ((self.r, "synchro1", "R-P-SYNCHRO1"),
+                              (self.r, "synchro5", "R-P-SYNCHRO5"),
                               (self.r, "synchro", "R-P-SYNCHRO6"),
                               (self.o, "synchro3", "O-P-SYNCHRO3")):
             detected = e.far[key][1]
             start = next(i for s, i, _ in e.states if s == state)
             self.assertLessEqual(start - detected, init.SYNCHRO_LIMIT)
             self.assertGreaterEqual(start, detected)
+        # R-P-SYNCHRO 4: between 48 and 64 symbols after detecting O-P-SYNCHRO 4.
+        start = next(i for s, i, _ in self.r.states if s == "R-P-SYNCHRO4")
+        self.assertTrue(48 <= start - self.r.far["synchro4"][1] <= 64)
+        # O-P-SYNCHRO 5 at least 64 symbols after R-ACK.
+        start = next(i for s, i, _ in self.o.states if s == "O-P-SYNCHRO5")
+        self.assertGreaterEqual(start - self.o.far["r_ack"][1], init.TRAINING2_TAIL)
 
     def test_message_sequence(self):
         # Figures 12-6 and 12-10: AR mode for O-SIGNATURE and R-MSG 1, then RQ.
@@ -69,10 +103,12 @@ class ShortLoop(unittest.TestCase):
         self.assertEqual(messages(self.r, "cd1"), [msg.R_MSG1])
         self.assertEqual(messages(self.o, "cd2"), [msg.O_UPDATE, msg.O_PRM, msg.O_ACK])
         self.assertEqual(messages(self.r, "cd2"), [msg.R_UPDATE, msg.R_PRM])
+        self.assertEqual(messages(self.o, "tr"), [msg.O_TA_UPDATE])
+        self.assertEqual(messages(self.r, "tr"), [msg.R_TA_UPDATE, msg.R_ACK])
         self.assertEqual(messages(self.o, "ca"), [msg.O_MSG1, msg.O_TPS, msg.O_PMS, msg.O_PMD])
         self.assertEqual(messages(self.r, "ca"), [msg.R_MSG2, msg.R_TPS_ACK, msg.R_PMS, msg.R_PMD])
         for e in (self.o, self.r):
-            for phase in ("cd2", "ca"):
+            for phase in ("cd2", "tr", "ca"):
                 channel = e.socs[phase]
                 indices = [i for i, _, c in channel.sent]
                 self.assertEqual(indices, list(range(1, len(indices) + 1)))
@@ -105,6 +141,12 @@ class ShortLoop(unittest.TestCase):
         delay = 2 * 3000 % p.symbol
         self.assertEqual(self.r.got[msg.O_UPDATE].ta_correction,
                          init.ta_correction(delay, p.symbol))
+        # Training finds nothing left to correct (12.3.4.2).
+        self.assertEqual(self.o.residual, 0)
+        r_ta = self.o.got[msg.R_TA_UPDATE]
+        self.assertEqual((r_ta.current, r_ta.correction), (init.ta_correction(delay, p.symbol), 0))
+        self.assertEqual(self.r.got[msg.O_TA_UPDATE].correction, 0)
+        self.assertEqual(self.o.bex(), (2, 2))
 
     def test_medley_sets_from_periodic_snr(self):
         up = self.o.got[msg.R_PRM].medley_up
@@ -167,6 +209,50 @@ class ShortLoop(unittest.TestCase):
             self.assertEqual(e.report.uncorrectable, 0)
             self.assertEqual(e.report.crc_errors, 0)
             self.assertEqual(e.ptm.crc_errors, 0)
+
+
+class TimingFault(unittest.TestCase):
+    """Upstream 40 samples late after SYNCHRO 3, and Bex 1: training puts it right."""
+
+    @classmethod
+    def setUpClass(cls):
+        # Stop once O-MSG 1 has crossed O-P-MEDLEY.
+        cls.result = init.initialize(remote=init.Config(timing_error=40, soc_bytes=1),
+                                     limit=12600)
+        cls.o, cls.r = cls.result.central, cls.result.remote
+
+    def test_correction_measured_and_applied(self):
+        self.assertEqual(self.o.residual, 40)
+        self.assertEqual(self.r.got[msg.O_TA_UPDATE].correction, 40)
+        self.assertEqual(self.o.pos % init.PROFILE.symbol, 0)
+        self.assertEqual(self.r.ta_now, self.o.got[msg.R_TA_UPDATE].current + 40)
+
+    def test_soc_octets_per_medley_symbol(self):
+        # min(Bex-O, Bex-R) each way (Tables 12-41, 12-42).
+        self.assertEqual(self.o.got[msg.R_TA_UPDATE].bex_down, 1)
+        self.assertEqual(self.o.bex(), (1, 1))
+        self.assertEqual(self.r.bex(), (1, 1))
+        self.assertIn(msg.O_MSG1, self.r.got)
+
+
+class TrainingSignalTests(unittest.TestCase):
+    def test_training1_prbs(self):
+        # 12.3.4.3.1.1: the quadrant scrambler's PRBS from all ones, 8 bits a symbol.
+        reg, bits = [1] * 11, []
+        for _ in range(8 * 300):
+            d = reg[8] ^ reg[10]
+            bits.append(d)
+            reg.insert(0, d)
+            reg.pop()
+        for j in (0, 1, 255, 299):
+            self.assertEqual(init.training1_octet(j)[0],
+                             sum(bits[8 * j + i] << i for i in range(8)))
+
+    def test_r_training1_mapping(self):
+        # Table 12-45: 01, 11, 11, 10 on 10n+1, 3, 5, 7; 00 on even subcarriers and 10n+9.
+        values = soc.values(init.R_TRAINING1, range(870, 890))
+        self.assertEqual([values[k] for k in (871, 873, 875, 877, 879, 870, 872)],
+                         [0b01, 0b11, 0b11, 0b10, 0, 0, 0])
 
 
 class UpboTests(unittest.TestCase):

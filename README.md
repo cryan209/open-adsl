@@ -9,7 +9,7 @@ training and check the recovered data without line hardware.
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
-| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery first; ADSL2+ substitutes a short signal sequence for channel discovery and early training. Neither runs G.hs or the training phase. |
+| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery and training first; ADSL2+ substitutes a short signal sequence for channel discovery and training. Neither runs G.hs. |
 | **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md). |
 
 **Live interoperability has not been verified.** The bench has not been
@@ -131,8 +131,9 @@ python3 vdsl2_link.py --profile 12a --plan 997 --no-us0
 python3 vdsl2_link.py --framed 30
 ```
 
-`vdsl2_init.py` runs G.993.2 channel discovery and channel analysis and
-exchange between a VTU-O and a VTU-R that share only the two lines.
+`vdsl2_init.py` runs G.993.2 channel discovery, training, and channel
+analysis and exchange between a VTU-O and a VTU-R that share only the two
+lines.
 
 Channel discovery works like this:
 - The VTU-R finds the O-P-CHANNEL DISCOVERY 1 onset and locks symbol
@@ -146,6 +147,15 @@ Channel discovery works like this:
   subcarriers (the MEDLEY sets) and correct the timing advance, so
   upstream symbols reach the VTU-O on its own symbol grid.
 
+Training works like this:
+- Each receiver retrains its equalizer at the MEDLEY reference PSD on the
+  known O-P-TRAINING 1 and R-P-TRAINING 1 symbols.
+- SYNCHRO 4 starts the TEQ, echo-canceller and PERIODIC 2 stages, whose
+  lengths come from O-PRM and R-PRM. The VTU-O measures the upstream
+  timing error on R-P-PERIODIC 2.
+- R-TA_UPDATE, O-TA_UPDATE and R-ACK correct the timing advance and set
+  the SOC octets per MEDLEY symbol. SYNCHRO 5 then starts channel analysis.
+
 In channel analysis, O-P-MEDLEY and R-P-MEDLEY carry the SOC in RQ mode at
 two octets a symbol, with segmentation, ACK-SEG and repeat requests. Over it
 go O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. All
@@ -154,8 +164,9 @@ receiver estimates SNR on MEDLEY and sends its bits, gains, tone ordering,
 trellis choice and framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start
 SHOWTIME, which carries PTM packets with those settings.
 
-G.994.1, the lineprobe and the training phase are not modelled. Profile 8b
-takes about a minute and a half, mostly sending the 5.6 KB R-PMD at two
+G.994.1 and the lineprobe are not modelled. Neither are TEQ filters and
+echo cancellers: the bench line has no inter-symbol interference or echo.
+Profile 8b takes about a minute and a half, mostly sending the 5.6 KB R-PMD at two
 octets a symbol. 12a and 17a take several minutes. `--upbo A B` sets the
 reference PSD for upstream power back-off.
 

@@ -83,6 +83,18 @@ class DiscoveryTests(unittest.TestCase):
         with self.assertRaises(M.MessageError):
             M.OPrm(ec=100).encode()
 
+    def test_training_messages(self):
+        # Tables 12-41 and 12-42: two's complement timing advances, then Bex each way.
+        r_ta = M.RTaUpdate(current=1584, correction=-3, maximum=4415, bex_down=1, bex_up=2)
+        self.assertEqual(r_ta.encode(), bytes.fromhex("85" "0630" "fffd" "113f" "01" "02" "00" "00"))
+        o_ta = M.OTaUpdate(correction=40, bex_down=2, bex_up=1)
+        self.assertEqual(o_ta.encode(), bytes.fromhex("05" "0028" "02" "01" "00" "00"))
+        self.assertEqual(M.RAck().encode(), bytes([0x80]))
+        for m in (r_ta, o_ta, M.RAck()):
+            self.assertEqual(M.decode(m.encode()), m)
+        with self.assertRaises(M.MessageError):
+            M.OTaUpdate(bex_down=3).encode()
+
     def test_bands(self):
         self.assertEqual(M.bands_of([5, 6, 7, 10, 11]), ((5, 7), (10, 11)))
         self.assertEqual(M.tones_in(((5, 7), (10, 11))), (5, 6, 7, 10, 11))
