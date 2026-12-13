@@ -71,9 +71,17 @@ random data, with or without the trellis code. It is a bench of its own
 rather than G.992.3/5 initialization or framing; the module notes list
 what it leaves out. The DMT numbers of each standard live in `phy.py`.
 
+With `--framed N`, each direction carries N AAL5 packets in ATM cells
+through the G.992.3 PMS-TC in `pmstc.py`: mux data frames with sync
+octets, the CRC-8, scrambler, Reed-Solomon code and interleaver on one
+latency path, and the overhead channel's indicator bits and MDLC
+messages. `pmstc.py` also validates any configuration against
+G.992.3 Table 7-8 and runs up to four latency paths and frame bearers.
+
 ```sh
 python3 adsl2plus_link.py --metres 1000 --noise -130
 python3 adsl2plus_link.py --metres 3000 --noise -125 --trellis
+python3 adsl2plus_link.py --metres 1500 --noise -125 --framed 4
 ```
 
 ### Generate and inspect WAV vectors

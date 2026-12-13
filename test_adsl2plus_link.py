@@ -66,6 +66,29 @@ class LinkTests(unittest.TestCase):
         self.assertEqual(coded["down"].bit_errors + coded["up"].bit_errors, 0)
         self.assertGreater(coded["down"].rate, plain["down"].rate)
 
+    def test_framed_link_delivers_aal5_packets(self):
+        packets = {"down": link.bench_packets(3, seed=1), "up": link.bench_packets(2, seed=2)}
+        for coded in (False, True):
+            r = link.run(metres=2500, noise_psd=-125, framed=True, packets=packets, coded=coded)
+            for d in r.values():
+                self.assertEqual(d.framing.problems(d.direction, 512 if d.direction == "down" else 32,
+                                                    msg_min=6000), [])
+                self.assertEqual(d.framing.paths[0].l, d.data_bits)
+                self.assertEqual(d.packets, packets[d.direction])
+                self.assertEqual((d.report.crc_errors, d.report.uncorrectable), (0, 0))
+                self.assertGreater(d.report.crc_checked, 0)
+
+    def test_reed_solomon_corrects_line_errors(self):
+        # Loading at -5 dB margin makes the line err; RS and interleaving hide it.
+        packets = {"down": link.bench_packets(3, seed=1)}
+        d = link.run_direction("down", loop=link.g9961.Loop("26 AWG 3 km", [("section", 26, 3000)]),
+                               noise_psd=-125, margin_db=-5.0, framed=True,
+                               packets=packets["down"])
+        self.assertGreater(d.bit_errors, 0)
+        self.assertGreater(d.report.corrected, 0)
+        self.assertEqual((d.report.uncorrectable, d.report.crc_errors), (0, 0))
+        self.assertEqual(d.packets, packets["down"])
+
     def test_rejects_delay_beyond_acquisition(self):
         with self.assertRaises(ValueError):
             link.run_direction("down", delay=link.SETTLE * phy.G992_5_A.size)

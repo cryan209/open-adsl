@@ -13,7 +13,9 @@ random data, with the receiver joined to the transmitter only by samples:
 3. MEDLEY: prefixed 4-QAM symbols from a bench pattern both ends know. The
    receiver measures each tone's SNR and loads bits on it (bitloading.tone_bits).
 4. Data: prefixed symbols with random bits, uncoded or with Wei's trellis
-   code, which G.992.3 8.6.2 keeps from G.992.1.
+   code, which G.992.3 8.6.2 keeps from G.992.1. With `framed`, the bits
+   come from the G.992.3 PMS-TC (pmstc.py) carrying ATM cells with AAL5
+   packets on frame bearer 0, on a single latency path pmstc.choose picks.
 
 The receiver hands its bit table to the transmitter directly, standing in
 for the G.992.3 exchange messages. Tones are ordered as in G.992.1 §7.7.
@@ -29,16 +31,19 @@ channel whose impulse response fits in the cyclic prefix. Phase dispersion,
 which a time-domain equalizer would shorten, is left out.
 """
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 import random
 
+import aal5
+import atm
 import bitloading
 import dmt
 import g9961
 import gdmt_data
 from gdmt_training import pseudo_random, qam4_bins
 import phy
+import pmstc
 import trellis
 
 PROFILE = phy.G992_5_A
@@ -49,6 +54,9 @@ REVERB, SEGUE, MEDLEY = 64, 8, 64            # Bench training lengths in symbols
 SETTLE = 8                                   # REVERB symbols the receiver lets pass first.
 MEDLEY_SEED = 0x4D45444C                     # Bench MEDLEY pattern known to both ends.
 LEVEL = 0.25                                 # Transmit RMS in digital units.
+DEPTH = {"down": 16, "up": 8}                # Bench interleaving depths (Tables 7-9, 7-10).
+VCI = 35
+LEAD_IN = 8                                  # Idle cells first, so the receiver delineates.
 
 
 def tones_of(direction, profile=PROFILE):
@@ -191,6 +199,10 @@ class Direction:
     data_bits: int
     symbols: int
     bit_errors: int
+    framing: object = None                   # pmstc.Config when framed.
+    report: object = None                    # pmstc.PathReport of path 0.
+    packets: list = field(default_factory=list)   # AAL5 packets delivered.
+    cells: int = 0                           # User cells delineated.
 
     @property
     def loaded(self):
@@ -202,8 +214,24 @@ class Direction:
         return self.data_bits * DATA_SYMBOL_RATE
 
 
+def bench_packets(count, size=1500, seed=0):
+    rng = random.Random(seed)
+    return [bytes(rng.getrandbits(8) for _ in range(size)) for _ in range(count)]
+
+
+def framed_symbols(config, packets):
+    """Symbols that carry the packets through the interleaver, plus two
+    overhead periods so the receiver checks at least one CRC."""
+    path = config.paths[0]
+    cells = LEAD_IN + sum(-(-(len(p) + 8) // 48) for p in packets)
+    octets = 53 * cells * path.l / (path.net_rate() / 4000)    # Line octets per cell octet.
+    octets += path.d * path.nfec + 2 * path.nfec
+    return math.ceil(8 * octets / path.l + 2 * 4 * config.period_ms(0)) + 2
+
+
 def run_direction(direction, *, loop=None, delay=1500, noise_psd=-140.0, margin_db=6.0,
-                  coded=False, symbols=8, seed=1, profile=PROFILE):
+                  coded=False, symbols=8, seed=1, profile=PROFILE, framed=False, packets=(),
+                  depth=None):
     line = Line(direction, loop, delay, noise_psd, seed, profile)
     reverb = reverb_bins(direction, profile)
     segue = {k: -z for k, z in reverb.items()}
@@ -226,7 +254,29 @@ def run_direction(direction, *, loop=None, delay=1500, noise_psd=-140.0, margin_
 
     # Data, on the table the receiver chose.
     rng = random.Random(seed + 7)
-    payload = [rng.getrandbits(capacity) if capacity else 0 for _ in range(symbols)]
+    config = pms_rx = delineator = None
+    delivered = []
+    if framed:
+        nsc = profile.tones if direction == "down" else profile.upstream[-1] + 1
+        config = pmstc.choose(capacity, direction, nsc, d=depth or DEPTH[direction])
+        cells = atm.CellSource(lead_in=LEAD_IN)
+        for packet in packets:
+            for head, body in aal5.segment(packet, VCI):
+                cells.submit(head, body)
+        pms_tx = pmstc.Transmitter(config, {0: cells.take})
+        delineator = atm.Delineator()
+        reassembler = aal5.Reassembler(VCI)
+
+        def on_cell(cell):
+            packet = reassembler.push(cell)
+            if packet is not None:
+                delivered.append(packet)
+        delineator.on_cell = on_cell
+        pms_rx = pmstc.Receiver(config, {0: delineator.push})
+        symbols = max(symbols, framed_symbols(config, packets))
+        payload = [pms_tx.symbol() for _ in range(symbols)]
+    else:
+        payload = [rng.getrandbits(capacity) if capacity else 0 for _ in range(symbols)]
     for value in payload:
         points = (trellis.encode_bits(value, table) if coded else gdmt_data.map_bits(value, table)) \
             if capacity else {}
@@ -241,19 +291,25 @@ def run_direction(direction, *, loop=None, delay=1500, noise_psd=-140.0, margin_
         z = rx.equalized(MEDLEY + i)
         got = trellis.decode_bits(z, table) if coded else gdmt_data.unmap_bits(z, table)
         errors += bin(got ^ value).count("1")
+        if pms_rx:
+            pms_rx.symbol(got)
     psd = transmit_psd(direction, profile)
     predicted = {k: 20 * math.log10(max(line.gain[k], 1e-300)) + psd - noise_psd
                  for k in rx.tones}
     n = profile.size
     return Direction(direction, delay, rx.boundary, rx.first, delay + (REVERB + SEGUE) * n,
-                     snr, predicted, table, capacity, symbols, errors)
+                     snr, predicted, table, capacity, symbols, errors, config,
+                     pms_rx.reports[0] if pms_rx else None, delivered,
+                     delineator.user_cells if delineator else 0)
 
 
 def run(*, metres=1000, gauge=26, noise_psd=-140.0, delay=1500, margin_db=6.0, coded=False,
-        symbols=8, seed=1):
+        symbols=8, seed=1, framed=False, packets=None):
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
+    packets = packets or {}
     return {d: run_direction(d, loop=loop, delay=delay, noise_psd=noise_psd, margin_db=margin_db,
-                             coded=coded, symbols=symbols, seed=seed + (d == "up"))
+                             coded=coded, symbols=symbols, seed=seed + (d == "up"), framed=framed,
+                             packets=packets.get(d, ()))
             for d in ("down", "up")}
 
 
@@ -266,17 +322,28 @@ def main():
     ap.add_argument("--margin", type=float, default=6.0, help="SNR margin, dB")
     ap.add_argument("--trellis", action="store_true", help="use Wei's trellis code")
     ap.add_argument("--symbols", type=int, default=8, help="data symbols per direction")
+    ap.add_argument("--framed", type=int, metavar="PACKETS", default=0,
+                    help="carry this many 1500-byte AAL5 packets each way through the PMS-TC")
     a = ap.parse_args()
     print(f"{PROFILE.name}: {PROFILE.size}-point IDFT, {PROFILE.prefix}-sample prefix, "
           f"{PROFILE.sample_rate / 1e6:g} MS/s")
+    packets = {"down": bench_packets(a.framed, seed=1), "up": bench_packets(a.framed, seed=2)}
     results = run(metres=a.metres, gauge=a.gauge, noise_psd=a.noise, delay=a.delay,
-                  margin_db=a.margin, coded=a.trellis, symbols=a.symbols)
+                  margin_db=a.margin, coded=a.trellis, symbols=a.symbols,
+                  framed=bool(a.framed), packets=packets)
     for d in results.values():
         loaded = d.loaded
         span = f"tones {loaded[0]}-{loaded[-1]}" if loaded else "no tones"
         print(f"{d.direction:>4}: first symbol at {d.first} (expected {d.expected_first}), "
               f"{len(loaded)} loaded, {span}, {d.data_bits} bits/symbol, "
               f"{d.rate / 1e6:.3f} Mbit/s, {d.bit_errors} bit errors in {d.symbols} symbols")
+        if d.framing:
+            path, r = d.framing.paths[0], d.report
+            good = sum(p == q for p, q in zip(d.packets, packets[d.direction]))
+            print(f"      PMS-TC {path}, MSGC {d.framing.msgc}: net {float(path.net_rate()) / 1e6:.3f} "
+                  f"Mbit/s; {r.codewords} codewords, {r.corrected} octets corrected, "
+                  f"{r.uncorrectable} uncorrectable, {r.crc_errors} CRC errors; "
+                  f"{good}/{len(packets[d.direction])} packets delivered")
 
 
 if __name__ == "__main__":

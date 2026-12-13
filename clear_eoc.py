@@ -31,8 +31,12 @@ def frame(information):
     """One OAM frame with its opening and closing flags."""
     if len(information) > MAX_INFORMATION:
         raise ValueError("information field longer than 510 bytes")
-    body = bytes([ADDRESS, CONTROL]) + bytes(information)
-    body += fcs(body).to_bytes(2, "little")
+    return stuffed(bytes([ADDRESS, CONTROL]) + bytes(information))
+
+
+def stuffed(body):
+    """Flags, FCS and octet transparency around address, control and data."""
+    body = bytes(body) + fcs(body).to_bytes(2, "little")
     out = bytearray([FLAG])
     for b in body:
         if b in (FLAG, ESCAPE):
@@ -96,12 +100,19 @@ class Receiver:
             reason = "short"
         elif fcs(body[:-2]) != int.from_bytes(body[-2:], "little"):
             reason = "fcs"
-        elif body[0] != ADDRESS or body[1] != CONTROL:
+        elif not self.header_ok(body[0], body[1]):
             reason = "header"
         else:
-            self.frames.append(bytes(body[2:-2]))
+            self.accept(bytes(body[:-2]))
             reason = "valid"
         self.counts[reason] += 1
+
+    def header_ok(self, address, control):
+        return address == ADDRESS and control == CONTROL
+
+    def accept(self, body):
+        """A valid frame's address, control and information octets."""
+        self.frames.append(body[2:])
 
 
 class Link:

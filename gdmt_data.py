@@ -216,20 +216,31 @@ def interleaver_width(lengths):
     return width, tuple(width - n for n in lengths)
 
 
+def _interleave_geometry(lengths, depth):
+    if depth < 1:
+        raise ValueError("interleave depth must be positive")
+    if not depth & (depth - 1):
+        return interleaver_width(lengths)
+    if len(lengths) != 1 or math.gcd(lengths[0], depth) != 1:
+        raise ValueError("interleave depth must be a power of 2 or co-prime with the codeword")
+    return lengths[0], (0,)
+
+
 class Interleaver:
     """Byte i of each codeword is delayed by (D-1)·i bytes (7.6.3).
 
     `n` is the codeword length, or a sequence of lengths that repeats (the
     two codewords of an S = 1/2 frame). Codewords are padded at the front
     with dummy bytes to one odd width; dummy slots are not transmitted.
+    A depth that is not a power of 2 (the optional G.992.3 D0 values) must
+    be co-prime with a single codeword length and takes no dummy byte
+    (G.992.3 7.7.1.5).
     """
 
     def __init__(self, n, depth):
-        if depth & (depth - 1) or depth < 1:
-            raise ValueError("interleave depth must be a power of 2")
         self.lengths = (n,) if isinstance(n, int) else tuple(n)
         self.depth = depth
-        self.width, self.pads = interleaver_width(self.lengths)
+        self.width, self.pads = _interleave_geometry(self.lengths, depth)
         self.inverse_depth = pow(depth, -1, self.width)
         self.slots = {}
         self.codeword = 0
@@ -262,7 +273,7 @@ class Deinterleaver:
     def __init__(self, n, depth):
         self.lengths = (n,) if isinstance(n, int) else tuple(n)
         self.depth = depth
-        self.width, self.pads = interleaver_width(self.lengths)
+        self.width, self.pads = _interleave_geometry(self.lengths, depth)
         self.inverse_depth = pow(depth, -1, self.width)
         self.pending = {}
         self.erased = set()
