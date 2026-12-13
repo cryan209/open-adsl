@@ -1,13 +1,22 @@
 # Open ADSL bench
 
-Open ADSL is a software bench for bringing up an ADSL link one layer at a
-time. It implements the 1999 G.994.1 handshake and G.992.1 G.dmt on
-simulated links. Annex A over POTS is the default. The [regional
-profiles](specs/REGIONAL.md) cover Annex B over ISDN and Annex C alongside
-TCM-ISDN. See the [clause matrix](specs/COVERAGE.md) for limitations.
+Open ADSL is a Python test bench for developing DSL modems.
+It models both ends of a DSL link so you can run the handshake, inspect
+training and check the recovered data without line hardware.
 
-See [reference modem and PCM replay](docs/HARDWARE.md) for OpenWrt
-line measurements and offline packet verification.
+## Current status
+
+| Area | What works today |
+| --- | --- |
+| **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
+| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. These benches substitute a short signal sequence for G.hs, channel discovery and early training. |
+| **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md). |
+
+**Live interoperability has not been verified.** The bench has not been
+shown to sync with a commercial modem or DSLAM over copper. The
+[hardware notes](docs/HARDWARE.md) distinguish OpenWrt reference measurements
+from offline PCM replay. See the [clause matrix](specs/COVERAGE.md) for
+standards coverage and limitations.
 
 ## Run the bench
 
@@ -226,7 +235,3 @@ STM transport with synchronization control (a DS1 in AS0, offset clocks,
 corruption reported as far-end FEBE and as errored seconds at both ends,
 a dying gasp followed by LOS and SEF, G.997.1 failure timing and
 retroactive unavailable time, and a bit swap that moves bits off an interfered tone without errors.
-Hardware interoperability is still pending.
-
-For ISP-side firmware research, see the [Zyxel DSLAM host upload trace and
-replay](docs/ZYXEL-HOST-UPLOAD.md). It verifies firmware transfer, not DSL sync.
