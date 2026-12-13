@@ -1,0 +1,168 @@
+"""A G.993.2 VDSL2 physical layer on split up/down bands.
+
+The same bench as adsl2plus_link, on a VDSL2 profile and band plan
+(phy.g993_2): 17a on 998ADE17 by default, an 8192-point IDFT at
+35.328 MS/s with a 640-sample cyclic extension, and downstream and upstream
+each spread over several frequency-division bands. Each direction runs:
+
+1. REVERB, a repeating unprefixed 4-QAM symbol from the bench PRBS (the
+   G.992.3 C-REVERB polynomial over every subcarrier of the direction). The
+   receiver finds the far symbol boundary from the phase slope across
+   adjacent subcarriers, which spans all of the direction's bands, and each
+   subcarrier's gain.
+2. SEGUE, the REVERB inverted, which places the first prefixed symbol.
+3. MEDLEY, prefixed 4-QAM symbols from a bench pattern, for per-subcarrier SNR.
+4. Data: random bits on the receiver's bit table, uncoded or with the trellis
+   code G.993.2 10.3.2 keeps (the G.992.3 rules).
+
+Stand-ins and omissions: G.993.2 initialization (O-/R- signals, SOC
+messages), the quadrant scrambler, sync symbols, windowing, PSD masks,
+UPBO and the PMS-TC and PTM-TC are not modelled. Transmitters send a flat
+PSD that spends the profile's maximum aggregate power (Table 6-1) across
+the direction's subcarriers. The line is a G.996.1 PIC loop, whose R and L
+model the bench extends to 17.664 MHz, with white noise in dBm/Hz; the
+loop gain is applied per subcarrier, as in adsl2plus_link.
+"""
+import argparse
+from dataclasses import dataclass
+import math
+import random
+
+import adsl2plus_link as base
+import dmt
+import g9961
+import gdmt_data
+from gdmt_training import pseudo_random, qam4_bins
+import phy
+import trellis
+
+PROFILE = phy.g993_2("17a", "998ADE17")
+SUPERFRAME = 256                 # Data symbols per sync symbol (10.5).
+
+
+def data_symbol_rate(profile=PROFILE):
+    return profile.symbol_rate * SUPERFRAME / (SUPERFRAME + 1)
+
+
+def vdsl2_profile(profile):
+    return phy.G993_2_PROFILES[profile.name.split()[1]]
+
+
+def transmit_psd(direction, profile=PROFILE):
+    """Flat PSD in dBm/Hz with the profile's maximum aggregate power."""
+    p = vdsl2_profile(profile)
+    power = p.max_down if direction == "down" else p.max_up
+    return power - 10 * math.log10(len(base.tones_of(direction, profile)) * profile.spacing)
+
+
+def reverb_bins(direction, profile=PROFILE):
+    bits = pseudo_random(2 * profile.tones, (4, 9), 9)
+    return qam4_bins(bits, base.tones_of(direction, profile))
+
+
+@dataclass
+class Direction:
+    direction: str
+    boundary: int
+    first: int
+    expected_first: int
+    snr_db: dict
+    predicted_db: dict
+    table: tuple
+    data_bits: int
+    symbols: int
+    bit_errors: int
+    rate: float
+
+    @property
+    def loaded(self):
+        return [k for k, e in enumerate(self.table, 1) if e.bits]
+
+
+def run_direction(direction, *, loop=None, delay=3000, noise_psd=-140.0, margin_db=6.0,
+                  coded=False, symbols=4, seed=1, profile=PROFILE):
+    psd = transmit_psd(direction, profile)
+    line = base.Line(direction, loop, delay, noise_psd, seed, profile, psd=psd)
+    reverb = reverb_bins(direction, profile)
+    segue = {k: -z for k, z in reverb.items()}
+    for _ in range(base.REVERB):
+        line.send(reverb, False)
+    for _ in range(base.SEGUE):
+        line.send(segue, False)
+    for i in range(base.MEDLEY):
+        line.send(base.medley_bins(direction, i, profile), True)
+
+    rx = base.Receiver(direction, line.received(extra=delay), profile, reverb=reverb)
+    rx.acquire()
+    snr = rx.measure_snr()
+    table = base.bit_table(snr, set(rx.tones), profile.tones, margin_db=margin_db, coded=coded)
+    bits = {k: e.bits for k, e in enumerate(table, 1)}
+    capacity = trellis.data_bits(bits) if coded else sum(bits.values())
+
+    rng = random.Random(seed + 7)
+    payload = [rng.getrandbits(capacity) if capacity else 0 for _ in range(symbols)]
+    for value in payload:
+        points = (trellis.encode_bits(value, table) if coded else gdmt_data.map_bits(value, table)) \
+            if capacity else {}
+        line.send(points, True)
+    rx.samples = line.received(extra=delay)
+    errors = 0
+    for i, value in enumerate(payload):
+        if capacity:
+            z = rx.equalized(base.MEDLEY + i)
+            got = trellis.decode_bits(z, table) if coded else gdmt_data.unmap_bits(z, table)
+            errors += bin(got ^ value).count("1")
+    predicted = {k: 20 * math.log10(max(line.gain[k], 1e-300)) + psd - noise_psd for k in rx.tones}
+    n = profile.size
+    return Direction(direction, rx.boundary, rx.first, delay + (base.REVERB + base.SEGUE) * n,
+                     snr, predicted, table, capacity, symbols, errors,
+                     capacity * data_symbol_rate(profile))
+
+
+def run(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay=3000, margin_db=6.0,
+        coded=False, symbols=4, seed=1):
+    loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
+    return {d: run_direction(d, loop=loop, delay=delay, noise_psd=noise_psd, margin_db=margin_db,
+                             coded=coded, symbols=symbols, seed=seed + (d == "up"), profile=profile)
+            for d in ("down", "up")}
+
+
+def bands(tones):
+    """Contiguous runs of subcarriers as (first, last)."""
+    runs = []
+    for k in tones:
+        if runs and runs[-1][1] == k - 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return [tuple(r) for r in runs]
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("--profile", choices=sorted(phy.G993_2_PROFILES), default="17a")
+    ap.add_argument("--plan", choices=sorted(phy.BAND_PLANS), default="998ADE17")
+    ap.add_argument("--no-us0", action="store_true", help="leave out upstream band US0")
+    ap.add_argument("--metres", type=float, default=500, help="PIC loop length (0: no loop)")
+    ap.add_argument("--gauge", type=int, choices=sorted(g9961.PIC), default=26)
+    ap.add_argument("--noise", type=float, default=-140.0, help="white noise PSD, dBm/Hz")
+    ap.add_argument("--margin", type=float, default=6.0, help="SNR margin, dB")
+    ap.add_argument("--trellis", action="store_true")
+    ap.add_argument("--symbols", type=int, default=4, help="data symbols per direction")
+    a = ap.parse_args()
+    profile = phy.g993_2(a.profile, a.plan, us0=not a.no_us0)
+    print(f"{profile.name}: {profile.size}-point IDFT, {profile.prefix}-sample cyclic extension, "
+          f"{profile.sample_rate / 1e6:g} MS/s, {profile.symbol_rate:g} symbols/s")
+    results = run(profile=profile, metres=a.metres, gauge=a.gauge, noise_psd=a.noise,
+                  margin_db=a.margin, coded=a.trellis, symbols=a.symbols)
+    for d in results.values():
+        loaded = d.loaded
+        print(f"{d.direction:>4}: bands {bands(base.tones_of(d.direction, profile))}, "
+              f"PSD {transmit_psd(d.direction, profile):.1f} dBm/Hz")
+        print(f"      first symbol at {d.first} (expected {d.expected_first}), {len(loaded)} loaded "
+              f"in {bands(loaded)}, {d.data_bits} bits/symbol, {d.rate / 1e6:.2f} Mbit/s, "
+              f"{d.bit_errors} bit errors in {d.symbols} symbols")
+
+
+if __name__ == "__main__":
+    main()

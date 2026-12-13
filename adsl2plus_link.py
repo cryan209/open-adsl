@@ -92,8 +92,9 @@ class Line:
     so it can apply the loop gain tone by tone (see the module notes). The
     receiver sees only the samples.
     """
-    def __init__(self, direction, loop, delay, noise_psd, seed, profile=PROFILE):
+    def __init__(self, direction, loop, delay, noise_psd, seed, profile=PROFILE, psd=None):
         tones = tones_of(direction, profile)
+        psd = transmit_psd(direction, profile) if psd is None else psd
         if not 0 <= delay < SETTLE * profile.size:
             raise ValueError(f"delay must be under {SETTLE * profile.size} samples")
         self.profile = profile
@@ -101,7 +102,7 @@ class Line:
         self.gain = {k: abs(loop.gain(k * profile.spacing)) if loop else 1.0 for k in tones}
         # A tone at the transmit PSD reads |scale·z|² = 2·scale² in `spectrum`;
         # white noise of variance σ² reads 4σ²/N on every tone.
-        relative = 10 ** ((noise_psd - transmit_psd(direction, profile)) / 10)
+        relative = 10 ** ((noise_psd - psd) / 10)
         self.sigma = math.sqrt(profile.size * self.scale ** 2 * relative / 2)
         self.samples = [0.0] * delay
         self.rng = random.Random(seed)
@@ -120,10 +121,10 @@ class Line:
 class Receiver:
     """Acquires the far transmitter from samples alone and decodes its data."""
 
-    def __init__(self, direction, samples, profile=PROFILE):
+    def __init__(self, direction, samples, profile=PROFILE, reverb=None):
         self.direction, self.samples, self.profile = direction, samples, profile
         self.tones = tones_of(direction, profile)
-        self.reverb = reverb_bins(direction, profile)
+        self.reverb = reverb_bins(direction, profile) if reverb is None else reverb
 
     def block(self, start):
         return self.samples[start:start + self.profile.size]

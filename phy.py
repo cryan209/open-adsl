@@ -5,7 +5,8 @@ the subcarrier sets a transceiver uses. The G.992.1 profiles below are the
 single source for the constants `dmt`, `gdmt_training` and `annex_b`
 export, so a later recommendation adds a profile instead of new module
 globals. G992_5_A is the first: ADSL2+ on 1024-point symbols, used by
-adsl2plus_link.py.
+adsl2plus_link.py. g993_2() builds VDSL2 profiles (G.993.2 Table 6-1) on
+a band plan, for vdsl2_link.py.
 
 Tone sets marked "bench choice" are vendor discretionary in G.992.1; the
 ones here are the bench's documented choices (specs/COVERAGE.md).
@@ -110,3 +111,82 @@ def for_annex(annex):
         return G992_1[annex]
     except KeyError:
         raise ValueError(f"no G.992.1 profile for annex {annex!r}") from None
+
+
+# --- G.993.2 VDSL2 ------------------------------------------------------------
+
+@dataclass(frozen=True)
+class Vdsl2Profile:
+    """One column of G.993.2 Table 6-1 (the parameters the bench uses)."""
+    name: str
+    spacing: float          # Subcarrier spacing, Hz.
+    max_down: float         # Maximum aggregate downstream transmit power, dBm.
+    max_up: float           # Maximum aggregate upstream transmit power, dBm.
+    top_down: int           # Index of the highest supported downstream data-bearing subcarrier.
+    top_up: int             # Index of the highest supported upstream data-bearing subcarrier.
+    net_rate: int           # Minimum bidirectional net data rate capability, bit/s.
+
+    @property
+    def nsc(self):
+        """Subcarriers in the IDFT half: the power of two above both top indices."""
+        n = 1
+        while n <= max(self.top_down, self.top_up):
+            n *= 2
+        return n
+
+
+_4K, _8K = 4312.5, 8625.0
+G993_2_PROFILES = {p.name: p for p in (
+    Vdsl2Profile("8a", _4K, 17.5, 14.5, 1971, 1205, 50_000_000),
+    Vdsl2Profile("8b", _4K, 20.5, 14.5, 1971, 1205, 50_000_000),
+    Vdsl2Profile("8c", _4K, 11.5, 14.5, 1971, 1205, 50_000_000),
+    Vdsl2Profile("8d", _4K, 14.5, 14.5, 1971, 1205, 50_000_000),
+    Vdsl2Profile("12a", _4K, 14.5, 14.5, 1971, 2782, 68_000_000),
+    Vdsl2Profile("12b", _4K, 14.5, 14.5, 1971, 2782, 68_000_000),
+    Vdsl2Profile("17a", _4K, 14.5, 14.5, 4095, 2782, 100_000_000),
+    Vdsl2Profile("30a", _8K, 14.5, 14.5, 2098, 3478, 200_000_000),
+)}
+
+# Band plans as (direction, low Hz, high Hz). A subcarrier belongs to the band
+# whose (low, high] holds its frequency. US0 is 25-138 kHz over POTS
+# (G.993.2 Annex A/B, Annex B "M2x-A" variants). Plan 998 (998ADE17 up to
+# 17.664 MHz) is Annex B Table B.1's common European plan and Annex A's 998;
+# 997 is Annex B's other plan up to 12 MHz.
+BAND_PLANS = {
+    "998ADE17": (("up", 25e3, 138e3), ("down", 138e3, 3.75e6), ("up", 3.75e6, 5.2e6),
+                 ("down", 5.2e6, 8.5e6), ("up", 8.5e6, 12e6), ("down", 12e6, 17.664e6)),
+    "997": (("up", 25e3, 138e3), ("down", 138e3, 3.0e6), ("up", 3.0e6, 5.1e6),
+            ("down", 5.1e6, 7.05e6), ("up", 7.05e6, 12e6)),
+}
+CE_M = 5                    # Mandatory cyclic extension: m x N/32 samples (10.4.4).
+
+
+def band_tones(plan, direction, spacing, top, us0=True):
+    """Subcarriers 1..top of `direction` in `plan`."""
+    out = []
+    for d, low, high in BAND_PLANS[plan]:
+        if d != direction or (not us0 and high <= 138e3):
+            continue
+        first = int(low // spacing) + 1
+        last = min(int(high // spacing), top)
+        out.extend(range(first, last + 1))
+    return tuple(out)
+
+
+def g993_2(profile="17a", plan="998ADE17", us0=True):
+    """A PhyProfile for a VDSL2 profile on a band plan.
+
+    The IDFT has 2N = 2 x NSC points at 2N x spacing samples/s, and the
+    cyclic extension is m x N/32 samples with m = 5, so a 4.3125 kHz profile
+    sends 4000 symbols/s and 30a 8000 (10.4.4). The bench puts the whole
+    extension in front as a prefix, without the cyclic suffix and windowing
+    overlap (beta = 0). VDSL2 has no fixed pilot; `pilot` is the first
+    downstream subcarrier and is not used by the VDSL2 bench.
+    """
+    p = G993_2_PROFILES[profile]
+    n = p.nsc
+    down = band_tones(plan, "down", p.spacing, p.top_down)
+    up = band_tones(plan, "up", p.spacing, p.top_up, us0)
+    return PhyProfile(name=f"G.993.2 {profile} {plan}", sample_rate=round(2 * n * p.spacing),
+                      size=2 * n, prefix=CE_M * n // 32, pilot=down[0], upstream=up,
+                      downstream=down, overlap_low=min(up + down))
