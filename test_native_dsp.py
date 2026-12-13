@@ -59,5 +59,76 @@ class NativeKernelTests(unittest.TestCase):
         self.assertIsNotNone(dmt.native())
 
 
+@unittest.skipUnless(BUILT, "native kernels not built")
+class NativeStageTests(unittest.TestCase):
+    """vdsl2_init's line and SOC stages, native against Python."""
+
+    def setUp(self):
+        import vdsl2_init
+        import vdsl2_soc
+        self.init, self.soc = vdsl2_init, vdsl2_soc
+        self.rng = random.Random(11)
+
+    def tearDown(self):
+        dmt.use_native(True)
+
+    def line(self):
+        import g9961
+        loop = g9961.Loop("26 AWG 500 m", [("section", 26, 500)])
+        return self.init.StreamLine("down", loop, 100, -140.0, 5, self.init.PROFILE)
+
+    def test_medley_symbols_and_noise(self):
+        tones = self.init.base.tones_of("down", self.init.PROFILE)
+        amp = {k: 0.5 + self.rng.random() for k in tones}
+        streams = []
+        for native in (True, False):
+            dmt.use_native(native)
+            line = self.line()
+            for i, octets in enumerate((b"\x7e\x7e", b"\x01\x93", b"\xff\x00", b"\x5a")):
+                line.medley(octets, i * 977, tones, amp)
+            line.quiet(50)
+            streams.append(line.samples.tobytes())
+        self.assertEqual(streams[0], streams[1])
+
+    def test_equalizer_and_soc_decisions(self):
+        init, soc = self.init, self.soc
+        tones = tuple(init.base.tones_of("down", init.PROFILE)[:600])
+        results = []
+        for native in (True, False):
+            dmt.use_native(native)
+            rng = random.Random(3)
+            e = init.Endpoint.__new__(init.Endpoint)
+            e.profile, e.rx_tones, e.watch_silence = init.PROFILE, tones, False
+            e._last_z = e._eq_cache = e._w_cache = None
+            e.inverse = {k: complex(rng.gauss(0, 1), rng.gauss(0, 1)) for k in tones}
+            e.weight = {k: rng.random() for k in tones}
+            got = []
+            for symbol in range(6):
+                e.pos = 0
+                window = array("d", (rng.gauss(0, 0.01) for _ in range(init.PROFILE.symbol)))
+                gen = e._symbol()
+                next(gen)
+                try:
+                    gen.send(window)
+                except StopIteration as stop:
+                    z = stop.value
+                start = symbol * 4100 % soc.SCRAMBLER_PERIOD
+                got.append(([(v.real.hex(), v.imag.hex()) for v in z.values()],
+                            e.read_octets(z, tones, start, 2), e.read_octets(z, tones, 0, 1)))
+            results.append(got)
+        self.assertEqual(results[0], results[1])
+
+    def test_initialization_matches(self):
+        # Discovery into training, both ways: identical samples, SNRs and states.
+        def run(native):
+            dmt.use_native(native)
+            r = self.init.initialize(limit=6000)
+            o, rr = r.central, r.remote
+            return (o.line_out.samples.tobytes(), rr.line_out.samples.tobytes(),
+                    sorted(o.cd_snr.items()), sorted(rr.cd_snr.items()), rr.ele,
+                    o.states, rr.states)
+        self.assertEqual(run(True), run(False))
+
+
 if __name__ == "__main__":
     unittest.main()

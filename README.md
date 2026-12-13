@@ -22,12 +22,16 @@ standards coverage and limitations.
 
 The bench uses Python 3 and the standard library.
 
-Optional native kernels in Rust (`native/`) speed up the FFT, synthesis
-and spectrum about fourteenfold. A VDSL2 8b initialization drops from
-86 s to 23 s, and the test suite runs in about half the time. They give
-results identical to the Python code, bit for bit. At load time `dmt.py`
-checks a test transform against its own and falls back to Python if they
-differ, or if the library has not been built. `OPEN_ADSL_NATIVE=0` turns
+Optional native kernels in Rust (`native/`) cover:
+- the FFT, synthesis and spectrum, about fourteen times faster
+- the VDSL2 bench's line noise, MEDLEY symbol synthesis, equalizer and
+  SOC decisions
+
+A VDSL2 8b initialization drops from 86 s to under 6 s, and the test suite
+runs in about half the time. The kernels give results identical to the
+Python code, bit for bit. At load time `dmt.py` checks a test transform
+against its own and falls back to Python if they differ, or if the library
+has not been built. `OPEN_ADSL_NATIVE=0` turns
 them off. Building needs only `cargo`; the crate has no dependencies.
 
 ```sh
@@ -181,8 +185,9 @@ after 10 s, and a receiver aborts after 250 ms of unexpected silence.
 
 G.994.1 and the lineprobe are not modelled. Neither are TEQ filters and
 echo cancellers: the bench line has no inter-symbol interference or echo.
-Profile 8b takes about a minute and a half, mostly sending the 5.6 KB R-PMD at two
-octets a symbol. 12a and 17a take several minutes. `--upbo A B` sets the
+Profile 8b takes about a minute and a half in Python, mostly sending the
+5.6 KB R-PMD at two octets a symbol, and under 6 s with the native kernels.
+12a and 17a take several minutes in Python, and about 7 s native. `--upbo A B` sets the
 reference PSD for upstream power back-off.
 
 ```sh

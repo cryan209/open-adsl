@@ -162,6 +162,7 @@ class StreamLine(base.Line):
         self.samples = array("d")
         self.origin = 0
         self._cache = {}
+        self._medley_key = None
         self._append([0.0] * delay)
 
     @property
@@ -171,16 +172,26 @@ class StreamLine(base.Line):
     def _append(self, clean):
         n = len(clean)
         o = self.rng.randrange(NOISE_POOL - n)
-        self.samples.extend(map(add, clean, self.pool[o:o + n]))
+        lib = dmt.native()
+        if lib is None:
+            self.samples.extend(map(add, clean, self.pool[o:o + n]))
+            return
+        if not isinstance(clean, array):
+            clean = array("d", clean)
+        out = array("d", bytes(8 * n))
+        lib.oa_add(n, dmt.address(clean), dmt.address(self.pool) + 8 * o, dmt.address(out))
+        self.samples.extend(out)
 
     def _synth(self, bins):
         return array("d", dmt.synthesize({k: z * self.gain.get(k, 0.0) for k, z in bins.items()},
                                          self.scale, self.profile.size))
 
     def symbol(self, bins, key=None):
+        """One symbol with cyclic prefix; `bins` may be a function giving them,
+        called only when `key` is not cached."""
         x = self._cache.get(key) if key is not None else None
         if x is None:
-            body = self._synth(bins)
+            body = self._synth(bins() if callable(bins) else bins)
             x = body[-self.profile.prefix:] + body
             if key is not None:
                 self._cache[key] = x
@@ -188,6 +199,31 @@ class StreamLine(base.Line):
 
     def quiet(self, count):
         self._append([0.0] * count)
+
+    def medley(self, octets, symbol, tones, amp):
+        """O/R-P-MEDLEY symbol `symbol` of the phase: `octets` on `tones` at
+        transmit amplitudes `amp` (vdsl2_soc.medley, free-running scrambler)."""
+        p = self.profile
+        half = p.size // 2
+        lib = dmt.native()
+        if lib is None:
+            bins = soc.medley(octets, soc.rotations(symbol, tones, half))
+            self.symbol({k: z * amp[k] for k, z in bins.items()})
+            return
+        if self._medley_key is None or self._medley_key[0] is not tones \
+                or self._medley_key[1] is not amp:
+            self._medley_key = (tones, amp, array("I", tones), array("d", (amp[k] for k in tones)),
+                                array("d", (self.gain.get(k, 0.0) for k in tones)))
+        _, _, karr, aarr, garr = self._medley_key
+        rev, tw = dmt.native_plan(p.size)
+        out = array("d", bytes(8 * p.symbol))
+        start = symbol * (2 * half + 4) % soc.SCRAMBLER_PERIOD
+        a = dmt.address
+        lib.oa_medley_symbol(p.size, p.prefix, len(karr), a(karr),
+                             int.from_bytes(bytes(octets), "little"), len(octets),
+                             a(_PRBS), len(_PRBS), start, a(aarr), a(garr), self.scale,
+                             a(rev), a(tw), dmt.native_fused(), a(out))
+        self._append(out)
 
     def periodic(self, bins, index, key):
         """Symbol-length slice `index` of a periodic signal (12.3.6.1)."""
@@ -366,6 +402,7 @@ class Endpoint:
         self.watch_silence = False    # Whether far silence now would be unscheduled.
         self.silent = 0
         self.monitor = None
+        self._last_z = self._eq_cache = self._w_cache = None
         self._script = self.script()
         self._tx = self.transmit()
         self._rx = self.receive()
@@ -389,6 +426,9 @@ class Endpoint:
             item, kind = ("quiet", state, p.symbol, 1), "quiet"
         if kind == "symbol":
             self.line_out.symbol(item[2], item[3])
+            samples, symbols = p.symbol, 1
+        elif kind == "medley":
+            self.line_out.medley(*item[2])
             samples, symbols = p.symbol, 1
         elif kind == "periodic":
             self.line_out.periodic(item[2], item[3], item[4])
@@ -498,7 +538,8 @@ class Endpoint:
     def discovery_symbol(self, phase, state):
         """One O/R-P-CHANNEL DISCOVERY symbol carrying the next SOC octet."""
         octet = self.soc(phase).take(1)
-        bins = {k: z * self._amp[k] for k, z in soc.medley(octet, self._reset_tx).items()}
+        amp, reset = self._amp, self._reset_tx
+        bins = lambda: {k: z * amp[k] for k, z in soc.medley(octet, reset).items()}
         return ("symbol", state, bins, ("cd", octet[0]))
 
     def synchro(self, state, tones, amp, reset, tag):
@@ -531,7 +572,8 @@ class Endpoint:
 
     def training_symbol(self, octet, state, tag):
         """One octet on the MEDLEY set in the Table 12-43 to 12-46 mapping."""
-        bins = {k: z * self._amp[k] for k, z in soc.medley(octet, self._reset_tx).items()}
+        amp, reset = self._amp, self._reset_tx
+        bins = lambda: {k: z * amp[k] for k, z in soc.medley(octet, reset).items()}
         return ("symbol", state, bins, (tag, octet[0]))
 
     def training2_symbol(self, state):
@@ -568,9 +610,7 @@ class Endpoint:
         i = 0
         while not until():
             self.react()
-            rotation = soc.rotations(i, self.tx_tones, self.half)
-            bins = soc.medley(self.soc("ca").take(count), rotation)
-            yield ("symbol", state, {k: z * amp[k] for k, z in bins.items()}, None)
+            yield ("medley", state, (self.soc("ca").take(count), i, self.tx_tones, amp), None)
             i += 1
 
     def synchro6(self, state):
@@ -671,12 +711,59 @@ class Endpoint:
         p = self.profile
         samples = yield (self.pos, p.symbol)
         self.pos += p.symbol
-        c = dmt.spectrum(samples[p.window:p.window + p.size])
-        inverse = self.inverse
-        z = {k: c[k] * inverse[k] for k in (tones or self.rx_tones)}
+        tones = tones or self.rx_tones
+        lib = dmt.native()
+        if lib is None:
+            c = dmt.spectrum(samples[p.window:p.window + p.size])
+            inverse = self.inverse
+            z = {k: c[k] * inverse[k] for k in tones}
+            power = sum(abs(v) ** 2 for v in z.values()) / len(z) if self.watch_silence else 0
+        else:
+            karr, inv = self._equalizer_arrays(tones)
+            rev, tw = dmt.native_plan(p.size)
+            window = samples[p.window:p.window + p.size]
+            out = array("d", bytes(16 * len(karr)))
+            a = dmt.address
+            power = lib.oa_equalize(p.size, a(window), len(karr), a(karr), a(inv), a(rev), a(tw),
+                                    dmt.native_fused(), a(out))
+            z = dict(zip(tones, map(complex, out[0::2], out[1::2])))
+            self._last_z = (z, out, karr)
         if self.watch_silence:
-            self.check_silence(sum(abs(v) ** 2 for v in z.values()) / len(z))
+            self.check_silence(power)
         return z
+
+    def _equalizer_arrays(self, tones):
+        """Subcarriers and interleaved equalizer for the native kernels, kept
+        while the equalizer and the subcarrier set stay the same objects."""
+        cached = self._eq_cache
+        if cached is None or cached[0] is not self.inverse or cached[1] is not tones:
+            inv = array("d")
+            for k in tones:
+                v = self.inverse[k]
+                inv.extend((v.real, v.imag))
+            cached = self._eq_cache = (self.inverse, tones, array("I", tones), inv)
+        return cached[2], cached[3]
+
+    def read_octets(self, z, tones, start, count, rotation=None):
+        """vdsl2_soc.read_medley's octets for equalized symbol `z` on `tones`,
+        scrambler from bit `start` (0: reset mode)."""
+        lib = dmt.native()
+        last = self._last_z
+        if lib is None or last is None or last[0] is not z:
+            if rotation is None:
+                p = soc.SCRAMBLER_PERIOD
+                rotation = {k: soc._TURN[soc._PRBS[(start + 2 * k) % p],
+                                         soc._PRBS[(start + 2 * k + 1) % p]] for k in tones}
+            return soc.read_medley(z, rotation, self.weight, count)[0]
+        _, zbuf, karr = last
+        cached = self._w_cache
+        if cached is None or cached[0] is not self.weight or cached[1] is not tones:
+            cached = self._w_cache = (self.weight, tones,
+                                      array("d", (self.weight[k] for k in tones)))
+        a = dmt.address
+        word = lib.oa_read_medley(len(karr), a(zbuf), a(karr), a(cached[2]), a(_PRBS), len(_PRBS),
+                                  start, count, dmt.native_fused())
+        return word.to_bytes(count, "little")
 
     def check_silence(self, power):
         """Abort on SILENCE seconds of far symbols with no signal (12.3.1)."""
@@ -704,8 +791,7 @@ class Endpoint:
                 self.learnt(name)
                 yield from self.far_synchro(z, tones, reset, name)
                 return
-            octet, _ = soc.read_medley(z, reset, self.weight, 1)
-            channel.push(octet)
+            channel.push(self.read_octets(z, tones, 0, 1, reset))
             self.react()
 
     def far_periodic(self):
@@ -749,9 +835,11 @@ class Endpoint:
             z = yield from self._symbol()
             if self.expecting_synchro6() and soc.synchro_score(z, reset, self.weight) > 0.5:
                 break
-            rotation = soc.rotations(j, tones, self.half)
-            octets, sent = soc.read_medley(z, rotation, self.weight, count)
+            start = j * (2 * self.half + 4) % soc.SCRAMBLER_PERIOD
+            rotation = soc.rotations(j, tones, self.half) if j < SNR_SYMBOLS else None
+            octets = self.read_octets(z, tones, start, count, rotation)
             if j < SNR_SYMBOLS:
+                sent = soc.medley(octets, rotation)
                 for k, v in z.items():
                     errors[k] += abs(v - sent[k]) ** 2
                 if j + 1 == SNR_SYMBOLS:
@@ -840,7 +928,7 @@ class Endpoint:
                 self.learnt("synchro5")
                 yield from self.far_synchro(z, self.rx_tones, reset, "synchro5")
                 return
-            octet, _ = soc.read_medley(z, reset, self.weight, 1)
+            octet = self.read_octets(z, self.rx_tones, 0, 1, reset)
             seen = len(channel.received)
             channel.push(octet)
             if on_frame:
@@ -936,6 +1024,7 @@ def sync_points(table, tones, half, frame=3):
             if table[k - 1].gain}
 
 
+_PRBS = array("B", soc._PRBS)    # The quadrant scrambler's bits, for native kernels.
 R_TRAINING1 = bytes([0xBD])      # Table 12-45: 01, 11, 11, 10 on 10n+1, 3, 5, 7.
 
 

@@ -68,7 +68,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 2
+NATIVE_VERSION = 3
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -94,6 +94,14 @@ def native():
                 lib.oa_fft.argtypes = [n, p, i, p, p, i, p]
                 for f in (lib.oa_spectrum, lib.oa_synthesize):
                     f.argtypes = [n, p, ctypes.c_double, p, p, i, p]
+                # vdsl2_init.py: the line and the G.993.2 SOC symbols.
+                lib.oa_add.argtypes = [n, p, p, p]
+                lib.oa_medley_symbol.argtypes = [n, n, n, p, ctypes.c_uint32, n, p, n, n, p, p,
+                                                 ctypes.c_double, p, p, i, p]
+                lib.oa_equalize.argtypes = [n, p, n, p, p, p, p, i, p]
+                lib.oa_equalize.restype = ctypes.c_double
+                lib.oa_read_medley.argtypes = [n, p, p, p, p, n, n, n, i]
+                lib.oa_read_medley.restype = ctypes.c_uint32
                 _native = _calibrate(lib)
     return _native or None
 
@@ -113,6 +121,21 @@ def _calibrate(lib):
             _fused = fused
             return lib
     return False
+
+
+def native_fused():
+    """The complex-product rounding flag the native kernels must be given."""
+    return _fused
+
+
+def native_plan(size):
+    """The bit-reversal and twiddle buffers native kernels take for `size`."""
+    return _native_plan(size)
+
+
+def address(buf):
+    """An array's buffer address, for native kernels."""
+    return buf.buffer_info()[0]
 
 
 def use_native(enabled):
