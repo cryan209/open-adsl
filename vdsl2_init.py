@@ -59,7 +59,18 @@ R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD (vdsl2_messages) settle each
 direction's bits, gains, tone ordering, trellis use and single-latency
 framing (vdsl2_pmstc.choose); O-P-SYNCHRO 6 acknowledges R-PMD and
 R-P-SYNCHRO 6 answers within 64 symbols. SHOWTIME carries packets in the
-64/65-octet PTM-TC over the PMS-TC each receiver configured.
+64/65-octet PTM-TC over the PMS-TC each receiver configured, in
+superframes of 256 data symbols and a sync symbol (10.2, 10.5: all-ones
+sync frame on the MEDLEY set, reset scrambler, no on-line
+reconfiguration). Zero-bit MEDLEY subcarriers stay at unity gain and carry
+the 23-bit PRBS of 10.3.3.1 as monitored subcarriers; the VTU-R names one
+showtime pilot tone in R-PMD, its best downstream subcarrier, which the
+VTU-O sends as 00 on every data symbol. Receivers check sync symbols,
+monitored subcarriers and pilot phase.
+
+Each phase aborts after 10 s (12.3.1), and a receiver aborts after 250 ms
+of silence where far signal is due. Config.phase_timeout, mute_after and
+timing_error inject faults.
 
 Not modelled: the G.994.1 handshake (profile, band plan, IDFT sizes and
 cyclic extension are given), the optional lineprobe stage, TEQ filters and
@@ -67,14 +78,16 @@ echo cancellers (the bench line applies the loop per symbol, so there is
 no inter-symbol interference, and the directions travel on separate lines,
 so there is no echo: TEQ stages run with 64 symbols and EC stages with
 none; out-of-MEDLEY TEQ subcarriers are sent but the line carries only its
-direction's band plan), tssi spectrum shaping, windowing, showtime pilot tones and sync
-symbols, the 10 s phase time-outs, and PSD masks beyond a flat bench mask
+direction's band plan), tssi spectrum shaping, windowing, on-line
+reconfiguration (Syncflag), loop timing on the pilot (the bench clocks do
+not drift), and PSD masks beyond a flat bench mask
 3.5 dB above the flat transmit PSD (vdsl2_link's, the profile's maximum
 aggregate power spread evenly). Receivers turn received levels into dBm/Hz
 with the line's digital scale, standing in for a calibrated front end.
 """
 from array import array
 from dataclasses import dataclass, field
+import cmath
 import math
 from operator import add
 
@@ -112,7 +125,21 @@ PERIODIC_SNR = 128               # PERIODIC 1 blocks averaged for SNR.
 SNR_SYMBOLS = 128                # MEDLEY symbols averaged for the SNR estimate.
 USABLE_DB = 20.0                 # Per-symbol SNR for a subcarrier to count in kl0.
 NOISE_POOL = 1 << 20
+SILENCE = 0.25                   # Seconds of unscheduled silence that abort (12.3.1).
 TX = {"O": "down", "R": "up"}
+PHASES = (("channel discovery", ("QUIET1", "CHANNEL-DISCOVERY", "SYNCHRO1", "PERIODIC1",
+                                 "SYNCHRO2", "SYNCHRO3")),
+          ("training", ("QUIET2", "TRAINING", "SYNCHRO4", "PILOT", "TEQ", "ECT", "QUIET3",
+                        "PERIODIC2", "SYNCHRO5")),
+          ("channel analysis and exchange", ("MEDLEY", "SYNCHRO6")))
+
+
+def phase_of(state):
+    """The initialization phase a transmit state belongs to, or None (SHOWTIME)."""
+    for phase, marks in PHASES:
+        if any(m in state for m in marks):
+            return phase
+    return None
 RX = {"O": "up", "R": "down"}
 
 
@@ -200,6 +227,8 @@ class Config:
     periodic: int = 256           # PERIODIC 2 requested, symbols (multiple of 64).
     train_min: int = 128          # VTU-R: TMIN-R-P-Train, symbols (multiple of 64).
     timing_error: int = 0         # VTU-R fault: samples its upstream lands late after SYNCHRO 3.
+    phase_timeout: float = 10.0   # Seconds allowed per initialization phase (12.3.1).
+    mute_after: int = None        # Fault: transmit nothing from this symbol on.
     packets: list = field(default_factory=list)
 
 
@@ -211,16 +240,24 @@ class Choice:
     trellis: bool
     path: object                  # vdsl2_pmstc.Path, or None when not feasible.
     snrm: float
+    pilots: tuple = ()            # Showtime pilot tones (downstream only).
 
     @property
     def status(self):
         return msg.SUCCESS if self.path else msg.NOT_FEASIBLE
 
 
-def choose(snr_db, medley, profile, margin_db, coded, depth, direction):
+def choose(snr_db, medley, profile, margin_db, coded, depth, direction, pilots=()):
     """Bench receiver policy: bits at the target margin, unity gains, zero-bit
-    tones first in the ordering, then the loaded tones by index."""
-    table = base.bit_table(snr_db, set(medley), profile.tones, margin_db=margin_db, coded=coded)
+    tones first in the ordering, then the loaded tones by index. Zero-bit
+    MEDLEY subcarriers keep unity gain (monitored subcarriers, 10.3.3.1), and
+    so do the pilot tones, which carry no bits."""
+    pilots = tuple(pilots)
+    loadable = set(medley) - set(pilots)
+    table = base.bit_table(snr_db, loadable, profile.tones, margin_db=margin_db, coded=coded)
+    medley_set = set(medley)
+    table = tuple(e if e.bits or k not in medley_set else bitloading.Entry(0, bitloading.UNITY)
+                  for k, e in enumerate(table, 1))
     loaded = [k for k in medley if table[k - 1].bits]
     order = tuple([k for k in medley if not table[k - 1].bits] + loaded)
     gap = bitloading.GAP_DB - (bitloading.TRELLIS_GAIN_DB if coded else 0.0)
@@ -232,7 +269,7 @@ def choose(snr_db, medley, profile, margin_db, coded, depth, direction):
         path = vdsl2_pmstc.choose(l, profile, direction=direction, d=depth)
     except ValueError:
         path = None
-    return Choice(table, order, coded, path, snrm)
+    return Choice(table, order, coded, path, snrm, pilots)
 
 
 def table_from(pmd, medley, profile):
@@ -324,6 +361,11 @@ class Endpoint:
         self.report = self.ptm = None
         self.script_done = False
         self.ta_gap = 0               # Samples the VTU-R delays its symbols after SYNCHRO 3.
+        self.phase = self.phase_start = None
+        self.phase_limit = round(config.phase_timeout * profile.symbol_rate)
+        self.watch_silence = False    # Whether far silence now would be unscheduled.
+        self.silent = 0
+        self.monitor = None
         self._script = self.script()
         self._tx = self.transmit()
         self._rx = self.receive()
@@ -336,6 +378,15 @@ class Endpoint:
         if not self.states or self.states[-1][0] != state:
             self.states.append((state, self.tx_count, self.tx_time))
         p = self.profile
+        phase = phase_of(state)
+        if phase != self.phase:
+            self.phase, self.phase_start = phase, self.tx_count
+        elif phase and self.tx_count - self.phase_start >= self.phase_limit:
+            raise InitError(f"VTU-{self.side}: {phase} phase timed out after "
+                            f"{self.config.phase_timeout:g} s")
+        mute = self.config.mute_after
+        if mute is not None and self.tx_count >= mute and kind != "quiet":
+            item, kind = ("quiet", state, p.symbol, 1), "quiet"
         if kind == "symbol":
             self.line_out.symbol(item[2], item[3])
             samples, symbols = p.symbol, 1
@@ -540,9 +591,16 @@ class Endpoint:
         framer = vdsl2_pmstc.Transmitter(framing, self.profile,
                                          {0: lambda n: ptm_tc.to_bearer(ptm_tx.take(n))})
         mapper = trellis.encode_bits if pmd.trellis else gdmt_data.map_bits
+        pilots = set(getattr(pmd, "pilots", ()))     # R-PMD: the VTU-R's pilot tones.
+        prbs = ShowtimePrbs()
+        sync = {k: z * amp[k] for k, z in sync_points(table, self.tx_tones, self.half).items()
+                if k not in pilots}
         while True:
-            points = mapper(framer.symbol(), table, order)
-            yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
+            for _ in range(SUPERFRAME):
+                points = mapper(framer.symbol(), table, order)
+                points.update(fill_points(prbs, table, order, pilots))
+                yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
+            yield ("symbol", state, sync, ("sync", 3))
 
     # Receiver ------------------------------------------------------------------------
     def onset(self):
@@ -591,6 +649,7 @@ class Endpoint:
             if best is None or score > best[0]:
                 best = (score, c, q, lag)
         _, c, q, lag = best
+        self.watch_silence = True
         boundary = round(-math.atan2(lag.imag, lag.real) * n / (2 * math.pi)) % n
         d = (cp - boundary) % n            # Window start within the cyclic extension.
         if d > cp:
@@ -614,7 +673,16 @@ class Endpoint:
         self.pos += p.symbol
         c = dmt.spectrum(samples[p.window:p.window + p.size])
         inverse = self.inverse
-        return {k: c[k] * inverse[k] for k in (tones or self.rx_tones)}
+        z = {k: c[k] * inverse[k] for k in (tones or self.rx_tones)}
+        if self.watch_silence:
+            self.check_silence(sum(abs(v) ** 2 for v in z.values()) / len(z))
+        return z
+
+    def check_silence(self, power):
+        """Abort on SILENCE seconds of far symbols with no signal (12.3.1)."""
+        self.silent = self.silent + 1 if power < 0.05 else 0
+        if self.silent >= SILENCE * self.profile.symbol_rate:
+            raise InitError(f"VTU-{self.side}: {SILENCE * 1000:g} ms of unscheduled silence")
 
     def far_synchro(self, first, tones, reset, name):
         """Check SYNCHRO symbols 2-15 after `first` was detected."""
@@ -720,12 +788,14 @@ class Endpoint:
 
     def far_training_onset(self):
         """The first far symbol with signal on our MEDLEY set (after a quiet)."""
+        self.watch_silence = False            # R-P-QUIET 2 is scheduled.
         while True:
             start = self.pos
             z = yield from self._symbol()
             power = sum(abs(v) ** 2 for v in z.values()) / len(z)
             if power > 0.5:
                 self.pos = start
+                self.watch_silence = True
                 return
 
     def await_synchro(self, name, expecting=lambda: True):
@@ -792,9 +862,78 @@ class Endpoint:
         self.report, self.ptm = deframer.report, ptm_rx.report
         order = trellis.G993Order(choice.order)
         decode = trellis.decode_bits if choice.trellis else gdmt_data.unmap_bits
+        table, pilots = choice.table, set(choice.pilots)
+        prbs = ShowtimePrbs()
+        sync_tones = [k for k in self.rx_tones if table[k - 1].gain and k not in pilots]
+        reset = soc.rotations(0, sync_tones, self.half, reset=True)
+        weight = {k: self.weight[k] for k in sync_tones}
+        stats = self.monitor = {"sync": 0, "sync_errors": 0, "monitored": 0,
+                                "monitor_errors": 0, "pilot_phase": 0.0}
         while True:
+            for _ in range(SUPERFRAME):
+                z = yield from self._symbol()
+                deframer.symbol(decode(z, table, order))
+                for k, e in fill_points(prbs, table, order, pilots).items():
+                    if k in pilots:
+                        phase = abs(cmath.phase(z[k] / e))
+                        stats["pilot_phase"] = max(stats["pilot_phase"], phase)
+                    else:
+                        stats["monitored"] += 1
+                        stats["monitor_errors"] += ((z[k].real * e.real < 0)
+                                                    or (z[k].imag * e.imag < 0))
             z = yield from self._symbol()
-            deframer.symbol(decode(z, choice.table, order))
+            unit = {k: z[k] * 512 / table[k - 1].gain for k in sync_tones}
+            stats["sync"] += 1
+            stats["sync_errors"] += soc.synchro_score(unit, reset, weight) < 0.5
+
+
+SUPERFRAME = 256                 # Data symbols before each sync symbol (10.2).
+
+
+class ShowtimePrbs:
+    """10.3.3.1: dn = dn-18 xor dn-23 from d1..d23 = 1, reset at the start of
+    SHOWTIME; two bits (v0 first) for each monitored subcarrier and pilot tone
+    of a data symbol, in tone order."""
+
+    def __init__(self):
+        self.reg = [1] * 23           # d(n-1) first.
+        self.pending = 23             # d1..d23 come out before the recursion.
+
+    def bit(self):
+        if self.pending:
+            self.pending -= 1
+            return 1
+        d = self.reg[17] ^ self.reg[22]
+        self.reg.insert(0, d)
+        self.reg.pop()
+        return d
+
+    def take(self, count):
+        return [self.bit() for _ in range(count)]
+
+
+def filler_tones(table, order):
+    """Subcarriers that carry PRBS bits instead of data: zero bits, nonzero
+    gain (monitored subcarriers and pilot tones), in tone order."""
+    return [k for k in order if not table[k - 1].bits and table[k - 1].gain]
+
+
+def fill_points(prbs, table, order, pilots):
+    """4-QAM points for the filler subcarriers of one data symbol; pilot tones
+    overwritten with 00."""
+    out = {}
+    for k in filler_tones(table, order):
+        v0, v1 = prbs.take(2)
+        out[k] = gdmt_data.modulate(0 if k in pilots else v1 << 1 | v0, 2) * table[k - 1].gain / 512
+    return out
+
+
+def sync_points(table, tones, half, frame=3):
+    """A sync symbol (10.5.1): the sync frame's bit pair on every MEDLEY
+    subcarrier under the reset scrambler, scaled by gi; no pilot tones."""
+    reset = soc.rotations(0, tones, half, reset=True)
+    return {k: soc.point(frame) * reset[k] * table[k - 1].gain / 512 for k in tones
+            if table[k - 1].gain}
 
 
 R_TRAINING1 = bytes([0xBD])      # Table 12-45: 01, 11, 11, 10 on 10n+1, 3, 5, 7.
@@ -1070,12 +1209,14 @@ class Remote(Endpoint):
         choice = yield from self.await_choice()
         self.send(self.pms(msg.RPms, choice), "ca")
         yield from self.await_message(msg.O_PMD, "ca")
-        self.send(self.pmd(msg.RPmd, choice), "ca")
+        self.send(self.pmd(msg.RPmd, choice, pilots=choice.pilots), "ca")
 
     def make_choice(self):
         c = self.config
+        # One showtime pilot tone: the downstream MEDLEY subcarrier with the best SNR.
+        pilot = max(self.rx_tones, key=lambda k: self.snr[k])
         return choose(self.snr, self.rx_tones, self.profile, self.target_db, c.trellis, c.depth,
-                      "down")
+                      "down", pilots=(pilot,))
 
     def expecting_synchro6(self):
         return self.script_done and not self.soc("ca").out
@@ -1174,9 +1315,10 @@ class Result:
 
 def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay=3000,
                reverse_delay=None, central=None, remote=None, seed=1, showtime_symbols=200,
-               limit=40000):
+               superframes=0, limit=40000):
     """Run both VTUs until each has decoded `showtime_symbols` codewords of
-    far SHOWTIME (or delivered all far packets), or `limit` symbols pass."""
+    far SHOWTIME (or delivered all far packets) and `superframes` sync
+    symbols, or `limit` symbols pass."""
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
     down = StreamLine("down", loop, delay, noise_psd, seed, profile)
     up = StreamLine("up", loop, delay if reverse_delay is None else reverse_delay, noise_psd,
@@ -1184,8 +1326,8 @@ def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay
     o = Central(central or Config(), profile, down, up)
     r = Remote(remote or Config(), profile, up, down)
     symbols = 0
-    while symbols < limit and not (_finished(o, r, showtime_symbols)
-                                   and _finished(r, o, showtime_symbols)):
+    while symbols < limit and not (_finished(o, r, showtime_symbols, superframes)
+                                   and _finished(r, o, showtime_symbols, superframes)):
         e = min((o, r), key=lambda x: x.tx_time)
         e.step()
         o.pump()
@@ -1194,12 +1336,14 @@ def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay
     return Result(o, r, symbols)
 
 
-def _finished(rx, tx, showtime_symbols):
+def _finished(rx, tx, showtime_symbols, superframes=0):
     if tx.state is None:
         return False
     if tx.state.endswith("SILENT"):
         return True
     if not tx.state.endswith("SHOWTIME") or rx.report is None:
+        return False
+    if rx.monitor["sync"] < superframes:
         return False
     if tx.config.packets:
         return len(rx.showtime_packets) >= len(tx.config.packets)

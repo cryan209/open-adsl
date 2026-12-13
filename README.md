@@ -162,7 +162,10 @@ go O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. All
 messages use their clause 12 field layouts (`vdsl2_messages.py`). Each
 receiver estimates SNR on MEDLEY and sends its bits, gains, tone ordering,
 trellis choice and framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start
-SHOWTIME, which carries PTM packets with those settings.
+SHOWTIME, which carries PTM packets with those settings in superframes of
+256 data symbols and a sync symbol. Zero-bit subcarriers carry the monitor
+PRBS, and the VTU-O sends the VTU-R's chosen pilot tone. Each phase aborts
+after 10 s, and a receiver aborts after 250 ms of unexpected silence.
 
 G.994.1 and the lineprobe are not modelled. Neither are TEQ filters and
 echo cancellers: the bench line has no inter-symbol interference or echo.

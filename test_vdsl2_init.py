@@ -3,6 +3,8 @@ import statistics
 import unittest
 
 import adsl2plus_link as base
+import bitloading
+import gdmt_data
 import trellis
 import vdsl2_init as init
 import vdsl2_link as link
@@ -27,7 +29,7 @@ class ShortLoop(unittest.TestCase):
         cls.up_packets = link.bench_packets(2, seed=2)
         cls.result = init.initialize(
             central=init.Config(margin_db=6.0, up_margin_db=8.0, packets=cls.down_packets),
-            remote=init.Config(trellis=False, depth=16, packets=cls.up_packets))
+            remote=init.Config(trellis=False, depth=16, packets=cls.up_packets), superframes=1)
         cls.o, cls.r = cls.result.central, cls.result.remote
 
     def test_state_sequences(self):
@@ -172,7 +174,10 @@ class ShortLoop(unittest.TestCase):
         self.assertEqual(len(acks), count - 1)
         # Table 12-65: 2 NSCds + 3 ceil(NSCds / 2) table octets.
         nsc = len(self.r.rx_tones)
-        self.assertEqual(len(r_pmd), 2 + 2 * nsc + 3 * (-(-nsc // 2)) + 1 + 1 + 2)
+        # Then the pilot tone descriptor: a count and 12 bits per tone in pairs.
+        pilots = len(self.r.choice.pilots)
+        self.assertEqual(len(r_pmd), 2 + 2 * nsc + 3 * (-(-nsc // 2)) + 1 + 3 * (-(-pilots // 2))
+                         + 1 + 2)
 
     def test_configuration_matches_both_ends(self):
         for rx, tx, pms, pmd in ((self.r, self.o, msg.R_PMS, msg.R_PMD),
@@ -201,6 +206,21 @@ class ShortLoop(unittest.TestCase):
             errors = [rx.snr[k] - (20 * math.log10(line.gain[k]) + msg.psd_at(tx.tx_psd, k) + 140.0)
                       for k in rx.choice.order if rx.choice.table[k - 1].bits]
             self.assertLess(abs(statistics.median(errors)), 1.0)
+
+    def test_sync_symbols_and_pilot(self):
+        # 10.2, 10.5: a sync symbol after every 256 data symbols; 10.4.5.1: the
+        # VTU-R's showtime pilot tone carries 00 on every data symbol.
+        for e in (self.o, self.r):
+            self.assertGreaterEqual(e.monitor["sync"], 1)
+            self.assertEqual(e.monitor["sync_errors"], 0)
+        pilots = self.r.choice.pilots
+        self.assertEqual(len(pilots), 1)
+        self.assertEqual(self.o.got[msg.R_PMD].pilots, pilots)
+        k = pilots[0]
+        self.assertEqual(self.r.choice.table[k - 1].bits, 0)
+        self.assertEqual(self.r.choice.table[k - 1].gain, bitloading.UNITY)
+        self.assertLess(self.r.monitor["pilot_phase"], 0.05)
+        self.assertEqual(self.o.choice.pilots, ())
 
     def test_showtime_packets(self):
         self.assertEqual(self.r.showtime_packets, self.down_packets)
@@ -233,6 +253,72 @@ class TimingFault(unittest.TestCase):
         self.assertEqual(self.o.bex(), (1, 1))
         self.assertEqual(self.r.bex(), (1, 1))
         self.assertIn(msg.O_MSG1, self.r.got)
+
+
+class Faults(unittest.TestCase):
+    def test_phase_timeout(self):
+        # 12.3.1: each phase has a 10 s time-out; here 0.5 s against 2012 symbols of
+        # O-P-QUIET 1 and O-IDLE.
+        with self.assertRaisesRegex(init.InitError, "VTU-O: channel discovery phase timed out"):
+            init.initialize(central=init.Config(phase_timeout=0.5))
+
+    def test_unscheduled_silence(self):
+        # 12.3.1: 250 ms of unscheduled silence aborts. The VTU-R falls silent in
+        # R-P-CHANNEL DISCOVERY 1, after the VTU-O has locked onto it.
+        with self.assertRaisesRegex(init.InitError, "VTU-O: 250 ms of unscheduled silence"):
+            init.initialize(remote=init.Config(mute_after=2400))
+
+    def test_phases(self):
+        self.assertEqual(init.phase_of("O-P-SYNCHRO3"), "channel discovery")
+        self.assertEqual(init.phase_of("R-P-QUIET2"), "training")
+        self.assertEqual(init.phase_of("O-P-PERIODIC2"), "training")
+        self.assertEqual(init.phase_of("R-P-SYNCHRO6"), "channel analysis and exchange")
+        self.assertIsNone(init.phase_of("O-SHOWTIME"))
+
+
+class ShowtimeSymbolTests(unittest.TestCase):
+    def test_prbs(self):
+        # 10.3.3.1: d1..d23 = 1, dn = dn-18 xor dn-23, d1 extracted first.
+        d = [None] + [1] * 23
+        for n in range(24, 400):
+            d.append(d[n - 18] ^ d[n - 23])
+        self.assertEqual(init.ShowtimePrbs().take(399), d[1:400])
+
+    def test_filler_and_pilot(self):
+        # Monitored subcarriers (bi = 0, gi > 0) take 2 PRBS bits each in tone order,
+        # v0 first; a pilot takes its 2 bits too but sends 00.
+        table = [bitloading.Entry()] * 20
+        table[4] = bitloading.Entry(0, 512)      # Subcarrier 5: monitored.
+        table[6] = bitloading.Entry(4, 512)      # 7: loaded.
+        table[8] = bitloading.Entry(0, 1024)     # 9: pilot, gain 2.
+        order = (9, 5, 7)
+        prbs, ref = init.ShowtimePrbs(), init.ShowtimePrbs()
+        points = init.fill_points(prbs, table, order, {9})
+        bits = ref.take(4)
+        self.assertEqual(set(points), {5, 9})
+        self.assertEqual(points[9], gdmt_data.modulate(0, 2) * 2)
+        self.assertEqual(points[5], gdmt_data.modulate(bits[3] << 1 | bits[2], 2))
+        self.assertEqual(prbs.take(8), ref.take(8))
+
+    def test_sync_symbol(self):
+        # 10.5.1: 11 on every MEDLEY subcarrier with gi > 0, reset scrambler, scaled by gi.
+        table = [bitloading.Entry(2, 512)] * 50
+        table[9] = bitloading.Entry(0, 0)
+        tones = range(5, 30)
+        points = init.sync_points(table, tones, 64)
+        reset = soc.rotations(0, tones, 64, reset=True)
+        self.assertNotIn(10, points)
+        self.assertEqual(points[7], soc.point(3) * reset[7])
+
+    def test_choice_with_pilot(self):
+        tones = base.tones_of("down", init.PROFILE)
+        snr = {k: (50.0 if k % 7 else 0.0) for k in tones}
+        choice = init.choose(snr, tones, init.PROFILE, 6.0, True, 8, "down", pilots=(100,))
+        self.assertEqual(choice.pilots, (100,))
+        self.assertEqual(choice.table[99], bitloading.Entry(0, bitloading.UNITY))
+        # Zero-bit MEDLEY subcarriers stay monitored at unity gain.
+        self.assertEqual(choice.table[7 * 20 - 1], bitloading.Entry(0, bitloading.UNITY))
+        self.assertEqual(choice.table[0], bitloading.Entry())       # Outside MEDLEY.
 
 
 class TrainingSignalTests(unittest.TestCase):
