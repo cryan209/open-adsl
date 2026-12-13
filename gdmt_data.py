@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from functools import lru_cache
 import math
 
+import dmt
 import rs
 
 FRAMES = 68                 # Data frames per superframe (7.4.1.1).
@@ -205,6 +206,9 @@ def crc8(data):
     Returns the sync-byte value: crc7 in the MSB down to crc0 in the LSB,
     where c0 is the D^7 coefficient (Figure 7-6).
     """
+    lib = dmt.native()
+    if lib is not None:
+        return _REVERSE[lib.oa_crc8(len(data), bytes(data))]
     register = 0
     for byte in data:
         for i in range(8):

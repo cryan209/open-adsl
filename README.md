@@ -26,9 +26,14 @@ Optional native kernels in Rust (`native/`) cover:
 - the FFT, synthesis and spectrum, about fourteen times faster
 - the VDSL2 bench's line noise, MEDLEY symbol synthesis, equalizer and
   SOC decisions
+- the trellis encoder and Viterbi decoder, Reed-Solomon encoding and
+  syndromes, and the CRC-8
+- the G.dmt bench's line noise (Python's `random.gauss`, same sequence) and
+  its clocked receive sampling
 
-A VDSL2 8b initialization drops from 86 s to under 6 s, and the test suite
-runs in about half the time. The kernels give results identical to the
+A VDSL2 8b initialization drops from 86 s to under 6 s, the slowest G.dmt
+fault scenarios from about a minute to 6–10 s, and the test suite from about
+four minutes to just over one. The kernels give results identical to the
 Python code, bit for bit. At load time `dmt.py` checks a test transform
 against its own and falls back to Python if they differ, or if the library
 has not been built. `OPEN_ADSL_NATIVE=0` turns

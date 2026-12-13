@@ -5,7 +5,10 @@ GF(256) uses the primitive polynomial x^8 + x^4 + x^3 + x^2 + 1, a data byte
 G(D) = Π_{i=0}^{R-1} (D + α^i). The first byte of a codeword is the highest
 order coefficient, so a codeword is m0..m(K-1) followed by c0..c(R-1).
 """
+import ctypes
 from functools import lru_cache
+
+import dmt
 
 PRIMITIVE = 0x11D
 
@@ -42,12 +45,22 @@ def generator(r):
     return tuple(g)
 
 
+@lru_cache(maxsize=None)
+def _generator_bytes(r):
+    return bytes(generator(r))
+
+
 def encode(message, r):
     """Return the R check bytes: C(D) = M(D)·D^R mod G(D) (7-16)."""
     if len(message) + r > 255:
         raise ValueError("codeword longer than 255 bytes")
     if r == 0:
         return b""
+    lib = dmt.native()
+    if lib is not None:
+        out = ctypes.create_string_buffer(r)
+        lib.oa_rs_encode(len(message), bytes(message), r, _generator_bytes(r), out)
+        return out.raw
     g = generator(r)
     remainder = [0] * r
     for byte in message:
@@ -72,12 +85,19 @@ def decode(codeword, r):
     if r == 0:
         return bytes(word), 0
     # Syndromes S_j = C(α^j), j = 0..R-1; position p from the end has degree p.
-    syndromes = []
-    for j in range(r):
-        s = 0
-        for byte in word:
-            s = mul(s, EXP[j]) ^ byte
-        syndromes.append(s)
+    lib = dmt.native()
+    if lib is not None:
+        out = ctypes.create_string_buffer(r)
+        if not lib.oa_rs_syndromes(n, bytes(word), r, out):
+            return bytes(word[:n - r]), 0
+        syndromes = list(out.raw)
+    else:
+        syndromes = []
+        for j in range(r):
+            s = 0
+            for byte in word:
+                s = mul(s, EXP[j]) ^ byte
+            syndromes.append(s)
     if not any(syndromes):
         return bytes(word[:n - r]), 0
 

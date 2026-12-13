@@ -12,6 +12,7 @@ import cmath
 import ctypes
 from functools import lru_cache
 import math
+import random
 import os
 import sys
 
@@ -68,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 3
+NATIVE_VERSION = 4
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -102,6 +103,17 @@ def native():
                 lib.oa_equalize.restype = ctypes.c_double
                 lib.oa_read_medley.argtypes = [n, p, p, p, p, n, n, n, i]
                 lib.oa_read_medley.restype = ctypes.c_uint32
+                # trellis.py, rs.py, gdmt_data.crc8 and the G.992 lines' noise.
+                lib.oa_trellis_decode.argtypes = [p, n, p, p, p, p, p]
+                lib.oa_trellis_decode.restype = n
+                lib.oa_trellis_encode.argtypes = [p, n, p, p, p, p, n, p]
+                lib.oa_rs_encode.argtypes = [n, p, n, p, p]
+                lib.oa_rs_syndromes.argtypes = [n, p, n, p]
+                lib.oa_crc8.argtypes = [n, p]
+                lib.oa_crc8.restype = ctypes.c_uint32
+                lib.oa_clocked_samples.argtypes = [n, n, n, ctypes.c_double, ctypes.c_double,
+                                                   ctypes.c_double, p, p, p, n, n, p, p]
+                lib.oa_gauss_add.argtypes = [n, p, ctypes.c_double, ctypes.c_double, p, p, p]
                 _native = _calibrate(lib)
     return _native or None
 
@@ -136,6 +148,41 @@ def native_plan(size):
 def address(buf):
     """An array's buffer address, for native kernels."""
     return buf.buffer_info()[0]
+
+
+def gauss_add(rng, samples, gain, sigma):
+    """[gain * x + rng.gauss(0, sigma) for x in samples], natively when the
+    library reproduces this Python's random.gauss (None otherwise)."""
+    lib = native()
+    if lib is None or type(rng) is not random.Random or not _gauss_matches(lib):
+        return None
+    version, state, pending = rng.getstate()
+    words = array("I", state)
+    nxt = array("d", (math.nan if pending is None else pending,))
+    x = samples if isinstance(samples, array) else array("d", samples)
+    out = array("d", bytes(8 * len(x)))
+    lib.oa_gauss_add(len(x), _addr(x), gain, sigma, _addr(words), _addr(nxt), _addr(out))
+    rng.setstate((version, tuple(words), None if math.isnan(nxt[0]) else nxt[0]))
+    return out
+
+
+_gauss_checked = {}
+
+
+def _gauss_matches(lib):
+    ok = _gauss_checked.get(id(lib))
+    if ok is None:
+        a, b = random.Random(7), random.Random(7)
+        x = [0.0] * 20001                       # Enough draws to catch ulp drift.
+        expect = [1.5 * v + a.gauss(0, 0.01) for v in x]
+        version, state, _ = b.getstate()
+        words, nxt = array("I", state), array("d", (math.nan,))
+        out = array("d", bytes(8 * len(x)))
+        xs = array("d", x)
+        lib.oa_gauss_add(len(x), _addr(xs), 1.5, 0.01, _addr(words), _addr(nxt), _addr(out))
+        ok = _gauss_checked[id(lib)] = list(out) == expect and tuple(words) == a.getstate()[1] \
+            and (None if math.isnan(nxt[0]) else nxt[0]) == a.getstate()[2]
+    return ok
 
 
 def use_native(enabled):

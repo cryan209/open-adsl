@@ -17,6 +17,9 @@
 
 use std::slice;
 
+mod adsl;
+pub use adsl::*;
+
 #[derive(Clone, Copy)]
 struct C {
     re: f64,
@@ -344,5 +347,5 @@ pub unsafe extern "C" fn oa_read_medley(ntones: usize, z: *const f64, tones: *co
 /// Library version, so dmt.py can refuse a stale build.
 #[no_mangle]
 pub extern "C" fn oa_version() -> u32 {
-    3
+    4
 }

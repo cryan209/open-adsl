@@ -1,4 +1,5 @@
 """Fractional sampling and receiver timing recovery for the PCM bench."""
+from array import array
 import cmath
 import math
 from functools import lru_cache
@@ -28,6 +29,12 @@ def _interpolation_weights(phase):
     return tuple(math.prod((x - j) / (i - j) for j in _TAPS if j != i) for i in _TAPS)
 
 
+@lru_cache(maxsize=None)
+def interpolation_table():
+    """_interpolation_weights for every phase, flat, for the native sampler."""
+    return array("d", (w for phase in range(_PHASES) for w in _interpolation_weights(phase)))
+
+
 class Waveform:
     """One DMT symbol at the transmitter, before the receiver's sampler."""
 
@@ -37,6 +44,26 @@ class Waveform:
         self.scale = scale
         self.clip_level = clip_level
         self._grid = None
+        self._grid_array = None
+
+    def grid(self):
+        """The oversampled transmit grid, padded for the interpolator."""
+        if self._grid is None:
+            bins = self.bins
+            if bins is None:
+                bins = {k: z for k, z in enumerate(spectrum(self.samples[-N:])[1:N // 2], 1)
+                        if abs(z) > 1e-12}
+            rows = [synthesize({k: z * rotation(k, i / _UPSAMPLE) for k, z in bins.items()},
+                               self.scale) for i in range(_UPSAMPLE)]
+            grid = [value for point in zip(*rows) for value in point]
+            self._grid = grid[-3:] + grid + grid[:4]
+        return self._grid
+
+    def grid_array(self):
+        """grid() as an array, for the native sampler."""
+        if self._grid_array is None:
+            self._grid_array = array("d", self.grid())
+        return self._grid_array
 
     def sample(self, offset):
         """Evaluate the waveform at a fractional offset from the prefix start."""
@@ -47,15 +74,7 @@ class Waveform:
         if phase == _PHASES:
             index = (index + 1) % (N * _UPSAMPLE)
             phase = 0
-        if self._grid is None:
-            bins = self.bins
-            if bins is None:
-                bins = {k: z for k, z in enumerate(spectrum(self.samples[-N:])[1:N // 2], 1)
-                        if abs(z) > 1e-12}
-            rows = [synthesize({k: z * rotation(k, i / _UPSAMPLE) for k, z in bins.items()},
-                               self.scale) for i in range(_UPSAMPLE)]
-            grid = [value for point in zip(*rows) for value in point]
-            self._grid = grid[-3:] + grid + grid[:4]
+        self.grid()
         value = sum(x * w for x, w in zip(self._grid[index:index + 8],
                                           _interpolation_weights(phase)))
         if self.clip_level is not None:

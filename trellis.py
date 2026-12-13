@@ -13,8 +13,11 @@ The encoder (Figure 7-14) has state (S3, S2, S1, S0), with u0 = S0 and
 These equations reproduce the Figure 7-16 trellis diagram (see the tests).
 The receiver is a Viterbi decoder over the same trellis.
 """
+from array import array
+import ctypes
 import math
 
+import dmt
 from gdmt_data import constellation, modulate, tone_order
 
 ZERO_FORCED = 2      # Final 4-D symbols that return the encoder to state 0.
@@ -126,6 +129,27 @@ def encode(frame, table):
 
 def encode_bits(stream, table, order=None):
     """Integer input for rate converters whose outputs need not be octet aligned."""
+    lib = dmt.native()
+    if lib is None:
+        return python_encode_bits(stream, table, order)
+    groups, x, y, gain, _, capacity = _plan(table, order)
+    if stream < 0 or stream.bit_length() > capacity:
+        raise ValueError("symbol exceeds coded bitmap capacity")
+    data = stream.to_bytes(capacity // 8 + 1, "little")
+    out = array("d", bytes(32 * len(groups)))
+    if lib.oa_trellis_encode(_constellations(), len(groups), dmt.address(x), dmt.address(y),
+                             dmt.address(gain), data, len(data), dmt.address(out)):
+        raise AssertionError("trellis did not return to state 0")
+    points = {}
+    for n, (xt, yt) in enumerate(groups):
+        if xt is not None:
+            points[xt] = complex(out[4 * n], out[4 * n + 1])
+        points[yt] = complex(out[4 * n + 2], out[4 * n + 3])
+    return points
+
+
+def python_encode_bits(stream, table, order=None):
+    """encode_bits in Python (the reference for the native kernel)."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     groups = pairs(bits, order)
     if stream < 0 or stream.bit_length() > data_bits(bits, order):
@@ -200,6 +224,66 @@ def _nearest(z, b):
     return result
 
 
+# --- Native kernels (native/src/adsl.rs) ---------------------------------------
+
+class _Constellations(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_void_p) for name in
+                ("points", "points_at", "scale", "limit", "grid", "grid_at")]
+
+
+_tables = None
+
+
+def _constellations():
+    """gdmt_data.constellation for every b as the flat tables the kernels read."""
+    global _tables
+    if _tables is None:
+        points, points_at, grid, grid_at = array("h"), array("I"), array("i"), array("I")
+        scale, limit = array("d", [1.0] * 16), array("i", [0] * 16)
+        for b in range(16):
+            points_at.append(len(points) // 2)
+            grid_at.append(len(grid))
+            if b < 2:
+                continue
+            labels, inverse, scale[b], limit[b] = constellation(b)
+            for label in range(1 << b):
+                points.extend(labels[label])
+            w = 2 * limit[b] + 1
+            cells = array("i", [-1]) * (w * w)
+            for (x, y), label in inverse.items():
+                cells[(y + limit[b]) * w + x + limit[b]] = label
+            grid.extend(cells)
+        keep = (points, points_at, scale, limit, grid, grid_at)
+        _tables = (_Constellations(*map(dmt.address, keep)), keep)
+    return ctypes.byref(_tables[0])
+
+
+_plans = {}
+
+
+def _plan(table, order):
+    """4-D symbols of a coded table as the kernels take them: tones, bits,
+    gains and decoder divisors. Kept for tables that cannot change (tuples)."""
+    key = (id(table), id(order))
+    hit = _plans.get(key)
+    if hit is not None and hit[0] is table and hit[1] is order:
+        return hit[2]
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    groups = pairs(bits, order)
+    gains = [(table[xt - 1].gain if xt else 0, table[yt - 1].gain) for xt, yt in groups]
+    plan = (groups,
+            array("B", (bits[xt] if xt else 0 for xt, _ in groups)),
+            array("B", (bits[yt] for _, yt in groups)),
+            array("d", (float(g) for pair in gains for g in pair)),
+            array("d", (g / 512 for pair in gains for g in pair)),
+            data_bits(bits, order))
+    if isinstance(table, tuple) and (order is None or isinstance(order, tuple)):
+        if len(_plans) > 256:
+            _plans.clear()
+        _plans[key] = (table, order, plan)
+    return plan
+
+
 def decode(points, table):
     """Viterbi decoding of equalized points back to the data frame bytes."""
     size = data_bits({i: e.bits for i, e in enumerate(table, 1)})
@@ -209,6 +293,23 @@ def decode(points, table):
 
 
 def decode_bits(points, table, order=None):
+    lib = dmt.native()
+    if lib is not None:
+        groups, x, y, _, div, _ = _plan(table, order)
+        z = array("d")
+        for xt, yt in groups:
+            v = points[xt] if xt else 0j
+            w = points[yt]
+            z.extend((v.real, v.imag, w.real, w.imag))
+        out = bytearray(4 * len(groups) + 1)
+        buf = (ctypes.c_char * len(out)).from_buffer(out)
+        lib.oa_trellis_decode(_constellations(), len(groups), dmt.address(x), dmt.address(y),
+                              dmt.address(z), dmt.address(div), buf)
+        return int.from_bytes(out, "little")
+    return python_decode_bits(points, table, order)
+
+
+def python_decode_bits(points, table, order=None):
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     groups = pairs(bits, order)
     metrics = [0.0] + [math.inf] * 15

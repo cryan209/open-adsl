@@ -7,8 +7,10 @@ blocks before the cyclic prefix, then prefixed 544-sample symbols aligned to
 the far transmitter's symbol boundary, which it recovers from the REVERB
 phase slope and the SEGUE1 reversal. Neither side reads the other's state.
 """
+from array import array
 import argparse
 import cmath
+import ctypes
 from collections import deque
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -20,6 +22,7 @@ import aal5
 import atm
 import bitloading
 import clock_recovery
+import dmt
 import echo_cancel
 import gdmt_data
 import maintenance
@@ -309,6 +312,12 @@ def r_byte(value, annex="A"):
 
 # --- Waveform path -----------------------------------------------------------
 
+class _ClockedSources(ctypes.Structure):
+    """native/src/adsl.rs Sources: the waveforms a clocked read samples."""
+    _fields_ = [("count", ctypes.c_size_t)] + [
+        (name, ctypes.c_void_p) for name in ("start", "length", "grid", "clip")]
+
+
 class Link:
     """One direction of the loop: integer delay, flat gain and white noise.
 
@@ -406,6 +415,11 @@ class Link:
     def read_clocked(self, count, phase, rate, *, fft_only=False):
         """Sample the receive block on the receiver's clock and advance wire time."""
         start, step, consumed = self.sampler.window(phase, rate, count)
+        window = self._read_clocked_native(start, step, count, fft_only)
+        if window is not None:
+            self._take(consumed)
+            self.sampler.advance(start, step, consumed, count)
+            return [0.0] * WINDOW + window + [0.0] * (CP - WINDOW) if fft_only else window
         waveforms = iter(self._waveforms)
         source = next(waveforms, None)
         window = []
@@ -435,6 +449,39 @@ class Link:
         self.sampler.advance(start, step, consumed, count)
         return [0.0] * WINDOW + window + [0.0] * (CP - WINDOW) if fft_only else window
 
+    def _read_clocked_native(self, start, step, count, fft_only):
+        """read_clocked's window from the native sampler (None: use Python)."""
+        lib = dmt.native()
+        if lib is None or self.tones:
+            return None
+        first, n = (WINDOW, N) if fft_only else (0, count)
+        sources = list(self._waveforms)
+        grids = [w.grid_array() for _, w in sources]
+        keep = (array("d", (float(t) for t, _ in sources)),
+                array("d", (float(len(w.samples)) for _, w in sources)),
+                array("Q", map(dmt.address, grids)),
+                array("d", (math.nan if w.clip_level is None else w.clip_level
+                            for _, w in sources)))
+        table = _ClockedSources(len(sources), *map(dmt.address, keep))
+        need = min(len(self.buf) - self.pos, math.floor(start + (first + n) * step) + 3)
+        buf = array("d", self.buf[self.pos:self.pos + max(need, 0)])
+        outages = array("d", (float(v) for pair in self.outages for v in pair))
+        raw = array("d", bytes(8 * n))
+        weights = clock_recovery.interpolation_table()
+        if lib.oa_clocked_samples(N, first, n, start, step, float(self.taken), ctypes.byref(table),
+                                  dmt.address(weights), dmt.address(buf) if buf else None,
+                                  len(buf), len(self.outages),
+                                  dmt.address(outages) if outages else None, dmt.address(raw)):
+            return None
+        g, sigma = self.gain, self.noise
+        if sigma:
+            out = dmt.gauss_add(self.rng, raw, g, sigma)
+            out = [x * g + self.rng.gauss(0, sigma) for x in raw] if out is None else out
+        else:
+            out = [x * g for x in raw]
+        agc = self.agc
+        return [agc * x for x in out]
+
     def skip_clocked(self, count, rate):
         start, step, consumed = self.sampler.window(0.0, rate, count)
         self._take(consumed)
@@ -448,7 +495,8 @@ class Link:
             if a < start + n and b > start:
                 samples = [0.0 if a <= start + i < b else x for i, x in enumerate(samples)]
         if sigma:
-            out = [g * x + gauss(0, sigma) for x in samples]
+            out = dmt.gauss_add(self.rng, samples, g, sigma)
+            out = [g * x + gauss(0, sigma) for x in samples] if out is None else out.tolist()
         else:
             out = [g * x for x in samples]
         if self.line_noise or self.impulses:
