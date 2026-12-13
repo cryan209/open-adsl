@@ -500,9 +500,369 @@ class RPmd(_Pmd):
         return cls(*tables, r.u(), r.var(), r.var(), pilots)
 
 
-MESSAGES = {m.code: m for m in (OMsg1, RMsg2, OTps, RTpsAck, OPms, RPms, OPmd, RPmd)}
-NAMES = {O_MSG1: "O-MSG 1", R_MSG2: "R-MSG 2", O_TPS: "O-TPS", R_TPS_ACK: "R-TPS-ACK",
+# --- Channel discovery (12.3.3.2) ---------------------------------------------------
+
+NO_CEILING = 0x1000             # MAXMASK fields: no PSD ceiling (12-28 #3, 12-35 #2).
+TA_UNSET = 0x7FFF               # O-SIGNATURE #15: the VTU-R chooses the timing advance.
+
+
+def _s16(value):
+    return value & 0xFFFF
+
+
+def _read_s16(r):
+    v = r.u(2)
+    return v - 0x10000 if v & 0x8000 else v
+
+
+def _psd(w, points):
+    """Table 12-23: (subcarrier, level in 0.1 dBm/Hz) breakpoints, coded
+    with an offset of -140 dBm/Hz."""
+    w.u(len(points))
+    for tone, tenths in points:
+        code = tenths + 1400
+        if not 0 <= tone < 4096 or not 0 <= code < 4096:
+            raise MessageError(f"PSD breakpoint ({tone}, {tenths / 10} dBm/Hz) out of range")
+        w.u(code << 12 | tone, 3)
+
+
+def _read_psd(r):
+    out = []
+    for _ in range(r.u()):
+        v = r.u(3)
+        out.append((v & 0xFFF, (v >> 12) - 1400))
+    return tuple(out)
+
+
+def psd_at(points, tone):
+    """dBm/Hz at a subcarrier by linear interpolation between breakpoints
+    (clamped beyond the first and last)."""
+    if not points:
+        raise ValueError("empty PSD descriptor")
+    if tone <= points[0][0]:
+        return points[0][1] / 10
+    for (k0, p0), (k1, p1) in zip(points, points[1:]):
+        if tone <= k1:
+            return (p0 + (p1 - p0) * (tone - k0) / (k1 - k0)) / 10 if k1 != k0 else p1 / 10
+    return points[-1][1] / 10
+
+
+def _tones(w, tones):
+    w.u(len(tones)).raw(_pairs12(tones))
+
+
+def _read_tones(r):
+    return tuple(_read_pairs12(r, r.u()))
+
+
+def _u16s(w, values):
+    w.u(len(values))
+    for v in values:
+        w.u(v, 2)
+
+
+def _read_u16s(r):
+    return tuple(r.u(2) for _ in range(r.u()))
+
+
+def _ceiling(dbm_hz):
+    """O-SIGNATURE #7 coding: LSB weight -0.1 dBm/Hz (None: no ceiling, 1000)."""
+    return NO_CEILING if dbm_hz is None else round(-10 * dbm_hz)
+
+
+def ceiling_dbm(code):
+    return None if code == NO_CEILING else -code / 10
+
+
+@dataclass(frozen=True)
+class OSignature:
+    """Table 12-21. PSDs as (subcarrier, 0.1 dBm/Hz) breakpoints; `upbo` as
+    the coded (a', b') per upstream band without US0 (a = 40 + a'/100,
+    b = b'/100; zeros: no UPBO)."""
+    supported_down: tuple = ()
+    supported_up: tuple = ()
+    psdmask_down: tuple = ()
+    psdmask_up: tuple = ()
+    cdpsd_down: tuple = ()
+    cdmaxmask_down: int = 0          # Coded, LSB -0.1 dBm/Hz.
+    maxnomatp_down: int = 145        # 0.1 dBm, two's complement.
+    upbo: tuple = ()
+    max_rate: int = 0                # bit/s, in 8 kbit/s units.
+    maxsnrm: int = 310
+    tarsnrm: int = 60
+    window: int = 0                  # beta_ds, samples.
+    prefix: int = 0                  # Cyclic prefix, samples.
+    timing_advance: int = TA_UNSET
+    txrefvn_down: tuple = ()
+    snrm_mode: int = 0
+    txrefvn_up: tuple = ()
+    upborefel: tuple = ()
+    g998_4: bytes = b""
+    g993_5_a: bytes = b""
+    aele: tuple = (10, 0, 0)         # (UPBOELMT %, AELE-MODE, RXTHRSHDS offset n).
+    annex_x: int = 0
+    g993_5_b: bytes = b""
+    code = O_SIGNATURE
+
+    def encode(self):
+        w = _Writer(self.code)
+        _bands(w, self.supported_down)
+        _bands(w, self.supported_up)
+        for points in (self.psdmask_down, self.psdmask_up, self.cdpsd_down):
+            _psd(w, points)
+        w.u(self.cdmaxmask_down, 2).u(_s16(self.maxnomatp_down), 2)
+        w.u(len(self.upbo)).raw(b"".join((b << 12 | a).to_bytes(3, "big") for a, b in self.upbo))
+        w.u(self.max_rate // 8000, 2).u(self.maxsnrm, 2).u(self.tarsnrm, 2)
+        w.u(self.window).u(self.prefix, 2).u(_s16(self.timing_advance), 2)
+        _psd(w, self.txrefvn_down)
+        w.u(self.snrm_mode)
+        _psd(w, self.txrefvn_up)
+        _u16s(w, self.upborefel)
+        w.var(self.g998_4).var(self.g993_5_a)
+        elmt, mode, n = self.aele
+        w.u(mode << 6 | elmt).u(n & 0xFF).u(self.annex_x)
+        return w.u(len(self.g993_5_b), 2).raw(self.g993_5_b).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        bands = _read_bands(r), _read_bands(r)
+        psds = _read_psd(r), _read_psd(r), _read_psd(r)
+        ceiling, atp = r.u(2), _read_s16(r)
+        upbo = []
+        for _ in range(r.u()):
+            v = r.u(3)
+            upbo.append((v & 0xFFF, v >> 12))
+        rate, maxsnrm, tarsnrm = 8000 * r.u(2), r.u(2), r.u(2)
+        window, prefix, ta = r.u(), r.u(2), r.u(2)
+        ta = ta if ta == TA_UNSET else (ta - 0x10000 if ta & 0x8000 else ta)
+        vn_down, mode, vn_up = _read_psd(r), r.u(), _read_psd(r)
+        refel = _read_u16s(r)
+        g998, g993a = r.var(), r.var()
+        a1, n = r.u(), r.u()
+        aele = (a1 & 0x0F, a1 >> 6, n - 256 if n & 0x80 else n)
+        annex_x = r.u()
+        return cls(*bands, *psds, ceiling, atp, tuple(upbo), rate, maxsnrm, tarsnrm, window, prefix,
+                   ta, vn_down, mode, vn_up, refel, g998, g993a, aele, annex_x, r.raw(r.u(2)))
+
+
+@dataclass(frozen=True)
+class RMsg1:
+    """Table 12-32."""
+    ele: int = 0                     # Electrical length estimate, 0.1 dB.
+    cdmaxmask_up: int = 0            # Coded as O-SIGNATURE #7.
+    cdpsd_up: tuple = ()
+    pilots: tuple = ()               # Initialization pilot tones (Table 12-33).
+    timing_advance: int = 0
+    pilot_settings: int = 0
+    window: int = 0
+    prefix: int = 0
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    upboxeel: tuple = ()             # ELE per downstream band, 0.1 dB.
+    code = R_MSG1
+
+    def encode(self):
+        w = _Writer(self.code).u(self.ele, 2).u(self.cdmaxmask_up, 2)
+        _psd(w, self.cdpsd_up)
+        _tones(w, self.pilots)
+        w.u(_s16(self.timing_advance), 2).u(self.pilot_settings).u(self.window).u(self.prefix, 2)
+        w.var(self.g998_4).var(self.g993_5)
+        _u16s(w, self.upboxeel)
+        return w.bytes()
+
+    @classmethod
+    def decode(cls, r):
+        ele, ceiling, psd, pilots = r.u(2), r.u(2), _read_psd(r), _read_tones(r)
+        ta, settings, window, prefix = _read_s16(r), r.u(), r.u(), r.u(2)
+        return cls(ele, ceiling, psd, pilots, ta, settings, window, prefix, r.var(), r.var(),
+                   _read_u16s(r))
+
+
+@dataclass(frozen=True)
+class OUpdate:
+    """Table 12-28."""
+    final_ele: int = 0
+    maxmask_up: int = NO_CEILING
+    highest_up: int = 0
+    lowest_up: int = 0
+    blackout_up: tuple = ()
+    ta_correction: int = 0
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    upboxfel: tuple = ()
+    code = O_UPDATE
+
+    def encode(self):
+        w = _Writer(self.code).u(self.final_ele, 2).u(self.maxmask_up, 2)
+        w.u(self.highest_up, 2).u(self.lowest_up, 2)
+        _bands(w, self.blackout_up)
+        w.u(_s16(self.ta_correction), 2).var(self.g998_4).var(self.g993_5)
+        _u16s(w, self.upboxfel)
+        return w.bytes()
+
+    @classmethod
+    def decode(cls, r):
+        head = r.u(2), r.u(2), r.u(2) & 0xFFF, r.u(2) & 0xFFF
+        return cls(*head, _read_bands(r), _read_s16(r), r.var(), r.var(), _read_u16s(r))
+
+
+@dataclass(frozen=True)
+class RUpdate:
+    """Table 12-35."""
+    maxmask_down: int = NO_CEILING
+    highest_down: int = 0
+    lowest_down: int = 0
+    blackout_down: tuple = ()
+    ce: int = 5                      # Suggested m of LCE = m N / 32.
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    code = R_UPDATE
+
+    def encode(self):
+        w = _Writer(self.code).u(self.maxmask_down, 2).u(self.highest_down, 2).u(self.lowest_down, 2)
+        _bands(w, self.blackout_down)
+        return w.u(self.ce).var(self.g998_4).var(self.g993_5).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        head = r.u(2), r.u(2) & 0xFFF, r.u(2) & 0xFFF
+        return cls(*head, _read_bands(r), r.u(), r.var(), r.var())
+
+
+def _duration(w, symbols, limit):
+    if symbols % 64 or not 0 <= symbols <= limit:
+        raise MessageError(f"duration {symbols} is not a multiple of 64 up to {limit}")
+    w.u(symbols // 64)
+
+
+@dataclass(frozen=True)
+class OPrm:
+    """Table 12-30. Training durations in symbols (multiples of 64);
+    `log_tssi` as (subcarrier, attenuation in 0.1 dB) breakpoints."""
+    mrefpsd_down: tuple = ()
+    medley_down: tuple = ()
+    ce: int = 5
+    prefix: int = 0
+    window: int = 0
+    idft: int = 4096                 # 2N, coded as log2.
+    ec: int = 0
+    teq_o: int = 0
+    teq_r: int = 0
+    periodic: int = 0
+    log_tssi: tuple = ()
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    code = O_PRM
+
+    def encode(self):
+        w = _Writer(self.code)
+        _psd(w, self.mrefpsd_down)
+        _bands(w, self.medley_down)
+        w.u(self.ce).u(self.prefix, 2).u(self.window).u(self.idft.bit_length() - 1)
+        _duration(w, self.ec, 1024)
+        _duration(w, self.teq_o, 16320)
+        _duration(w, self.teq_r, 16320)
+        _duration(w, self.periodic, 2048)
+        _tones_tssi(w, self.log_tssi)
+        return w.var(self.g998_4).var(self.g993_5).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        psd, medley = _read_psd(r), _read_bands(r)
+        ce, prefix, window, idft = r.u(), r.u(2), r.u(), 1 << r.u()
+        durations = [64 * r.u() for _ in range(4)]
+        return cls(psd, medley, ce, prefix, window, idft, *durations, _read_tssi(r),
+                   r.var(), r.var())
+
+
+@dataclass(frozen=True)
+class RPrm:
+    """Table 12-36."""
+    mrefpsd_up: tuple = ()
+    medley_up: tuple = ()
+    prefix: int = 0
+    window: int = 0
+    idft: int = 4096
+    ec: int = 0
+    teq_r: int = 0
+    teq_o: int = 0
+    periodic: int = 0
+    train_min: int = 0               # TMIN-R-P-Train.
+    log_tssi: tuple = ()
+    g998_4: bytes = b""
+    g993_5: bytes = b""
+    code = R_PRM
+
+    def encode(self):
+        w = _Writer(self.code)
+        _psd(w, self.mrefpsd_up)
+        _bands(w, self.medley_up)
+        w.u(self.prefix, 2).u(self.window).u(self.idft.bit_length() - 1)
+        _duration(w, self.ec, 1024)
+        _duration(w, self.teq_r, 16320)
+        _duration(w, self.teq_o, 16320)
+        _duration(w, self.periodic, 2048)
+        _duration(w, self.train_min, 255 * 64)
+        _tones_tssi(w, self.log_tssi)
+        return w.var(self.g998_4).var(self.g993_5).bytes()
+
+    @classmethod
+    def decode(cls, r):
+        psd, medley = _read_psd(r), _read_bands(r)
+        prefix, window, idft = r.u(2), r.u(), 1 << r.u()
+        durations = [64 * r.u() for _ in range(5)]
+        return cls(psd, medley, prefix, window, idft, *durations, _read_tssi(r), r.var(), r.var())
+
+
+def _tones_tssi(w, points):
+    """Table 12-31: subcarrier in bits 0-11, log_tssi in steps of -0.1 dB above."""
+    w.u(len(points))
+    for tone, tenths in points:
+        w.u(tenths << 12 | tone, 3)
+
+
+def _read_tssi(r):
+    out = []
+    for _ in range(r.u()):
+        v = r.u(3)
+        out.append((v & 0xFFF, v >> 12))
+    return tuple(out)
+
+
+@dataclass(frozen=True)
+class OAck:
+    """12.3.3.2.1.4: the message code alone."""
+    code = O_ACK
+
+    def encode(self):
+        return bytes([self.code])
+
+    @classmethod
+    def decode(cls, r):
+        return cls()
+
+
+MESSAGES = {m.code: m for m in (OSignature, RMsg1, OUpdate, RUpdate, OPrm, RPrm, OAck,
+                                OMsg1, RMsg2, OTps, RTpsAck, OPms, RPms, OPmd, RPmd)}
+NAMES = {O_SIGNATURE: "O-SIGNATURE", R_MSG1: "R-MSG 1", O_UPDATE: "O-UPDATE",
+         R_UPDATE: "R-UPDATE", O_PRM: "O-PRM", R_PRM: "R-PRM", O_ACK: "O-ACK",
+         O_MSG1: "O-MSG 1", R_MSG2: "R-MSG 2", O_TPS: "O-TPS", R_TPS_ACK: "R-TPS-ACK",
          O_PMS: "O-PMS", R_PMS: "R-PMS", O_PMD: "O-PMD", R_PMD: "R-PMD"}
+
+
+def bands_of(tones):
+    """Contiguous runs of subcarriers as (first, last)."""
+    runs = []
+    for k in sorted(tones):
+        if runs and runs[-1][1] == k - 1:
+            runs[-1][1] = k
+        else:
+            runs.append([k, k])
+    return tuple(tuple(r) for r in runs)
+
+
+def tones_in(bands):
+    return tuple(k for first, last in bands for k in range(first, last + 1))
 
 
 def decode(data, nsc=None):

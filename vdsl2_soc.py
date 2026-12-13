@@ -5,8 +5,12 @@ The SOC carries initialization messages in HDLC-like frames (12.2.1):
     7E | message index | segmentation index | payload (<= 1024) | FCS (2) | 7E
 
 with the G.997.1 FCS and octet transparency (clear_eoc.stuffed). Idle is
-a run of 7E flags (12.2.4). This module runs the repeat request (RQ) mode
-of 12.2.2.2, the one the channel analysis and exchange phase uses:
+a run of 7E flags (12.2.4). ArSoc runs the autonomous repetition (AR)
+mode of 12.2.2.1, which carries O-SIGNATURE and R-MSG 1 in channel
+discovery: the message, index 01, sent over and over with four flags
+between frames until the far end acknowledges it with a signal (O/R-P-
+SYNCHRO 1). Soc runs the repeat request (RQ) mode of 12.2.2.2, used from
+O/R-P-CHANNEL DISCOVERY 2 onwards:
 
 - A frame is sent once. Any valid frame from the far end other than
   O/R-REPEAT_REQUEST (payload 55) acknowledges the outstanding one, and
@@ -20,6 +24,8 @@ of 12.2.2.2, the one the channel analysis and exchange phase uses:
   segment number, from 1, in its low nibble (11 when unsegmented). Each
   segment but the last is acknowledged with O/R-ACK-SEG (payload 0F).
 
+O/R-P-CHANNEL DISCOVERY carries one SOC octet per symbol (Tables 12-37
+and 12-38) under the reset-mode scrambler, so idle symbols repeat exactly.
 O/R-P-MEDLEY carries one or two SOC octets per DMT symbol in 4-QAM on the
 MEDLEY subcarriers (Tables 12-66 to 12-69), each two-bit value (b1, b0)
 encoded as in 10.3.3.2: X = 1 - 2·b1, Y = 1 - 2·b0. The octet sent first
@@ -80,6 +86,58 @@ class _Deframer(clear_eoc.Receiver):
 
     def accept(self, body):
         self.frames.append(bytes(body))
+
+
+class ArSoc:
+    """One VTU's end of the SOC in AR mode (12.2.2.1): the message, index 01,
+    repeated with four idle flags between frames until acknowledged by
+    other means; received frames delivered once, FCS failures ignored."""
+
+    GAP = 4
+
+    def __init__(self, name="SOC"):
+        self.name = name
+        self.out = deque()
+        self.repeat = None            # Stuffed frames of the message being repeated.
+        self.repeats = 0              # Times the whole message has been sent.
+        self.messages = deque()
+        self.sent, self.received = [], []
+        self._rx = _Deframer()
+        self._parts = {}
+        self._delivered = False
+
+    def send(self, message):
+        parts = segments(message)
+        self.repeat = [frame(1, seg, payload) + bytes([FLAG] * self.GAP) for payload, seg in parts]
+        self.sent.extend((1, seg, payload[0]) for payload, seg in parts)
+
+    def acknowledged(self):
+        self.repeat = None
+
+    @property
+    def busy(self):
+        return self.repeat is not None
+
+    def take(self, count):
+        while len(self.out) < count and self.repeat:
+            for f in self.repeat:
+                self.out.extend(f)
+            self.repeats += 1
+        return bytes(self.out.popleft() if self.out else FLAG for _ in range(count))
+
+    def push(self, octets):
+        self._rx.push(octets)
+        frames, self._rx.frames = self._rx.frames, []
+        for body in frames:
+            if len(body) < 3 or self._delivered:
+                continue
+            seg, payload = body[1], body[2:]
+            total, number = seg >> 4, seg & 0x0F
+            self._parts[number] = payload
+            if total and all(n in self._parts for n in range(1, total + 1)):
+                self.messages.append(b"".join(self._parts[n] for n in range(1, total + 1)))
+                self.received.append((body[0], seg, self._parts[1][0]))
+                self._delivered = True
 
 
 class Soc:

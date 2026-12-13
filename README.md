@@ -9,7 +9,7 @@ training and check the recovered data without line hardware.
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
-| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. These benches substitute a short signal sequence for G.hs, channel discovery and early training. |
+| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery first; ADSL2+ substitutes a short signal sequence for channel discovery and early training. Neither runs G.hs or the training phase. |
 | **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md). |
 
 **Live interoperability has not been verified.** The bench has not been
@@ -131,22 +131,37 @@ python3 vdsl2_link.py --profile 12a --plan 997 --no-us0
 python3 vdsl2_link.py --framed 30
 ```
 
-`vdsl2_init.py` runs the G.993.2 channel analysis and exchange phase
-between a VTU-O and a VTU-R that share only the two lines. O-P-MEDLEY and
-R-P-MEDLEY carry the special operations channel (`vdsl2_soc.py`): HDLC
-frames in RQ mode, two octets per symbol on 4-QAM under the quadrant
-scrambler, with segmentation, ACK-SEG and repeat requests. Over it go
-O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD in their
-clause 12 field layouts (`vdsl2_messages.py`). Each receiver estimates SNR
-on MEDLEY and sends its bits, gains, tone ordering, trellis choice and
-framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start SHOWTIME, which
-carries PTM packets with those settings. G.994.1, channel discovery and
-training are replaced by a short REVERB and SEGUE. Profile 8b takes about
-a minute, mostly sending the 5.6 KB R-PMD at two octets a symbol; 12a and
-17a take several minutes.
+`vdsl2_init.py` runs G.993.2 channel discovery and channel analysis and
+exchange between a VTU-O and a VTU-R that share only the two lines.
+
+Channel discovery works like this:
+- The VTU-R finds the O-P-CHANNEL DISCOVERY 1 onset and locks symbol
+  timing and its equalizer on the repeated idle symbols.
+- It reads O-SIGNATURE, sent in AR mode on the special operations channel
+  (`vdsl2_soc.py`).
+- It estimates the electrical length from the received level, applies
+  upstream power back-off and sends R-MSG 1.
+- Each side measures SNR on PERIODIC 1.
+- O-UPDATE, R-UPDATE, O-PRM and R-PRM, in RQ mode, settle the usable
+  subcarriers (the MEDLEY sets) and correct the timing advance, so
+  upstream symbols reach the VTU-O on its own symbol grid.
+
+In channel analysis, O-P-MEDLEY and R-P-MEDLEY carry the SOC in RQ mode at
+two octets a symbol, with segmentation, ACK-SEG and repeat requests. Over it
+go O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. All
+messages use their clause 12 field layouts (`vdsl2_messages.py`). Each
+receiver estimates SNR on MEDLEY and sends its bits, gains, tone ordering,
+trellis choice and framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start
+SHOWTIME, which carries PTM packets with those settings.
+
+G.994.1, the lineprobe and the training phase are not modelled. Profile 8b
+takes about a minute and a half, mostly sending the 5.6 KB R-PMD at two
+octets a symbol. 12a and 17a take several minutes. `--upbo A B` sets the
+reference PSD for upstream power back-off.
 
 ```sh
 python3 vdsl2_init.py --metres 500
+python3 vdsl2_init.py --metres 1200 --upbo 53 16.2
 python3 vdsl2_init.py --profile 12a --metres 800 --no-trellis --margin 8
 ```
 

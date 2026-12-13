@@ -1,4 +1,4 @@
-"""G.993.2 initialization: channel analysis and exchange, then SHOWTIME.
+"""G.993.2 initialization: channel discovery, channel analysis and exchange, SHOWTIME.
 
 A VTU-O and a VTU-R run as independent state machines joined only by two
 sampled lines (as adsl2_init does for ADSL2+). Each transmitter emits one
@@ -6,33 +6,55 @@ symbol at a time; each receiver reads the far samples that have arrived by
 its own transmit time and acts on what it decodes. Neither reads the
 other's state.
 
-Covered from G.993.2 12.3.5 (Figure 12-10):
+Channel discovery (12.3.3, Figure 12-6):
 
-- O-P-MEDLEY and R-P-MEDLEY carry the SOC, two octets per symbol, on
-  4-QAM over every subcarrier of the direction (the MEDLEY set here),
-  rotated by the free-running quadrant scrambler (vdsl2_soc).
-- The SOC runs in RQ mode: O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS,
-  R-PMS, O-PMD and R-PMD (vdsl2_messages), each acknowledged by the reply,
-  segmented over 1024 octets with O/R-ACK-SEG, repeated on request.
-- Each receiver estimates SNR on the first MEDLEY symbols from the points
-  it decoded, then chooses its direction's bits, gains, tone ordering,
-  trellis use and single-latency framing (vdsl2_pmstc.choose), sent in
-  R-PMS/R-PMD (downstream) and O-PMS/O-PMD (upstream).
-- O-P-SYNCHRO 6 follows R-PMD and acknowledges it; the VTU-R answers with
-  R-P-SYNCHRO 6 within 64 symbols of detecting it. The symbol after each
-  SYNCHRO 6 is the first of SHOWTIME, which carries packets in the
-  64/65-octet PTM-TC over the PMS-TC each receiver configured.
+- O-P-QUIET 1 (512 symbols), then O-P-CHANNEL DISCOVERY 1: O-IDLE for 1500
+  symbols, then O-SIGNATURE in AR mode. CHANNEL DISCOVERY symbols carry one
+  SOC octet on 4-QAM over the SUPPORTEDCARRIERS set (Tables 12-37/12-38)
+  under the reset-mode quadrant scrambler, so idle symbols repeat exactly.
+- The VTU-R stays in R-P-QUIET 1. Its receiver measures the quiet line
+  noise, finds the far signal's onset, and locks symbol timing on the
+  repeated O-IDLE symbols: of several N-sample windows across one symbol
+  period, the one inside a cyclic extension is a pure circular shift of
+  the symbol, whose phase slope across subcarriers gives the boundary and
+  whose per-subcarrier ratio to the known symbol gives the equalizer.
+- After O-SIGNATURE the VTU-R estimates the electrical length kl0 (ELE-M0,
+  7.2.1.3.2.1.1: the least loss/sqrt(f) above 1 MHz), applies the reference
+  PSD UPBO of 7.2.1.3.2.2, aligns its symbols to the received ones less
+  its timing advance and sends R-P-CHANNEL DISCOVERY 1: R-IDLE for 512
+  symbols, then R-MSG 1 in AR mode.
+- O-P-SYNCHRO 1 acknowledges R-MSG 1; R-P-SYNCHRO 1 follows within 64
+  symbols. Both send PERIODIC 1 (2048 symbols, the IDFT output repeated,
+  12.3.6.1), on which each receiver measures SNR, then SYNCHRO 2.
+- O/R-P-CHANNEL DISCOVERY 2 run the SOC in RQ mode: O-UPDATE (48 to 64
+  symbols after R-P-SYNCHRO 2) with the final electrical length, the
+  usable upstream subcarriers and a timing advance correction; R-UPDATE
+  with the usable downstream subcarriers; O-PRM and R-PRM with the MEDLEY
+  reference PSDs and MEDLEY sets; O-ACK. R-P-SYNCHRO 3 and O-P-SYNCHRO 3
+  close the phase, and the VTU-R applies the correction from then on.
 
-Bench stand-ins: the G.994.1 handshake, channel discovery and training
-phases are replaced by an unprefixed REVERB and SEGUE (vdsl2_link's), from
-which each receiver takes symbol timing and its frequency-domain
-equalizer. The MEDLEY sets are the direction's whole band plan, there is no
-showtime pilot tone, SHOWTIME sends no sync symbols, and the 10 s phase
-time-outs are not enforced. The line model is vdsl2_link's (flat transmit
-PSD at the profile's maximum aggregate power).
+Channel analysis and exchange (12.3.5, Figure 12-10) follows on the MEDLEY
+sets: O-P-MEDLEY and R-P-MEDLEY carry the SOC in RQ mode, two octets per
+symbol under the free-running quadrant scrambler; O-MSG 1, R-MSG 2, O-TPS,
+R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD (vdsl2_messages) settle each
+direction's bits, gains, tone ordering, trellis use and single-latency
+framing (vdsl2_pmstc.choose); O-P-SYNCHRO 6 acknowledges R-PMD and
+R-P-SYNCHRO 6 answers within 64 symbols. SHOWTIME carries packets in the
+64/65-octet PTM-TC over the PMS-TC each receiver configured.
+
+Not modelled: the G.994.1 handshake (profile, band plan, IDFT sizes and
+cyclic extension are given), the optional lineprobe stage, the training
+phase (12.3.4: channel analysis follows SYNCHRO 3 directly, on the timing
+and equalizer from discovery), windowing, showtime pilot tones and sync
+symbols, the 10 s phase time-outs, and PSD masks beyond a flat bench mask
+3.5 dB above the flat transmit PSD (vdsl2_link's, the profile's maximum
+aggregate power spread evenly). Receivers turn received levels into dBm/Hz
+with the line's digital scale, standing in for a calibrated front end.
 """
+from array import array
 from dataclasses import dataclass, field
 import math
+from operator import add
 
 import adsl2plus_link as base
 import bitloading
@@ -48,12 +70,21 @@ import vdsl2_pmstc
 import vdsl2_soc as soc
 
 PROFILE = phy.g993_2("8b", "998ADE17")
-TRAIN, SEGUE1 = 64, 10           # Bench training: REVERB symbols, then SEGUE.
-SETTLE = base.SETTLE
-SNR_SYMBOLS = 128                # MEDLEY symbols averaged for the SNR estimate.
-HANDOVER = 4                     # Symbols from detecting O-P-SYNCHRO 6 to R-P-SYNCHRO 6 (<= 64).
+QUIET1 = 512                     # O-P-QUIET 1: 512 to 1024 symbols.
+O_IDLE = 1500                    # O-IDLE before O-SIGNATURE: 1500 to 2000.
+R_IDLE = 512                     # R-IDLE before R-MSG 1: at least 512.
+PERIODIC = 2048                  # O/R-P-PERIODIC 1.
+UPDATE_DELAY = 56                # O-UPDATE 48 to 64 symbols after SYNCHRO 2.
+HANDOVER = 4                     # Symbols from detecting a far SYNCHRO to ours (<= 64).
 SYNCHRO_LIMIT = 64
+ACQUIRE = 8                      # Symbol periods averaged per timing candidate.
+SETTLE = 16                      # Far symbols let pass after the onset.
+QUIET_BLOCKS = 8                 # Noise-only blocks before onset detection.
+PERIODIC_SNR = 128               # PERIODIC 1 blocks averaged for SNR.
+SNR_SYMBOLS = 128                # MEDLEY symbols averaged for the SNR estimate.
 SOC_OCTETS = 2                   # Per MEDLEY symbol (Bex, set in training).
+USABLE_DB = 20.0                 # Per-symbol SNR for a subcarrier to count in kl0.
+NOISE_POOL = 1 << 20
 TX = {"O": "down", "R": "up"}
 RX = {"O": "up", "R": "down"}
 
@@ -63,29 +94,80 @@ class InitError(RuntimeError):
 
 
 class StreamLine(base.Line):
-    """vdsl2_link's line with noise added as samples are sent."""
+    """vdsl2_link's line, kept as a sample stream: per-subcarrier loop gain
+    applied at synthesis, integer delay, white noise added as samples are
+    sent (drawn at random offsets from a pool of Gaussian samples), and
+    samples a receiver has passed discarded."""
 
     def __init__(self, direction, loop, delay, noise_psd, seed, profile):
         super().__init__(direction, loop, delay, noise_psd, seed, profile,
                          psd=link.transmit_psd(direction, profile))
-        self.samples = [self.rng.gauss(0.0, self.sigma) for _ in range(delay)]
-
-    def send(self, bins, prefixed):
-        start = len(self.samples)
-        super().send(bins, prefixed)
+        self.reference_psd = link.transmit_psd(direction, profile)
         gauss, sigma = self.rng.gauss, self.sigma
-        samples = self.samples
-        for i in range(start, len(samples)):
-            samples[i] += gauss(0.0, sigma)
+        self.pool = array("d", (gauss(0.0, sigma) for _ in range(NOISE_POOL)))
+        self.samples = array("d")
+        self.origin = 0
+        self._cache = {}
+        self._append([0.0] * delay)
+
+    @property
+    def end(self):
+        return self.origin + len(self.samples)
+
+    def _append(self, clean):
+        n = len(clean)
+        o = self.rng.randrange(NOISE_POOL - n)
+        self.samples.extend(map(add, clean, self.pool[o:o + n]))
+
+    def _synth(self, bins):
+        return array("d", dmt.synthesize({k: z * self.gain.get(k, 0.0) for k, z in bins.items()},
+                                         self.scale, self.profile.size))
+
+    def symbol(self, bins, key=None):
+        x = self._cache.get(key) if key is not None else None
+        if x is None:
+            body = self._synth(bins)
+            x = body[-self.profile.prefix:] + body
+            if key is not None:
+                self._cache[key] = x
+        self._append(x)
+
+    def quiet(self, count):
+        self._append([0.0] * count)
+
+    def periodic(self, bins, index, key):
+        """Symbol-length slice `index` of a periodic signal (12.3.6.1)."""
+        tripled = self._cache.get(key)
+        if tripled is None:
+            tripled = self._cache[key] = self._synth(bins) * 3
+        n, p = self.profile.size, self.profile.symbol
+        start = index * p % n
+        self._append(tripled[start:start + p])
+
+    def forget(self):
+        self._cache.clear()
+
+    def window(self, start, length):
+        i = start - self.origin
+        if i < 0:
+            raise InitError(f"samples before {self.origin} were discarded")
+        return self.samples[i:i + length]
+
+    def discard(self, upto):
+        n = upto - self.origin
+        if n > 0:
+            del self.samples[:n]
+            self.origin += n
 
 
 @dataclass
 class Config:
     """What one VTU brings: its targets and the traffic it sends."""
-    margin_db: float = 6.0        # VTU-O: TARSNRMds in O-MSG 1. VTU-R: unused.
+    margin_db: float = 6.0        # VTU-O: TARSNRMds. VTU-R: unused.
     up_margin_db: float = 6.0     # VTU-O's own upstream target.
     trellis: bool = True          # Whether this receiver asks for trellis coding.
     depth: int = 8                # Interleaver depth this receiver configures.
+    upbo: tuple = None            # VTU-O: (a, b) per upstream band without US0; None: none.
     packets: list = field(default_factory=list)
 
 
@@ -129,6 +211,59 @@ def table_from(pmd, medley, profile):
     return tuple(rows)
 
 
+# --- PSDs, UPBO and electrical length -----------------------------------------------
+
+def flat_psd(tones, dbm_hz):
+    """A PSD descriptor of one level across the subcarriers."""
+    tenths = math.floor(10 * dbm_hz)
+    return ((tones[0], tenths), (tones[-1], tenths))
+
+
+def upbo_bands(tones, profile):
+    """Upstream bands subject to UPBO: all but US0 (below 276 kHz)."""
+    return [b for b in msg.bands_of(tones) if b[0] * profile.spacing > 276_000]
+
+
+def upbo_mask(kl0, a, b, f_mhz):
+    """UPBOMASK of 7.2.1.3.2.2 (reference PSD method), dBm/Hz."""
+    root = math.sqrt(f_mhz)
+    return -a - b * root + max(kl0, 1.8) * root + 3.5
+
+
+def upstream_psd(tones, profile, flat, upbo, kl0, breakpoints=8):
+    """The VTU-R's PSD descriptor: flat, below UPBOMASK - 3.5 dB in each
+    UPBO band where (a, b) is given (at most 32 breakpoints)."""
+    bands = msg.bands_of(tones)
+    shaped = dict(zip(upbo_bands(tones, profile), upbo or ()))
+    points = []
+    for band in bands:
+        first, last = band
+        ab = shaped.get(band)
+        if ab is None or ab == (40.0, 0.0):
+            points += [(first, math.floor(10 * flat)), (last, math.floor(10 * flat))]
+            continue
+        a, b = ab
+        for i in range(breakpoints):
+            k = first + round(i * (last - first) / (breakpoints - 1))
+            level = min(flat, upbo_mask(kl0, a, b, k * profile.spacing / 1e6) - 3.5)
+            points.append((k, math.floor(10 * level)))
+    return tuple(points)
+
+
+def electrical_length(loss_db, profile):
+    """ELE-M0 (7.2.1.3.2.1.1): min loss(f)/sqrt(f) above 1 MHz, f in MHz."""
+    values = [loss / math.sqrt(k * profile.spacing / 1e6) for k, loss in loss_db.items()
+              if k * profile.spacing >= 1e6]
+    return min(values) if values else 0.0
+
+
+def usable(snr_db, tones, margin_db, coded=False):
+    """Subcarriers good enough for 2 bits at the margin."""
+    gap = bitloading.GAP_DB - (bitloading.TRELLIS_GAIN_DB if coded else 0.0)
+    need = gap + margin_db + 10 * math.log10(3)
+    return [k for k in tones if snr_db.get(k, -99) >= need]
+
+
 class Endpoint:
     side = ""
 
@@ -136,23 +271,27 @@ class Endpoint:
         self.config, self.profile = config, profile
         self.line_out, self.line_in = line_out, line_in
         self.tx_dir, self.rx_dir = TX[self.side], RX[self.side]
-        self.tx_tones = base.tones_of(self.tx_dir, profile)       # MEDLEY sets.
-        self.rx_tones = base.tones_of(self.rx_dir, profile)
+        self.supported_tx = base.tones_of(self.tx_dir, profile)
+        self.supported_rx = base.tones_of(self.rx_dir, profile)
+        self.tx_tones = self.rx_tones = None      # MEDLEY sets, set in channel discovery.
         self.half = profile.size // 2
-        timeout = round(2 * profile.symbol_rate)
-        self.soc = soc.Soc(timeout, f"VTU-{self.side}")
+        self.timeout = round(2 * profile.symbol_rate)
+        self.socs = {}
         self.tx_time = 0
         self.tx_count = 0
         self.states = []              # (state, own symbol index, transmit sample).
         self.far = {}                 # What the receiver has learnt, with symbol times.
-        self.snr = {}
-        self.choice = None            # Our receive direction's configuration.
-        self.sent = {}                # Messages we sent, by code.
-        self.got = {}                 # Messages we received, by code.
+        self.flags = {}               # What the transmitter has done, with symbol times.
+        self.tx_psd = flat_psd(self.supported_tx, line_out.reference_psd)
+        self.cd_snr = {}              # SNR on far PERIODIC 1.
+        self.snr = {}                 # SNR on far MEDLEY.
+        self.choice = None
+        self.sent = {}
+        self.got = {}
         self.showtime_packets = []
         self.report = self.ptm = None
-        self.synchro = False          # Ready to send our SYNCHRO 6.
         self.script_done = False
+        self.ta_gap = 0               # Samples the VTU-R delays its symbols after SYNCHRO 3.
         self._script = self.script()
         self._tx = self.transmit()
         self._rx = self.receive()
@@ -160,22 +299,33 @@ class Endpoint:
 
     # Engine interface ------------------------------------------------------
     def step(self):
-        bins, prefixed, state = next(self._tx)
+        item = next(self._tx)
+        kind, state = item[0], item[1]
         if not self.states or self.states[-1][0] != state:
             self.states.append((state, self.tx_count, self.tx_time))
-        self.line_out.send(bins, prefixed)
         p = self.profile
-        self.tx_time += p.symbol if prefixed else p.size
-        self.tx_count += 1
+        if kind == "symbol":
+            self.line_out.symbol(item[2], item[3])
+            samples, symbols = p.symbol, 1
+        elif kind == "periodic":
+            self.line_out.periodic(item[2], item[3], ("periodic",))
+            samples, symbols = p.symbol, 1
+        else:
+            self.line_out.quiet(item[2])
+            samples, symbols = item[2], item[3]
+        self.tx_time += samples
+        self.tx_count += symbols
 
     def pump(self):
-        arrived = min(len(self.line_in.samples), self.tx_time)
+        arrived = min(self.line_in.end, self.tx_time)
         while self._want is not None:
             start, length = self._want
             if start + length > arrived:
                 return
+            window = self.line_in.window(start, length)
+            self.line_in.discard(start)
             try:
-                self._want = self._rx.send(self.line_in.samples[start:start + length])
+                self._want = self._rx.send(window)
             except StopIteration:
                 self._want = None
 
@@ -186,7 +336,17 @@ class Endpoint:
     def learnt(self, key, value=True):
         self.far[key] = (value, self.tx_count)
 
-    # Protocol ------------------------------------------------------------------
+    def did(self, key):
+        self.flags[key] = self.tx_count
+
+    # Protocol ----------------------------------------------------------------------
+    def soc(self, phase):
+        """The SOC of a phase, made by whichever half gets there first."""
+        if phase not in self.socs:
+            self.socs[phase] = (soc.ArSoc(f"VTU-{self.side}") if phase == "cd1"
+                                else soc.Soc(self.timeout, f"VTU-{self.side}"))
+        return self.socs[phase]
+
     def react(self):
         if self.script_done:
             return
@@ -197,14 +357,15 @@ class Endpoint:
         except soc.SocError as e:
             raise InitError(str(e)) from e
 
-    def send(self, message):
+    def send(self, message, phase):
         self.sent[message.code] = message
-        self.soc.send(message.encode())
+        self.soc(phase).send(message.encode())
 
-    def await_message(self, code):
-        while not self.soc.messages:
+    def await_message(self, code, phase):
+        channel = self.soc(phase)
+        while not channel.messages:
             yield
-        data = self.soc.messages.popleft()
+        data = channel.messages.popleft()
         nsc = len(self.tx_tones) if code in (msg.O_PMD, msg.R_PMD) else None
         try:
             message = msg.decode(data, nsc)
@@ -217,11 +378,17 @@ class Endpoint:
         self.learnt(msg.NAMES[code], message)
         return message
 
-    def await_choice(self):
-        while not self.snr:
+    def wait(self, condition):
+        while not condition():
             yield
+
+    def await_choice(self):
+        yield from self.wait(lambda: self.snr)
         self.choice = self.make_choice()
         return self.choice
+
+    def channel_analysis_script(self):
+        raise NotImplementedError
 
     def pms(self, cls, choice, **extra):
         if choice.path is None:
@@ -235,34 +402,59 @@ class Endpoint:
         return cls(choice.trellis, msg.tables(choice.table, self.rx_tones), choice.order,
                    choice.status, **extra)
 
-    # Transmitter -----------------------------------------------------------------
-    def training(self):
-        reverb = link.reverb_bins(self.tx_dir, self.profile)
-        segue = {k: -z for k, z in reverb.items()}
-        for _ in range(TRAIN):
-            yield reverb, False, "TRAIN"
-        for _ in range(SEGUE1):
-            yield segue, False, "SEGUE"
+    # Transmitter --------------------------------------------------------------------
+    def amplitude(self, tones):
+        """Per-subcarrier amplitude for our PSD descriptor, relative to the line's
+        reference PSD."""
+        ref = self.line_out.reference_psd
+        return {k: 10 ** ((msg.psd_at(self.tx_psd, k) - ref) / 20) for k in tones}
 
-    def medley(self, state):
+    def quiet(self, state):
+        return ("quiet", state, self.profile.symbol, 1)
+
+    def discovery_symbol(self, phase, state):
+        """One O/R-P-CHANNEL DISCOVERY symbol carrying the next SOC octet."""
+        octet = self.soc(phase).take(1)
+        bins = {k: z * self._amp[k] for k, z in soc.medley(octet, self._reset_tx).items()}
+        return ("symbol", state, bins, ("cd", octet[0]))
+
+    def synchro(self, state, tones, amp, reset):
+        for i in range(len(soc.SYNCHRO)):
+            bins = {k: z * amp[k] for k, z in soc.synchro(i, reset).items()}
+            yield ("symbol", state, bins, ("synchro", soc.SYNCHRO[i], len(tones)))
+
+    def periodic1(self, state):
+        bins = {k: soc.point(3) * r * self._amp[k] for k, r in self._reset_tx.items()}
+        for i in range(PERIODIC):
+            yield ("periodic", state, bins, i)
+
+    def start_discovery_tx(self):
+        self._reset_tx = soc.rotations(0, self.supported_tx, self.half, reset=True)
+        self._amp = self.amplitude(self.supported_tx)
+
+    def medley(self, state, until):
+        """O/R-P-MEDLEY on our MEDLEY set until `until()` holds."""
+        self.line_out.forget()
+        amp = self.amplitude(self.tx_tones)
         i = 0
-        while not self.synchro:
+        while not until():
             self.react()
             rotation = soc.rotations(i, self.tx_tones, self.half)
-            yield soc.medley(self.soc.take(SOC_OCTETS), rotation), True, state
+            bins = soc.medley(self.soc("ca").take(SOC_OCTETS), rotation)
+            yield ("symbol", state, {k: z * amp[k] for k, z in bins.items()}, None)
             i += 1
 
     def synchro6(self, state):
         rotation = soc.rotations(0, self.tx_tones, self.half, reset=True)
-        for i in range(len(soc.SYNCHRO)):
-            yield soc.synchro(i, rotation), True, state
+        yield from self.synchro(state, self.tx_tones, self.amplitude(self.tx_tones), rotation)
 
     def showtime(self, framing, pmd, state):
         if pmd is None or pmd.status != msg.SUCCESS or framing is None:
             while True:
-                yield {}, True, f"{self.side}-SILENT"
+                yield self.quiet(f"{self.side}-SILENT")
         table = table_from(pmd, self.tx_tones, self.profile)
         order = trellis.G993Order(pmd.order)
+        amp = self.amplitude(self.tx_tones)
         ptm_tx = ptm_tc.Transmitter()
         for packet in self.config.packets:
             ptm_tx.send(packet)
@@ -270,59 +462,146 @@ class Endpoint:
                                          {0: lambda n: ptm_tc.to_bearer(ptm_tx.take(n))})
         mapper = trellis.encode_bits if pmd.trellis else gdmt_data.map_bits
         while True:
-            yield mapper(framer.symbol(), table, order), True, state
+            points = mapper(framer.symbol(), table, order)
+            yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
 
-    # Receiver ---------------------------------------------------------------------
-    def _acquire(self):
-        """Bench acquisition: timing and equalizer from REVERB, then SEGUE."""
-        p = self.profile
-        n = p.size
-        reverb = link.reverb_bins(self.rx_dir, p)
-        start = SETTLE * n
-        blocks = []
-        for i in range(TRAIN - 2 * SETTLE):
-            blocks.append(dmt.spectrum((yield (start + i * n, n))))
-        mean = [sum(b[k] for b in blocks) / len(blocks) for k in range(n // 2)]
-        q = {k: mean[k] / reverb[k] for k in self.rx_tones}
-        lag = sum(q[k + 1] * q[k].conjugate() for k in self.rx_tones if k + 1 in q)
-        boundary = round(-math.atan2(lag.imag, lag.real) * n / (2 * math.pi)) % n
-        gain = {k: q[k] * dmt.rotation(k, boundary, n) for k in self.rx_tones}
-        template = dmt.synthesize({k: gain[k] * reverb[k] for k in self.rx_tones}, 1.0, n)
-        energy = sum(v * v for v in template)
-        pos = start + boundary
-        for _ in range(4 * TRAIN):
+    # Receiver ------------------------------------------------------------------------
+    def onset(self):
+        """Quiet line noise per subcarrier, then the first block of far signal."""
+        n = self.profile.size
+        pos, noise = 0, 0.0
+        for _ in range(QUIET_BLOCKS):
             block = yield (pos, n)
-            if sum(a * b for a, b in zip(block, template)) / energy < -0.5:
-                break
+            c = dmt.spectrum(block)
+            noise += sum(abs(c[k]) ** 2 for k in range(1, n // 2)) / (n // 2 - 1)
             pos += n
-        else:
-            raise InitError(f"VTU-{self.side}: no far SEGUE")
-        self.inverse = {k: 1 / (g * dmt.rotation(k, p.window - p.prefix, n))
+        self.noise_bin = noise / QUIET_BLOCKS
+        floor = None
+        while True:
+            block = yield (pos, n)
+            energy = sum(x * x for x in block)
+            if floor is None:
+                floor = energy
+            elif energy > 4 * floor:
+                self.onset_at = pos
+                return
+            pos += n
+
+    def acquire(self):
+        """Symbol boundary and equalizer from the repeated far idle symbols."""
+        p = self.profile
+        n, period, cp = p.size, p.symbol, p.prefix
+        ref = soc.medley(b"\x7e", soc.rotations(0, self.supported_rx, self.half, reset=True))
+        step = max(1, cp // 2)
+        offsets = list(range(0, period, step))
+        t0 = self.onset_at + SETTLE * period
+        sums = [[0j] * (n // 2) for _ in offsets]
+        for i in range(ACQUIRE):
+            for j, c in enumerate(offsets):
+                spectrum = dmt.spectrum((yield (t0 + i * period + c, n)))
+                acc = sums[j]
+                for k in range(n // 2):
+                    acc[k] += spectrum[k]
+        tones = self.supported_rx
+        best = None
+        for j, c in enumerate(offsets):
+            q = {k: sums[j][k] / (ACQUIRE * ref[k]) for k in tones}
+            lag = sum(q[k + 1] * q[k].conjugate() for k in tones if k + 1 in q)
+            power = sum(abs(v) ** 2 for v in q.values())
+            score = abs(lag) / power
+            if best is None or score > best[0]:
+                best = (score, c, q, lag)
+        _, c, q, lag = best
+        boundary = round(-math.atan2(lag.imag, lag.real) * n / (2 * math.pi)) % n
+        d = (cp - boundary) % n            # Window start within the cyclic extension.
+        if d > cp:
+            d -= n
+        start = t0 + c - d                 # A far symbol boundary.
+        self.gain = {k: q[k] * dmt.rotation(k, boundary, n) for k in tones}
+        self.set_equalizer(self.gain)
+        self.boundary = start % period
+        after = t0 + (ACQUIRE + 1) * period
+        self.pos = start + -(-(after - start) // period) * period
+
+    def set_equalizer(self, gain):
+        p = self.profile
+        self.inverse = {k: 1 / (g * dmt.rotation(k, p.window - p.prefix, p.size))
                         for k, g in gain.items()}
         self.weight = {k: abs(g) ** 2 for k, g in gain.items()}
-        self.pos = pos + SEGUE1 * n          # First prefixed far symbol.
 
-    def _symbol(self):
+    def _symbol(self, tones=None):
         p = self.profile
         samples = yield (self.pos, p.symbol)
         self.pos += p.symbol
         c = dmt.spectrum(samples[p.window:p.window + p.size])
         inverse = self.inverse
-        return {k: c[k] * inverse[k] for k in self.rx_tones}
+        return {k: c[k] * inverse[k] for k in (tones or self.rx_tones)}
 
-    def expecting_synchro(self):
+    def far_synchro(self, first, tones, reset, name):
+        """Check SYNCHRO symbols 2-15 after `first` was detected."""
+        bad = 0
+        for i in range(1, len(soc.SYNCHRO)):
+            score = soc.synchro_score((yield from self._symbol(tones)), reset, self.weight)
+            bad += (score > 0) != (soc.SYNCHRO[i] == 3)
+        if bad > 2:
+            raise InitError(f"VTU-{self.side}: far {name} pattern broken in {bad} symbols")
+
+    def far_discovery(self, phase, name):
+        """Decode far CHANNEL DISCOVERY symbols into the SOC until a SYNCHRO."""
+        tones = self.supported_rx
+        reset = soc.rotations(0, tones, self.half, reset=True)
+        channel = self.soc(phase)
+        while True:
+            z = yield from self._symbol(tones)
+            if soc.synchro_score(z, reset, self.weight) > 0.5:
+                self.learnt(name)
+                yield from self.far_synchro(z, tones, reset, name)
+                return
+            octet, _ = soc.read_medley(z, reset, self.weight, 1)
+            channel.push(octet)
+            self.react()
+
+    def far_periodic(self):
+        """SNR on far PERIODIC 1, then its SYNCHRO 2."""
+        p = self.profile
+        n, tones = p.size, self.supported_rx
+        start = self.pos
+        reset = soc.rotations(0, tones, self.half, reset=True)
+        expect = {k: self.gain[k] * soc.point(3) * reset[k] for k in tones}
+        sums = {k: 0j for k in tones}
+        squares = {k: 0.0 for k in tones}
+        first = 8
+        for j in range(first, first + PERIODIC_SNR):
+            c = dmt.spectrum((yield (start + j * n, n)))
+            for k in tones:
+                e = c[k] - expect[k]
+                sums[k] += c[k]
+                squares[k] += abs(e) ** 2
+        self.cd_level = {k: abs(sums[k]) / PERIODIC_SNR for k in tones}
+        self.cd_snr = {k: 10 * math.log10(2 * self.weight[k] * PERIODIC_SNR / max(squares[k], 1e-300))
+                       for k in tones}
+        self.pos = start + PERIODIC * p.symbol
+        z = yield from self._symbol(tones)
+        if soc.synchro_score(z, reset, self.weight) < 0.5:
+            raise InitError(f"VTU-{self.side}: no far SYNCHRO 2 after PERIODIC 1")
+        self.learnt("synchro2")
+        yield from self.far_synchro(z, tones, reset, "synchro2")
+
+    def expecting_synchro6(self):
         raise NotImplementedError
 
     def far_medley(self):
         """Decode far MEDLEY into the SOC until the far SYNCHRO 6 starts."""
-        reset = soc.rotations(0, self.rx_tones, self.half, reset=True)
-        errors = {k: 0.0 for k in self.rx_tones}
+        tones = self.rx_tones
+        reset = soc.rotations(0, tones, self.half, reset=True)
+        errors = {k: 0.0 for k in tones}
+        channel = self.soc("ca")
         j = 0
         while True:
             z = yield from self._symbol()
-            if self.expecting_synchro() and soc.synchro_score(z, reset, self.weight) > 0.5:
+            if self.expecting_synchro6() and soc.synchro_score(z, reset, self.weight) > 0.5:
                 break
-            rotation = soc.rotations(j, self.rx_tones, self.half)
+            rotation = soc.rotations(j, tones, self.half)
             octets, sent = soc.read_medley(z, rotation, self.weight, SOC_OCTETS)
             if j < SNR_SYMBOLS:
                 for k, v in z.items():
@@ -330,20 +609,20 @@ class Endpoint:
                 if j + 1 == SNR_SYMBOLS:
                     self.snr = {k: 10 * math.log10(2 * SNR_SYMBOLS / max(e, 1e-30))
                                 for k, e in errors.items()}
-            self.soc.push(octets)
+            channel.push(octets)
             self.react()
             j += 1
-        # The first SYNCHRO 6 symbol is in; check the other fourteen.
-        bad = 0
-        for i in range(1, len(soc.SYNCHRO)):
-            score = soc.synchro_score((yield from self._symbol()), reset, self.weight)
-            bad += (score > 0) != (soc.SYNCHRO[i] == 3)
-        if bad > 2:
-            raise InitError(f"VTU-{self.side}: far SYNCHRO 6 pattern broken in {bad} symbols")
+        yield from self.far_synchro(z, tones, reset, "synchro6")
         self.learnt("synchro")
 
     def make_choice(self):
         raise NotImplementedError
+
+    def medley_equalizer(self, far_cd, far_mref):
+        """Rescale the discovery equalizer for the far MEDLEY reference PSD."""
+        gain = {k: self.gain[k] * 10 ** ((msg.psd_at(far_mref, k) - msg.psd_at(far_cd, k)) / 20)
+                for k in self.rx_tones}
+        self.set_equalizer(gain)
 
     def showtime_rx(self):
         choice = self.choice
@@ -360,40 +639,120 @@ class Endpoint:
             deframer.symbol(decode(z, choice.table, order))
 
 
+def ta_correction(boundary, period):
+    """Timing advance correction (O-UPDATE #7) that lands upstream symbol
+    boundaries on the VTU-O's own (at multiples of the symbol period)."""
+    return (boundary + period // 2) % period - period // 2
+
+
+# G.993.2 Table 12-21 field 13 is transmit overlap beta. This bench
+# uses a rectangular transmit window. p.window is the receive DFT offset.
+TX_WINDOW = 0
+
+
 class Central(Endpoint):
     """The VTU-O: sends downstream, configures upstream."""
     side = "O"
 
+    def signature(self):
+        c, p = self.config, self.profile
+        flat = msg.psd_at(self.tx_psd, self.supported_tx[0])
+        up_flat = self.line_in.reference_psd
+        mask = lambda tones, level: flat_psd(tones, level + 3.5)
+        bands = upbo_bands(self.supported_rx, p)
+        upbo = c.upbo or ((40.0, 0.0),) * len(bands)
+        if len(upbo) != len(bands):
+            raise InitError(f"UPBO needs (a, b) for {len(bands)} upstream bands")
+        return msg.OSignature(
+            supported_down=msg.bands_of(self.supported_tx), supported_up=msg.bands_of(self.supported_rx),
+            psdmask_down=mask(self.supported_tx, flat), psdmask_up=mask(self.supported_rx, up_flat),
+            cdpsd_down=self.tx_psd, cdmaxmask_down=msg._ceiling(math.floor(10 * flat + 35) / 10),
+            maxnomatp_down=round(10 * link.vdsl2_profile(p).max_down),
+            upbo=tuple((round((a - 40) * 100), round(b * 100)) for a, b in upbo),
+            max_rate=100_000_000, tarsnrm=round(10 * c.margin_db),
+            window=TX_WINDOW, prefix=p.prefix)
+
     def script(self):
+        # Channel discovery 1: O-SIGNATURE after O-IDLE, until R-MSG 1.
+        yield from self.wait(lambda: "idle" in self.flags)
+        self.send(self.signature(), "cd1")
+        yield from self.await_message(msg.R_MSG1, "cd1")
+        self.soc("cd1").acknowledged()
+        # Channel discovery 2.
+        yield from self.wait(lambda: "synchro2" in self.far and "synchro2" in self.flags)
+        mark = max(self.far["synchro2"][1], self.flags["synchro2"])
+        yield from self.wait(lambda: self.tx_count >= mark + UPDATE_DELAY)
+        p = self.profile
+        r_msg1 = self.got[msg.R_MSG1]
+        up = usable(self.cd_snr, self.supported_rx, self.config.up_margin_db) or self.supported_rx
+        self.correction = ta_correction(self.boundary, p.symbol)
+        self.send(msg.OUpdate(final_ele=r_msg1.ele, highest_up=max(up), lowest_up=min(up),
+                              ta_correction=self.correction), "cd2")
+        r_update = yield from self.await_message(msg.R_UPDATE, "cd2")
+        medley = [k for k in self.supported_tx if r_update.lowest_down <= k <= r_update.highest_down]
+        self.tx_tones = tuple(medley)
+        self.send(msg.OPrm(mrefpsd_down=self.tx_psd, medley_down=msg.bands_of(medley),
+                           prefix=p.prefix, window=TX_WINDOW, idft=p.size), "cd2")
+        r_prm = yield from self.await_message(msg.R_PRM, "cd2")
+        self.rx_tones = msg.tones_in(r_prm.medley_up)
+        self.send(msg.OAck(), "cd2")
+        yield from self.channel_analysis_script()
+
+    def channel_analysis_script(self):
         c = self.config
-        self.send(msg.OMsg1(tarsnrm=round(10 * c.margin_db)))
-        yield from self.await_message(msg.R_MSG2)
-        self.send(msg.OTps())
-        yield from self.await_message(msg.R_TPS_ACK)
+        self.send(msg.OMsg1(tarsnrm=round(10 * c.margin_db)), "ca")
+        yield from self.await_message(msg.R_MSG2, "ca")
+        self.send(msg.OTps(), "ca")
+        yield from self.await_message(msg.R_TPS_ACK, "ca")
         choice = yield from self.await_choice()
-        self.send(self.pms(msg.OPms, choice))
-        yield from self.await_message(msg.R_PMS)
-        self.send(self.pmd(msg.OPmd, choice))
-        yield from self.await_message(msg.R_PMD)
-        self.synchro = True               # O-P-SYNCHRO 6 acknowledges R-PMD.
+        self.send(self.pms(msg.OPms, choice), "ca")
+        yield from self.await_message(msg.R_PMS, "ca")
+        self.send(self.pmd(msg.OPmd, choice), "ca")
+        yield from self.await_message(msg.R_PMD, "ca")
+        self.did("pmd done")              # O-P-SYNCHRO 6 acknowledges R-PMD.
 
     def make_choice(self):
         c = self.config
         return choose(self.snr, self.rx_tones, self.profile, c.up_margin_db, c.trellis, c.depth,
                       "up")
 
-    def expecting_synchro(self):
-        return self.synchro
+    def expecting_synchro6(self):
+        return "synchro6" in self.flags
 
     def transmit(self):
-        yield from self.training()
-        yield from self.medley("O-P-MEDLEY")
+        self.start_discovery_tx()
+        for _ in range(QUIET1):
+            yield self.quiet("O-P-QUIET1")
+        for _ in range(O_IDLE):
+            yield self.discovery_symbol("cd1", "O-P-CHANNEL-DISCOVERY1")
+        self.did("idle")
+        while not self.got.get(msg.R_MSG1):
+            self.react()
+            yield self.discovery_symbol("cd1", "O-P-CHANNEL-DISCOVERY1")
+        yield from self.synchro("O-P-SYNCHRO1", self.supported_tx, self._amp, self._reset_tx)
+        yield from self.periodic1("O-P-PERIODIC1")
+        yield from self.synchro("O-P-SYNCHRO2", self.supported_tx, self._amp, self._reset_tx)
+        self.did("synchro2")
+        while "synchro3" not in self.far or self.tx_count < self.far["synchro3"][1] + HANDOVER:
+            self.react()
+            yield self.discovery_symbol("cd2", "O-P-CHANNEL-DISCOVERY2")
+        yield from self.synchro("O-P-SYNCHRO3", self.supported_tx, self._amp, self._reset_tx)
+        yield from self.medley("O-P-MEDLEY", lambda: "pmd done" in self.flags)
+        self.did("synchro6")
         yield from self.synchro6("O-P-SYNCHRO6")
         r_pms, r_pmd = self.got.get(msg.R_PMS), self.got.get(msg.R_PMD)
         yield from self.showtime(r_pms.paths[0] if r_pms else None, r_pmd, "O-SHOWTIME")
 
     def receive(self):
-        yield from self._acquire()
+        yield from self.onset()
+        yield from self.acquire()
+        yield from self.far_discovery("cd1", "synchro1")
+        yield from self.far_periodic()
+        yield from self.far_discovery("cd2", "synchro3")
+        # The VTU-R delays its symbols by the correction after R-P-SYNCHRO 3.
+        self.pos += (-self.correction) % self.profile.symbol
+        r_msg1, r_prm = self.got[msg.R_MSG1], self.got[msg.R_PRM]
+        self.medley_equalizer(r_msg1.cdpsd_up, r_prm.mrefpsd_up)
         yield from self.far_medley()
         yield from self.showtime_rx()
 
@@ -403,41 +762,107 @@ class Remote(Endpoint):
     side = "R"
 
     def script(self):
-        o_msg1 = yield from self.await_message(msg.O_MSG1)
-        self.target_db = o_msg1.tarsnrm / 10
-        self.send(msg.RMsg2())
-        yield from self.await_message(msg.O_TPS)
-        self.send(msg.RTpsAck())
-        yield from self.await_message(msg.O_PMS)
+        o_sig = yield from self.await_message(msg.O_SIGNATURE, "cd1")
+        p = self.profile
+        # Received dBm/Hz from the line's digital scale (a calibrated front end).
+        ref, scale = self.line_in.reference_psd, self.line_in.scale
+        loss = {k: msg.psd_at(o_sig.cdpsd_down, k) - ref - 20 * math.log10(abs(g) / scale)
+                for k, g in self.gain.items()
+                if abs(g) ** 2 >= self.noise_bin * 10 ** (USABLE_DB / 10)}
+        self.ele = electrical_length(loss, p)
+        upbo = [(40 + a / 100, b / 100) for a, b in o_sig.upbo]
+        self.upbo = upbo
+        self.tx_psd = upstream_psd(self.supported_tx, p, self.line_out.reference_psd, upbo, self.ele)
+        self.timing_advance = 0 if o_sig.timing_advance == msg.TA_UNSET else o_sig.timing_advance
+        pilot = max(self.supported_rx, key=lambda k: abs(self.gain[k]))
+        yield from self.wait(lambda: "idle" in self.flags)
+        top = max(level for _, level in self.tx_psd)
+        self.send(msg.RMsg1(ele=round(10 * self.ele), cdmaxmask_up=msg._ceiling((top + 35) / 10),
+                            cdpsd_up=self.tx_psd, pilots=(pilot,),
+                            timing_advance=self.timing_advance, window=TX_WINDOW, prefix=p.prefix),
+                  "cd1")
+        yield from self.wait(lambda: "synchro1" in self.far)
+        self.soc("cd1").acknowledged()
+        # Channel discovery 2.
+        o_update = yield from self.await_message(msg.O_UPDATE, "cd2")
+        target = o_sig.tarsnrm / 10
+        self.target_db = target
+        down = usable(self.cd_snr, self.supported_rx, target) or self.supported_rx
+        self.send(msg.RUpdate(highest_down=max(down), lowest_down=min(down)), "cd2")
+        o_prm = yield from self.await_message(msg.O_PRM, "cd2")
+        self.rx_tones = msg.tones_in(o_prm.medley_down)
+        medley = [k for k in self.supported_tx
+                  if o_update.lowest_up <= k <= o_update.highest_up]
+        self.tx_tones = tuple(medley)
+        self.final_psd = upstream_psd(self.supported_tx, p, self.line_out.reference_psd, upbo,
+                                      o_update.final_ele / 10)
+        self.send(msg.RPrm(mrefpsd_up=self.final_psd, medley_up=msg.bands_of(medley),
+                           prefix=p.prefix, window=TX_WINDOW, idft=p.size), "cd2")
+        yield from self.await_message(msg.O_ACK, "cd2")
+        self.ta_gap = (-o_update.ta_correction) % p.symbol
+        yield from self.channel_analysis_script()
+
+    def channel_analysis_script(self):
+        yield from self.await_message(msg.O_MSG1, "ca")
+        self.send(msg.RMsg2(), "ca")
+        yield from self.await_message(msg.O_TPS, "ca")
+        self.send(msg.RTpsAck(), "ca")
+        yield from self.await_message(msg.O_PMS, "ca")
         choice = yield from self.await_choice()
-        self.send(self.pms(msg.RPms, choice))
-        yield from self.await_message(msg.O_PMD)
-        self.send(self.pmd(msg.RPmd, choice))
+        self.send(self.pms(msg.RPms, choice), "ca")
+        yield from self.await_message(msg.O_PMD, "ca")
+        self.send(self.pmd(msg.RPmd, choice), "ca")
 
     def make_choice(self):
         c = self.config
         return choose(self.snr, self.rx_tones, self.profile, self.target_db, c.trellis, c.depth,
                       "down")
 
-    def expecting_synchro(self):
-        return self.script_done and not self.soc.out
+    def expecting_synchro6(self):
+        return self.script_done and not self.soc("ca").out
 
     def transmit(self):
-        yield from self.training()
-        state = "R-P-MEDLEY"
-        i = 0
-        while "synchro" not in self.far or self.tx_count < self.far["synchro"][1] + HANDOVER:
+        p = self.profile
+        while msg.O_SIGNATURE not in self.got or not hasattr(self, "timing_advance"):
             self.react()
-            rotation = soc.rotations(i, self.tx_tones, self.half)
-            yield soc.medley(self.soc.take(SOC_OCTETS), rotation), True, state
-            i += 1
-        self.soc.acknowledged()               # O-P-SYNCHRO 6 acknowledged R-PMD.
+            yield self.quiet("R-P-QUIET1")
+        # Align our symbols to the received ones, advanced by the timing advance.
+        aligned = (self.boundary - self.timing_advance - self.tx_time) % p.symbol
+        if aligned:
+            yield ("quiet", "R-P-QUIET1", aligned, 0)
+        self.start_discovery_tx()
+        for _ in range(R_IDLE):
+            yield self.discovery_symbol("cd1", "R-P-CHANNEL-DISCOVERY1")
+        self.did("idle")
+        while "synchro1" not in self.far or self.tx_count < self.far["synchro1"][1] + HANDOVER:
+            self.react()
+            yield self.discovery_symbol("cd1", "R-P-CHANNEL-DISCOVERY1")
+        yield from self.synchro("R-P-SYNCHRO1", self.supported_tx, self._amp, self._reset_tx)
+        yield from self.periodic1("R-P-PERIODIC1")
+        yield from self.synchro("R-P-SYNCHRO2", self.supported_tx, self._amp, self._reset_tx)
+        self.did("synchro2")
+        while msg.O_ACK not in self.got:
+            self.react()
+            yield self.discovery_symbol("cd2", "R-P-CHANNEL-DISCOVERY2")
+        yield from self.synchro("R-P-SYNCHRO3", self.supported_tx, self._amp, self._reset_tx)
+        if self.ta_gap:
+            yield ("quiet", "R-P-SYNCHRO3", self.ta_gap, 0)
+        self.tx_psd = self.final_psd
+        yield from self.medley("R-P-MEDLEY", lambda: "synchro" in self.far and
+                               self.tx_count >= self.far["synchro"][1] + HANDOVER)
+        self.soc("ca").acknowledged()          # O-P-SYNCHRO 6 acknowledged R-PMD.
         yield from self.synchro6("R-P-SYNCHRO6")
         o_pms, o_pmd = self.got.get(msg.O_PMS), self.got.get(msg.O_PMD)
         yield from self.showtime(o_pms.paths[0] if o_pms else None, o_pmd, "R-SHOWTIME")
 
     def receive(self):
-        yield from self._acquire()
+        yield from self.onset()
+        yield from self.acquire()
+        yield from self.far_discovery("cd1", "synchro1")
+        yield from self.far_periodic()
+        yield from self.far_discovery("cd2", "synchro3")
+        o_sig, o_prm = self.got[msg.O_SIGNATURE], self.got[msg.O_PRM]
+        self.medley_equalizer(o_sig.cdpsd_down, o_prm.mrefpsd_down)
         yield from self.far_medley()
         yield from self.showtime_rx()
 
@@ -455,7 +880,7 @@ class Result:
 
 def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay=3000,
                reverse_delay=None, central=None, remote=None, seed=1, showtime_symbols=200,
-               limit=20000):
+               limit=40000):
     """Run both VTUs until each has decoded `showtime_symbols` codewords of
     far SHOWTIME (or delivered all far packets), or `limit` symbols pass."""
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
@@ -506,18 +931,29 @@ def main():
     ap.add_argument("--noise", type=float, default=-140.0, help="white noise PSD, dBm/Hz")
     ap.add_argument("--margin", type=float, default=6.0, help="TARSNRM both ways, dB")
     ap.add_argument("--no-trellis", action="store_true")
+    ap.add_argument("--upbo", type=float, nargs=2, metavar=("A", "B"),
+                    help="UPBO reference PSD -a - b sqrt(f) for every upstream band but US0")
     ap.add_argument("--packets", type=int, default=4, help="Ethernet-sized packets each way")
     a = ap.parse_args()
     profile = phy.g993_2(a.profile, a.plan)
+    upbo = None
+    if a.upbo:
+        upbo = (tuple(a.upbo),) * len(upbo_bands(base.tones_of("up", profile), profile))
     central = Config(margin_db=a.margin, up_margin_db=a.margin, trellis=not a.no_trellis,
-                     packets=link.bench_packets(a.packets, seed=1))
+                     upbo=upbo, packets=link.bench_packets(a.packets, seed=1))
     remote = Config(trellis=not a.no_trellis, packets=link.bench_packets(a.packets, seed=2))
     result = initialize(profile=profile, metres=a.metres, noise_psd=a.noise, central=central,
                         remote=remote)
     fs = vdsl2_pmstc.data_symbol_rate(profile)
-    for e, other in ((result.central, result.remote), (result.remote, result.central)):
+    o, r = result.central, result.remote
+    print(f"VTU-R: electrical length {r.ele:.1f} dB, timing advance {r.timing_advance} "
+          f"then {r.got[msg.O_UPDATE].ta_correction:+d} samples")
+    for e, other in ((o, r), (r, o)):
         print(f"VTU-{e.side}: " + " -> ".join(f"{s}@{i}" for s, i, _ in e.states))
-        print("  SOC sent: " + " ".join(frame_name(*f) for f in e.soc.sent))
+        for phase, channel in e.socs.items():
+            print(f"  SOC {phase} sent: " + " ".join(frame_name(*f) for f in channel.sent[:12])
+                  + (" ..." if len(channel.sent) > 12 else ""))
+        print(f"  MEDLEY {e.tx_dir}: {msg.bands_of(e.tx_tones)}")
         ch = e.choice
         if ch and ch.path:
             bits = sum(x.bits for x in ch.table)

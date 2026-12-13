@@ -123,6 +123,28 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(S.next_index(0xFF), 0x01)
 
 
+class ArProtocolTests(unittest.TestCase):
+    def test_repeats_until_acknowledged(self):
+        # 12.2.2: index 01, each frame followed by at least four idle flags.
+        a, b = S.ArSoc("O"), S.ArSoc("R")
+        a.send(b"\x01hello")
+        one = S.frame(1, S.UNSEGMENTED, b"\x01hello") + bytes([S.FLAG] * 4)
+        stream = a.take(3 * len(one))
+        self.assertEqual(stream, one * 3)
+        b.push(stream)
+        self.assertEqual(list(b.messages), [b"\x01hello"])     # Delivered once.
+        a.acknowledged()
+        self.assertFalse(a.busy)
+        self.assertEqual(a.take(5), bytes([S.FLAG] * 5))
+
+    def test_segmented(self):
+        a, b = S.ArSoc("O"), S.ArSoc("R")
+        message = bytes(range(256)) * 5
+        a.send(message)
+        b.push(a.take(4000))
+        self.assertEqual(list(b.messages), [message])
+
+
 class RqProtocolTests(unittest.TestCase):
     def test_exchange_and_acknowledgement(self):
         o, r = S.Soc(name="O"), S.Soc(name="R")
