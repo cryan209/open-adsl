@@ -9,6 +9,7 @@ import trellis
 import vdsl2_init as init
 import vdsl2_link as link
 import vdsl2_messages as msg
+import vdsl2_olr as olr
 import vdsl2_soc as soc
 
 
@@ -222,6 +223,11 @@ class ShortLoop(unittest.TestCase):
         self.assertLess(self.r.monitor["pilot_phase"], 0.05)
         self.assertEqual(self.o.choice.pilots, ())
 
+    def test_no_bit_swaps_on_a_quiet_line(self):
+        for e in (self.o, self.r):
+            self.assertEqual(e.olr["requests"], 0)
+            self.assertEqual(e.olr["syncflags"], 0)
+
     def test_showtime_packets(self):
         self.assertEqual(self.r.showtime_packets, self.down_packets)
         self.assertEqual(self.o.showtime_packets, self.up_packets)
@@ -253,6 +259,74 @@ class TimingFault(unittest.TestCase):
         self.assertEqual(self.o.bex(), (1, 1))
         self.assertEqual(self.r.bex(), (1, 1))
         self.assertIn(msg.O_MSG1, self.r.got)
+
+
+INTERFERER = ("down", 1, 1500.5, 35.0)    # Between subcarriers 1500 and 1501, DS2.
+
+
+class BitSwap(unittest.TestCase):
+    """13.4: an interferer appears on the downstream in showtime; the VTU-R
+    moves bits off the subcarriers it hits with OLR Type 1 requests."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.result = init.initialize(superframes=8, limit=60000, interferer=INTERFERER)
+        cls.o, cls.r = cls.result.central, cls.result.remote
+
+    def test_bits_move_off_the_interfered_subcarriers(self):
+        before, after = self.r.choice.table, self.r.rx_table
+        self.assertGreaterEqual(self.r.olr["rx_swaps"], 1)
+        for k in (1500, 1501):
+            self.assertLess(after[k - 1].bits, before[k - 1].bits)
+
+    def test_syncflag_switches_both_ends_together(self):
+        self.assertEqual(self.o.olr["syncflags"], self.r.olr["rx_swaps"])
+        self.assertEqual(self.o.olr["tx_swaps"], self.r.olr["rx_swaps"])
+        self.assertEqual(self.o.tx_table, self.r.rx_table)
+        self.assertEqual(self.r.monitor["sync_errors"], 0)
+        self.assertEqual(self.r.olr["unexpected_syncflags"], 0)
+
+    def test_data_rate_unchanged(self):
+        choice = self.r.choice
+        self.assertEqual(olr.data_bits(self.r.rx_table, choice.order, choice.trellis),
+                         olr.data_bits(choice.table, choice.order, choice.trellis))
+
+    def test_no_errors_and_margins_restored(self):
+        report = self.r.report
+        self.assertEqual(report.crc_errors, 0)
+        self.assertEqual(report.uncorrectable, 0)
+        snr, table, choice = self.r.olr["snr"], self.r.rx_table, self.r.choice
+        worst = min(olr.margin(snr[k], table[k - 1].bits, choice.trellis)
+                    for k in snr if table[k - 1].bits)
+        self.assertGreater(worst, choice.margin - 3.0 - 0.5)
+
+    def test_requests_fit_one_segment(self):
+        for changes in self.r.olr["changes"]:
+            self.assertLessEqual(len(changes), olr.MAX_TONES)
+        self.assertEqual(self.o.olr["requests"], 0)          # The upstream stayed quiet.
+
+
+class BitSwapFaults(unittest.TestCase):
+    def test_lost_request_is_sent_again(self):
+        # Table 11-1: no Syncflag within 400 ms, so the VTU-R sends it again.
+        r = init.initialize(superframes=11, limit=60000, interferer=INTERFERER,
+                            central=init.Config(drop_olr=1))
+        o, r = r.central, r.remote
+        self.assertEqual(o.olr["dropped"], 1)
+        self.assertGreaterEqual(r.olr["resent"], 1)
+        self.assertGreaterEqual(r.olr["rx_swaps"], 1)
+        self.assertEqual(o.tx_table, r.rx_table)
+        self.assertEqual(r.report.uncorrectable, 0)
+
+    def test_deferred_request_keeps_the_table(self):
+        r = init.initialize(superframes=5, limit=60000, interferer=INTERFERER,
+                            central=init.Config(defer_olr=True))
+        o, r = r.central, r.remote
+        self.assertGreaterEqual(o.olr["defers_sent"], 1)
+        self.assertGreaterEqual(r.olr["deferred"], 1)
+        self.assertEqual((o.olr["syncflags"], r.olr["rx_swaps"]), (0, 0))
+        self.assertEqual(r.rx_table, r.choice.table)
+        self.assertEqual(o.tx_table, r.rx_table)
 
 
 class Faults(unittest.TestCase):

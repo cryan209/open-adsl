@@ -9,7 +9,7 @@ training and check the recovered data without line hardware.
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
-| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery and training first; ADSL2+ substitutes a short signal sequence for channel discovery and training. Neither runs G.hs. |
+| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery and training first, and bit swaps in showtime; ADSL2+ substitutes a short signal sequence for channel discovery and training. Neither runs G.hs. |
 | **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md). |
 
 **Live interoperability has not been verified.** The bench has not been
@@ -188,6 +188,20 @@ SHOWTIME, which carries PTM packets with those settings in superframes of
 PRBS, and the VTU-O sends the VTU-R's chosen pilot tone. Each phase aborts
 after 10 s, and a receiver aborts after 250 ms of unexpected silence.
 
+In showtime each receiver measures per-subcarrier SNR from its decisions
+(`vdsl2_olr.py`):
+- When a loaded subcarrier falls 3 dB below the target margin, the
+  receiver plans a bit swap. Bits move off the worst subcarriers onto the
+  ones with the most margin to spare, keeping the data rate L unchanged.
+- It sends an OLR Request Type 1 over the eoc at high priority, and sends
+  it again if nothing answers within 400 ms.
+- The far transmitter replies with Defer Type 1 and a reason code, or
+  acknowledges with a Syncflag (an inverted sync frame).
+- Both ends switch tables at symbol 9 of the next superframe.
+
+`--interferer TONE DB` adds a downstream sinusoid in showtime to drive this.
+SRA, SOS and segmented requests are not modelled.
+
 G.994.1 and the lineprobe are not modelled. Neither are TEQ filters and
 echo cancellers: the bench line has no inter-symbol interference or echo.
 Profile 8b takes about a minute and a half in Python, mostly sending the
@@ -199,6 +213,7 @@ reference PSD for upstream power back-off.
 python3 vdsl2_init.py --metres 500
 python3 vdsl2_init.py --metres 1200 --upbo 53 16.2
 python3 vdsl2_init.py --profile 12a --metres 800 --no-trellis --margin 8
+python3 vdsl2_init.py --interferer 1500.5 35
 ```
 
 ### Generate and inspect WAV vectors

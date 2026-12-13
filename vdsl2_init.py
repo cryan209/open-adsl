@@ -101,6 +101,7 @@ import ptm_tc
 import trellis
 import vdsl2_link as link
 import vdsl2_messages as msg
+import vdsl2_olr as olr
 import vdsl2_pmstc
 import vdsl2_soc as soc
 
@@ -163,13 +164,35 @@ class StreamLine(base.Line):
         self.origin = 0
         self._cache = {}
         self._medley_key = None
+        self.interferers = []         # (first sample, period, tiled waveform).
         self._append([0.0] * delay)
 
     @property
     def end(self):
         return self.origin + len(self.samples)
 
+    def add_interferer(self, tone, amplitude):
+        """Bench fault: a sinusoid at subcarrier position `tone` (a whole or
+        half subcarrier), `amplitude` peak, from the next sample sent."""
+        period = self.profile.size * (1 if float(tone).is_integer() else 2)
+        w = 2 * math.pi * tone / self.profile.size
+        wave = array("d", (amplitude * math.cos(w * j) for j in range(period)))
+        self.interferers.append((self.end, period, wave * 3))
+
+    def _interfere(self, clean):
+        n, end = len(clean), self.end
+        if not isinstance(clean, array):
+            clean = array("d", clean)
+        for first, period, tiled in self.interferers:
+            j = (end - first) % period
+            while n > 2 * period:
+                tiled = tiled + tiled
+            clean = array("d", map(add, clean, tiled[j:j + n]))
+        return clean
+
     def _append(self, clean):
+        if self.interferers:
+            clean = self._interfere(clean)
         n = len(clean)
         o = self.rng.randrange(NOISE_POOL - n)
         lib = dmt.native()
@@ -265,6 +288,9 @@ class Config:
     timing_error: int = 0         # VTU-R fault: samples its upstream lands late after SYNCHRO 3.
     phase_timeout: float = 10.0   # Seconds allowed per initialization phase (12.3.1).
     mute_after: int = None        # Fault: transmit nothing from this symbol on.
+    bit_swap: bool = True         # Whether this receiver requests bit swaps (13.4).
+    drop_olr: int = 0             # Fault: OLR requests this VTU never receives.
+    defer_olr: bool = False       # Fault: answer every OLR request with Defer (busy).
     packets: list = field(default_factory=list)
 
 
@@ -277,6 +303,7 @@ class Choice:
     path: object                  # vdsl2_pmstc.Path, or None when not feasible.
     snrm: float
     pilots: tuple = ()            # Showtime pilot tones (downstream only).
+    margin: float = 6.0           # The target margin the bits were loaded at.
 
     @property
     def status(self):
@@ -305,7 +332,7 @@ def choose(snr_db, medley, profile, margin_db, coded, depth, direction, pilots=(
         path = vdsl2_pmstc.choose(l, profile, direction=direction, d=depth)
     except ValueError:
         path = None
-    return Choice(table, order, coded, path, snrm, pilots)
+    return Choice(table, order, coded, path, snrm, pilots, margin_db)
 
 
 def table_from(pmd, medley, profile):
@@ -402,6 +429,14 @@ class Endpoint:
         self.watch_silence = False    # Whether far silence now would be unscheduled.
         self.silent = 0
         self.monitor = None
+        self.framer = self.tx_table = self.rx_table = None
+        self.tx_olr = None            # A validated swap for our transmitter, not yet flagged.
+        self.olr_out = None           # Our request in flight: message, table, sent, tries.
+        self.rx_count = 0             # Showtime symbols received.
+        self.olr = {"requests": 0, "resent": 0, "deferred": 0, "abandoned": 0, "dropped": 0,
+                    "defers_sent": 0, "syncflags": 0, "tx_swaps": 0, "rx_swaps": 0,
+                    "unexpected_syncflags": 0, "hold": 0, "changes": [], "snr": None,
+                    "switched_at": None, "errors_at_switch": None}
         self._last_z = self._eq_cache = self._w_cache = None
         self._script = self.script()
         self._tx = self.transmit()
@@ -622,25 +657,44 @@ class Endpoint:
         if pmd is None or pmd.status != msg.SUCCESS or framing is None:
             while True:
                 yield self.quiet(f"{self.side}-SILENT")
-        table = table_from(pmd, self.tx_tones, self.profile)
+        table = self.tx_table = table_from(pmd, self.tx_tones, self.profile)
         order = trellis.G993Order(pmd.order)
+        self.tx_order, self.tx_coded = order, pmd.trellis
         amp = self.amplitude(self.tx_tones)
         ptm_tx = ptm_tc.Transmitter()
         for packet in self.config.packets:
             ptm_tx.send(packet)
-        framer = vdsl2_pmstc.Transmitter(framing, self.profile,
-                                         {0: lambda n: ptm_tc.to_bearer(ptm_tx.take(n))})
+        framer = self.framer = vdsl2_pmstc.Transmitter(
+            framing, self.profile, {0: lambda n: ptm_tc.to_bearer(ptm_tx.take(n))})
         mapper = trellis.encode_bits if pmd.trellis else gdmt_data.map_bits
-        pilots = set(getattr(pmd, "pilots", ()))     # R-PMD: the VTU-R's pilot tones.
+        pilots = self.tx_pilots = set(getattr(pmd, "pilots", ()))  # R-PMD: the VTU-R's pilots.
         prbs = ShowtimePrbs()
-        sync = {k: z * amp[k] for k, z in sync_points(table, self.tx_tones, self.half).items()
-                if k not in pilots}
+        frame, generation, armed = 3, 0, None      # Sync frame: all ones until a Syncflag.
+
+        def sync_symbol():
+            return {k: z * amp[k] for k, z in sync_points(table, self.tx_tones, self.half,
+                                                          frame).items() if k not in pilots}
         while True:
-            for _ in range(SUPERFRAME):
+            for i in range(SUPERFRAME):
+                if armed is not None and i == olr.SWITCH_SYMBOL:
+                    table = self.tx_table = armed       # 13.3: from symbol count 9.
+                    armed, generation = None, generation + 1
+                    self.olr["tx_swaps"] += 1
                 points = mapper(framer.symbol(), table, order)
                 points.update(fill_points(prbs, table, order, pilots))
                 yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
-            yield ("symbol", state, sync, ("sync", 3))
+                self.after_data_symbol()
+            if self.tx_olr is not None:                 # Acknowledge: the Syncflag (10.5.3).
+                armed, self.tx_olr = self.tx_olr, None
+                frame ^= 3
+                self.olr["syncflags"] += 1
+            yield ("symbol", state, lambda: sync_symbol(), ("sync", frame, generation))
+
+    def after_data_symbol(self):
+        """Start the OLR time-out once the request's last octet is on the line."""
+        out = self.olr_out
+        if out is not None and out["sent"] is None and not self.framer.overhead.messages:
+            out["sent"] = self.rx_count
 
     # Receiver ------------------------------------------------------------------------
     def onset(self):
@@ -950,17 +1004,36 @@ class Endpoint:
         self.report, self.ptm = deframer.report, ptm_rx.report
         order = trellis.G993Order(choice.order)
         decode = trellis.decode_bits if choice.trellis else gdmt_data.unmap_bits
+        mapper = trellis.encode_bits if choice.trellis else gdmt_data.map_bits
         table, pilots = choice.table, set(choice.pilots)
+        self.rx_table = table
         prbs = ShowtimePrbs()
-        sync_tones = [k for k in self.rx_tones if table[k - 1].gain and k not in pilots]
-        reset = soc.rotations(0, sync_tones, self.half, reset=True)
-        weight = {k: self.weight[k] for k in sync_tones}
         stats = self.monitor = {"sync": 0, "sync_errors": 0, "monitored": 0,
                                 "monitor_errors": 0, "pilot_phase": 0.0}
+        frame, armed, seen = 3, None, 0
+        noise, count = {}, 0
+        timeout = round(olr.TIMEOUT_S * vdsl2_pmstc.data_symbol_rate(self.profile))
+
+        def sync_reference():
+            tones = [k for k in self.rx_tones if table[k - 1].gain and k not in pilots]
+            return tones, soc.rotations(0, tones, self.half, reset=True), \
+                {k: self.weight[k] for k in tones}
+        sync_tones, reset, weight = sync_reference()
         while True:
-            for _ in range(SUPERFRAME):
+            for i in range(SUPERFRAME):
+                if armed is not None and i == olr.SWITCH_SYMBOL:
+                    table = self.rx_table = armed
+                    armed = None
+                    sync_tones, reset, weight = sync_reference()
+                    noise, count = {}, 0
+                    self.olr["rx_swaps"] += 1
+                    self.olr["switched_at"] = self.rx_count
+                    self.olr["errors_at_switch"] = (self.report.crc_errors,
+                                                    self.report.uncorrectable)
                 z = yield from self._symbol()
-                deframer.symbol(decode(z, table, order))
+                value = decode(z, table, order)
+                deframer.symbol(value)
+                sent = mapper(value, table, order)
                 for k, e in fill_points(prbs, table, order, pilots).items():
                     if k in pilots:
                         phase = abs(cmath.phase(z[k] / e))
@@ -969,13 +1042,114 @@ class Endpoint:
                         stats["monitored"] += 1
                         stats["monitor_errors"] += ((z[k].real * e.real < 0)
                                                     or (z[k].imag * e.imag < 0))
+                        sent[k] = e
+                for k, e in sent.items():
+                    d = z[k] - e
+                    noise[k] = noise.get(k, 0.0) + d.real * d.real + d.imag * d.imag
+                count += 1
+                self.rx_count += 1
+                seen = self.read_eoc(deframer, seen)
+                self.check_olr_timeout(timeout)
             z = yield from self._symbol()
+            self.rx_count += 1
             unit = {k: z[k] * 512 / table[k - 1].gain for k in sync_tones}
+            score = soc.synchro_score(unit, reset, weight) * (1 if frame == 3 else -1)
             stats["sync"] += 1
-            stats["sync_errors"] += soc.synchro_score(unit, reset, weight) < 0.5
+            if score < -0.5:                            # A Syncflag (10.5.3).
+                frame ^= 3
+                out, self.olr_out = self.olr_out, None
+                if out is None:
+                    self.olr["unexpected_syncflags"] += 1
+                else:
+                    armed = out["table"]
+            else:
+                stats["sync_errors"] += score < 0.5
+            if count and armed is None:
+                self.consider_swap(table, noise, count)
+            noise, count = {}, 0
 
+    def snr_from(self, table, noise, count):
+        """Per-subcarrier SNR (dB) over a superframe's decisions: signal 2 (gi/512)^2."""
+        out = {}
+        for k, n in noise.items():
+            g = table[k - 1].gain / 512
+            out[k] = 10 * math.log10(2 * g * g * count / max(n, 1e-30))
+        return out
+
+    def consider_swap(self, table, noise, count):
+        """13.4: request a bit swap when a loaded subcarrier's margin has
+        dropped well below the target and no other OLR is in flight."""
+        if not self.config.bit_swap or self.olr_out is not None or self.framer is None:
+            return
+        if self.olr["hold"] > 0:
+            self.olr["hold"] -= 1
+            return
+        choice = self.choice
+        snr = self.snr_from(table, noise, count)
+        self.olr["snr"] = snr
+        tones = [k for k in self.rx_tones if k not in set(choice.pilots)]
+        changes = olr.plan(table, choice.order, snr, tones, choice.margin, choice.trellis)
+        if changes is None:
+            return
+        new = olr.apply(table, changes, self.rx_tones, choice.pilots, choice.order,
+                        choice.trellis)
+        message = olr.request_type1(changes)
+        self.olr_out = {"message": message, "table": new, "sent": None, "tries": 1}
+        self.olr["requests"] += 1
+        self.olr["changes"].append(changes)
+        self.framer.overhead.send(message, priority="high")
+
+    def check_olr_timeout(self, timeout):
+        """Table 11-1: re-send an unanswered request after 400 ms."""
+        out = self.olr_out
+        if out is None or out["sent"] is None or self.rx_count - out["sent"] < timeout:
+            return
+        if out["tries"] >= OLR_TRIES:
+            self.olr_out = None
+            self.olr["abandoned"] += 1
+            return
+        out["tries"] += 1
+        out["sent"] = None
+        self.olr["resent"] += 1
+        self.framer.overhead.send(out["message"], priority="high")
+
+    def read_eoc(self, deframer, seen):
+        """OLR commands for our transmitter and responses to our requests."""
+        frames = deframer.messages
+        for priority, response, message in frames[seen:]:
+            parsed = olr.parse(message)
+            if parsed is None:
+                continue
+            if parsed[0] == "request1" and not response:
+                self.answer_olr(parsed[1])
+            elif parsed[0] == "defer1" and response and self.olr_out is not None:
+                self.olr_out = None
+                self.olr["deferred"] += 1
+                self.olr["hold"] = OLR_HOLD
+        return len(frames)
+
+    def answer_olr(self, changes):
+        """11.2.3.3: defer with a reason, or acknowledge with a Syncflag."""
+        if self.olr["dropped"] < self.config.drop_olr:   # Fault: the request is lost.
+            self.olr["dropped"] += 1
+            return
+        if self.framer is None:
+            return
+        if self.config.defer_olr or self.tx_olr is not None:
+            reason = olr.BUSY
+        else:
+            new = olr.apply(self.tx_table, changes, self.tx_tones, self.tx_pilots,
+                            self.tx_order, self.tx_coded)
+            if new is not None:
+                self.tx_olr = new
+                return
+            reason = olr.INVALID
+        self.olr["defers_sent"] += 1
+        self.framer.overhead.send(olr.defer_type1(reason), priority="high", response=True)
 
 SUPERFRAME = 256                 # Data symbols before each sync symbol (10.2).
+OLR_TRIES = 5                    # Bench: sends of one OLR request before abandoning it.
+OLR_HOLD = 4                     # Bench: superframes without requests after a Defer.
 
 
 class ShowtimePrbs:
@@ -1404,10 +1578,15 @@ class Result:
 
 def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay=3000,
                reverse_delay=None, central=None, remote=None, seed=1, showtime_symbols=200,
-               superframes=0, limit=40000):
+               superframes=0, limit=40000, interferer=None):
     """Run both VTUs until each has decoded `showtime_symbols` codewords of
     far SHOWTIME (or delivered all far packets) and `superframes` sync
-    symbols, or `limit` symbols pass."""
+    symbols, or `limit` symbols pass.
+
+    `interferer` = (direction, superframes, tone, dB): a sinusoid at
+    subcarrier position `tone` that appears once the receiver in
+    `direction` has seen `superframes` sync symbols, `dB` above the line
+    noise in one subcarrier."""
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
     down = StreamLine("down", loop, delay, noise_psd, seed, profile)
     up = StreamLine("up", loop, delay if reverse_delay is None else reverse_delay, noise_psd,
@@ -1415,8 +1594,16 @@ def initialize(*, profile=PROFILE, metres=500, gauge=26, noise_psd=-140.0, delay
     o = Central(central or Config(), profile, down, up)
     r = Remote(remote or Config(), profile, up, down)
     symbols = 0
+    pending = interferer
     while symbols < limit and not (_finished(o, r, showtime_symbols, superframes)
                                    and _finished(r, o, showtime_symbols, superframes)):
+        if pending is not None:
+            direction, after, tone, db = pending
+            line, rx = (down, r) if direction == "down" else (up, o)
+            if rx.monitor is not None and rx.monitor["sync"] >= after:
+                n = profile.size
+                line.add_interferer(tone, math.sqrt(10 ** (db / 10) * 4 * line.sigma ** 2 / n))
+                pending = None
         e = min((o, r), key=lambda x: x.tx_time)
         e.step()
         o.pump()
@@ -1461,6 +1648,10 @@ def main():
     ap.add_argument("--upbo", type=float, nargs=2, metavar=("A", "B"),
                     help="UPBO reference PSD -a - b sqrt(f) for every upstream band but US0")
     ap.add_argument("--packets", type=int, default=4, help="Ethernet-sized packets each way")
+    ap.add_argument("--interferer", type=float, nargs=2, metavar=("TONE", "DB"),
+                    help="downstream sinusoid at subcarrier TONE (whole or half), DB above "
+                         "the noise, from the second showtime superframe; bit swap moves bits off it")
+    ap.add_argument("--superframes", type=int, default=0, help="showtime superframes to run")
     a = ap.parse_args()
     profile = phy.g993_2(a.profile, a.plan)
     upbo = None
@@ -1469,8 +1660,11 @@ def main():
     central = Config(margin_db=a.margin, up_margin_db=a.margin, trellis=not a.no_trellis,
                      upbo=upbo, packets=link.bench_packets(a.packets, seed=1))
     remote = Config(trellis=not a.no_trellis, packets=link.bench_packets(a.packets, seed=2))
+    interferer = ("down", 1, a.interferer[0], a.interferer[1]) if a.interferer else None
+    superframes = a.superframes or (8 if interferer else 0)
     result = initialize(profile=profile, metres=a.metres, noise_psd=a.noise, central=central,
-                        remote=remote)
+                        remote=remote, superframes=superframes, limit=40000 + 600 * superframes,
+                        interferer=interferer)
     fs = vdsl2_pmstc.data_symbol_rate(profile)
     o, r = result.central, result.remote
     print(f"VTU-R: electrical length {r.ele:.1f} dB, timing advance {r.timing_advance} "
@@ -1492,6 +1686,11 @@ def main():
             good = sum(x == y for x, y in zip(e.showtime_packets, other.config.packets))
             print(f"  receives: {e.report.codewords} codewords, {e.report.corrected} corrected, "
                   f"{e.report.crc_errors} CRC errors, {good}/{len(other.config.packets)} packets")
+        if e.olr["requests"]:
+            moved = sorted({k for changes in e.olr["changes"] for k, _, _ in changes})
+            print(f"  bit swaps: {e.olr['requests']} requested, {e.olr['resent']} resent, "
+                  f"{e.olr['deferred']} deferred, {e.olr['rx_swaps']} done; "
+                  f"{len(moved)} subcarriers changed")
     print(f"{result.symbols} symbols simulated; SHOWTIME: {result.showtime}")
 
 
