@@ -220,6 +220,15 @@ def _nearest(z, b):
                             best = (d, inverse[p])
             if best:
                 break
+        if best is None:
+            # Beyond a corner of a large cross constellation (15 bits: the
+            # missing corners are wider than the search reaches): the
+            # nearest point of the whole coset, lowest label on a tie.
+            for (x, y), label in sorted(inverse.items(), key=lambda item: item[1]):
+                if x % 4 == rx and y % 4 == ry:
+                    d = (x - px) ** 2 + (y - py) ** 2
+                    if best is None or d < best[0]:
+                        best = (d, label)
         result.append(best)
     return result
 

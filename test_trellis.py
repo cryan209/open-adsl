@@ -140,5 +140,35 @@ class LoadingTests(unittest.TestCase):
         self.assertGreater(o.bits("down", 2), 1600 - 8 * 3)
 
 
+
+class FarPointTests(unittest.TestCase):
+    """Received points far outside a constellation, as after an impulse."""
+
+    def test_nearest_beyond_a_cross_corner(self):
+        # The 15-bit cross leaves out corners wider than the local search
+        # reaches; each coset still gets its nearest point.
+        _, inverse, scale, _ = constellation(15)
+        rng = random.Random(1)
+        for _ in range(300):
+            z = complex(rng.gauss(0, 3), rng.gauss(0, 3))
+            px, py = z.real / scale, z.imag / scale
+            for c, (d, label) in enumerate(trellis._nearest(z, 15)):
+                rx, ry = (3 if c & 2 else 1), (3 if c & 1 else 1)
+                best = min((x - px) ** 2 + (y - py) ** 2
+                           for x, y in inverse if x % 4 == rx and y % 4 == ry)
+                self.assertEqual(d, best)
+                x, y = next(p for p, v in inverse.items() if v == label)
+                self.assertEqual((x % 4, y % 4), (rx, ry))
+
+    def test_decoder_survives_an_impulse(self):
+        table = tuple(Entry(15, 512) for _ in range(40))
+        bits = {i: e.bits for i, e in enumerate(table, 1)}
+        stream = random.Random(2).getrandbits(trellis.data_bits(bits))
+        points = trellis.encode_bits(stream, table)
+        hit = {k: z * (8 if k % 7 == 0 else 1) for k, z in points.items()}
+        self.assertIsInstance(trellis.decode_bits(hit, table), int)
+        self.assertEqual(trellis.decode_bits(points, table), stream)
+
+
 if __name__ == "__main__":
     unittest.main()

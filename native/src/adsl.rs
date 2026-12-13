@@ -86,6 +86,19 @@ unsafe fn nearest(c: &Constellations, re: f64, im: f64, b: usize) -> [(f64, u32)
                 break;
             }
         }
+        if best.is_none() {
+            // Beyond a corner of a large cross constellation: the nearest
+            // point of the whole coset, lowest label on a tie (as trellis.py).
+            for label in 0..1u32 << b {
+                let (x, y) = c.point(b, label);
+                if (x as i64).rem_euclid(4) == rx && (y as i64).rem_euclid(4) == ry {
+                    let d = sq(x as f64 - px) + sq(y as f64 - py);
+                    if best.map_or(true, |(bd, _)| d < bd) {
+                        best = Some((d, label));
+                    }
+                }
+            }
+        }
         if let Some(v) = best {
             *slot = v;
         }

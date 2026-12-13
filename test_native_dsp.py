@@ -161,11 +161,9 @@ class NativeG992Tests(unittest.TestCase):
             stream = rng.getrandbits(trellis.data_bits(bits))
             a, b = both(lambda: list(trellis.encode_bits(stream, table).items()))
             self.assertEqual(a, b)
-            z = {k: v + complex(rng.gauss(0, 0.2), rng.gauss(0, 0.2)) for k, v in a}
-            try:
-                a, b = both(lambda: trellis.decode_bits(z, table))
-            except TypeError:       # Python's _nearest finds no point (see trellis.py).
-                continue
+            noise = rng.choice((0.2, 1.0, 3.0))     # 3: well past the 15-bit cross's corners.
+            z = {k: v + complex(rng.gauss(0, noise), rng.gauss(0, noise)) for k, v in a}
+            a, b = both(lambda: trellis.decode_bits(z, table))
             self.assertEqual(a, b)
         with self.assertRaises(ValueError):
             trellis.encode_bits(1 << 4000, table)
