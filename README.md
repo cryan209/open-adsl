@@ -112,14 +112,33 @@ With `--framed N`, each direction carries N Ethernet-sized packets in the
 (`vdsl2_pmstc.py`): mux data frames with the OH frame (CRC, Syncbyte,
 indicator bits, NTR and HDLC eoc messages), the scrambler, Reed-Solomon
 code and the I x D convolutional interleaver on one latency path, with
-framing checked against Table 9-8 and the clause 9 rules. Initialization
-is not modelled yet; the module notes list what else they leave out.
+framing checked against Table 9-8 and the clause 9 rules. The module
+notes list what they leave out.
 
 ```sh
 python3 vdsl2_link.py --metres 500
 python3 vdsl2_link.py --profile 8b --metres 1000 --trellis
 python3 vdsl2_link.py --profile 12a --plan 997 --no-us0
 python3 vdsl2_link.py --framed 30
+```
+
+`vdsl2_init.py` runs the G.993.2 channel analysis and exchange phase
+between a VTU-O and a VTU-R that share only the two lines. O-P-MEDLEY and
+R-P-MEDLEY carry the special operations channel (`vdsl2_soc.py`): HDLC
+frames in RQ mode, two octets per symbol on 4-QAM under the quadrant
+scrambler, with segmentation, ACK-SEG and repeat requests. Over it go
+O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD in their
+clause 12 field layouts (`vdsl2_messages.py`). Each receiver estimates SNR
+on MEDLEY and sends its bits, gains, tone ordering, trellis choice and
+framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start SHOWTIME, which
+carries PTM packets with those settings. G.994.1, channel discovery and
+training are replaced by a short REVERB and SEGUE. Profile 8b takes about
+a minute, mostly sending the 5.6 KB R-PMD at two octets a symbol; 12a and
+17a take several minutes.
+
+```sh
+python3 vdsl2_init.py --metres 500
+python3 vdsl2_init.py --profile 12a --metres 800 --no-trellis --margin 8
 ```
 
 ### Generate and inspect WAV vectors

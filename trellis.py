@@ -45,16 +45,31 @@ _BRANCHES = [[(u1, u2, next_state(s, u1, u2),
 _FORCE = [(((s >> 1) ^ (s >> 3)) & 1, (s >> 2) & 1) for s in range(16)]
 
 
+class G993Order(tuple):
+    """A G.993.2 tone ordering table t (10.3.1), as opposed to G.992.3's.
+
+    Without 1-bit tones t' = t and b' lists the zero-bit tones first, then
+    the loaded tones in t order; pairs are formed from the first non-zero
+    entry, with b'0 = 0 prepended when their count is odd (10.3.2.1).
+    """
+
+
 def pairs(bits, order=None):
     """4-D symbols as (x tone or None, y tone) in extraction order.
 
     With `order`, a G.992.3 tone ordering table (8.6.1, without 1-bit
     tones so t' = t): b'0 = 0 is prepended and consecutive entries pair up
-    (8.6.2.1); pairs of two zero-bit tones carry nothing.
+    (8.6.2.1); pairs of two zero-bit tones carry nothing. A G993Order
+    pairs by the G.993.2 rule instead.
     """
-    if order is not None:
+    if isinstance(order, G993Order):
+        if any(bits.get(k) == 1 for k in order):
+            raise ValueError("1-bit tones (G.993.2 t' reordering) are not modelled")
+        order = [k for k in order if bits.get(k)]
+    elif order is not None:
         return _ordered_pairs(bits, order)
-    order = tone_order(bits)
+    else:
+        order = tone_order(bits)
     if len(order) < 2 * ZERO_FORCED:
         raise ValueError("trellis coding needs at least four loaded tones")
     head = [(None, order[0])] if len(order) % 2 else []

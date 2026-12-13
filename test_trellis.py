@@ -79,6 +79,20 @@ class DecoderTests(unittest.TestCase):
                 frame = bytes(self.rng.randrange(256) for _ in range(size))
                 self.assertEqual(trellis.decode(trellis.encode(frame, table), table), frame)
 
+    def test_g993_2_tone_ordering(self):
+        # 10.3.2.1: zero-bit entries of b' carry nothing; the loaded tones pair
+        # in t order, with b'0 = 0 prepended when their count is odd.
+        bits = {1: 0, 2: 3, 3: 4, 4: 0, 5: 2, 6: 5, 7: 6}
+        order = trellis.G993Order((4, 1, 7, 2, 6, 3, 5))
+        self.assertEqual(trellis.pairs(bits, order), [(None, 7), (2, 6), (3, 5)])
+        self.assertEqual(trellis.data_bits(bits, order), (6 - 1) + (3 + 5 - 1) + (4 + 2 - 1) - 4)
+        table = table_for([bits[k] for k in range(1, 8)])
+        stream = self.rng.getrandbits(trellis.data_bits(bits, order))
+        points = trellis.encode_bits(stream, table, order)
+        self.assertEqual(trellis.decode_bits(points, table, order), stream)
+        with self.assertRaises(ValueError):
+            trellis.pairs({1: 1, 2: 1, 3: 2, 4: 2, 5: 2}, trellis.G993Order((1, 2, 3, 4, 5)))
+
     def test_viterbi_beats_uncoded_decisions_on_the_same_constellations(self):
         table = self.table(40, 6, 6)
         bits = {i: e.bits for i, e in enumerate(table, 1)}
