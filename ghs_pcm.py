@@ -134,9 +134,10 @@ class Receiver:
         bit = self.polarity(self.history[0], current) if len(self.history) == BPS else None
         self.history.append(current)
         phase = n % BPS
-        self.segment = None
+        self.segment = self.wire = None
         segment = self.frames[phase].bit(bit)
         if segment is not None and (segment != self.last_segment or n - self.last_segment_at >= BPS):
+            self.wire = self.frames[phase].wire
             self.segment = self.last_segment = segment
             self.last_segment_at = n
         if bit is None:

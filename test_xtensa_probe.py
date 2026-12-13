@@ -1,10 +1,13 @@
 """Synthetic coefficient and IFFT model checks, opt-in execution on the pinned image."""
 import cmath
+import io
 import math
 import os
 import random
 import struct
 import unittest
+from types import SimpleNamespace
+from unittest.mock import Mock, call, patch
 
 import xtensa_probe as probe
 from xtensa_disasm import walk
@@ -26,6 +29,62 @@ def dft(x, sign):
 def noise(seed, n=1024):
     rng = random.Random(seed)
     return [(rng.randint(-32768, 32767), rng.randint(-32768, 32767)) for _ in range(n)]
+
+
+class DebugChannelTests(unittest.TestCase):
+    def guest(self, initial):
+        guest = object.__new__(probe.Guest)
+        guest.proc = SimpleNamespace(stdin=io.BytesIO())
+        guest.buffer = bytearray(initial)
+        return guest
+
+    def test_continue_handles_fragmented_stop(self):
+        guest = self.guest(b"+$T")
+
+        def fill():
+            self.assertEqual(guest.deadline, 30 + guest.TIMEOUT)
+            guest.buffer.extend(b"05#b9")
+
+        guest.fill = fill
+        with patch("xtensa_probe.time.monotonic", side_effect=[10, 20, 30]):
+            self.assertFalse(guest.continue_for(0.1))
+        self.assertEqual(guest.proc.stdin.getvalue(), b"$c#63+")
+
+    def test_continue_sends_interrupt_only_when_no_stop_arrives(self):
+        guest = self.guest(b"+")
+
+        def fill():
+            if not guest.proc.stdin.getvalue().endswith(b"\x03"):
+                raise TimeoutError()
+            guest.buffer.extend(b"$S02#b5")
+
+        guest.fill = fill
+        self.assertTrue(guest.continue_for(0.1))
+        self.assertEqual(guest.proc.stdin.getvalue(), b"$c#63\x03+")
+
+    def test_bad_stop_packets(self):
+        for payload, error in [(b"?T05#b9", "packet start"),
+                               (b"$T05#00", "checksum mismatch"),
+                               (b"$W00#b7", "unexpected QEMU stop")]:
+            with self.subTest(payload=payload):
+                guest = self.guest(b"+" + payload)
+                with self.assertRaisesRegex(RuntimeError, error):
+                    guest.continue_for(0.1)
+
+    def test_memory_reads_cross_packet_boundary(self):
+        guest = self.guest(b"")
+        guest.command = Mock(side_effect=["aa" * 0x800, "beef"])
+        self.assertEqual(guest.read_memory(0x1000, 0x802), b"\xaa" * 0x800 + b"\xbe\xef")
+        self.assertEqual(guest.command.call_args_list, [call("m1000,800"), call("m1800,2")])
+
+    def test_memory_read_rejects_incomplete_and_error_replies(self):
+        for reply in ("", "aa", "aabbcc", "E14"):
+            with self.subTest(reply=reply):
+                guest = self.guest(b"")
+                guest.command = Mock(return_value=reply)
+                with self.assertRaisesRegex(RuntimeError, "guest read at 0x1000"):
+                    guest.read_memory(0x1000, 2)
+                guest.command.assert_called_once_with("m1000,2")
 
 
 class ProbeTests(unittest.TestCase):

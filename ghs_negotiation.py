@@ -101,6 +101,10 @@ def decode_modes(segment):
     Par(2) blocks for modes the bench does not implement (G.992.2 and
     reserved bits) are parsed by their delimiting bits and ignored (§9.2.3).
     """
+    # The two-octet ACK(1) is unchanged in the observed revision 3
+    # exchange (§9.3.2). Keep parameter-bearing messages revision 1 only.
+    if segment == bytes([Message.ACK, 3]):
+        return Message.ACK, {}
     if len(segment) < 2 or segment[1] != 1:
         raise ValueError("expected a revision 1 message")
     message = Message(segment[0])
@@ -114,15 +118,22 @@ def decode_modes(segment):
     else:
         position, npar = 10, 0x84  # Skip the vendor ID.
     expected = EMPTY_PARAMETERS + bytes([npar])
-    if segment[position:position + 3] != expected:
+    # G.994.1 (1999) Table 8, §9.5. Bit 7 announces trailing
+    # non-standard blocks. They are not standard mode advertisements.
+    identification = segment[position:position + 3]
+    nonstandard = identification == bytes([0xc0, 0x80, npar])
+    if not nonstandard and identification != expected:
         raise ValueError("unsupported identification or standard parameters")
     rest = segment[position + 3:]
-    if not rest or not rest[0] & 0x80:
-        raise ValueError("expected a one-octet SPar(1) block")
-    spar, rest = rest[0], rest[1:]
+    # Each SPar(1) octet adds seven mode bits. Visit advertised
+    # modes in wire order, including later standards such as G.993.2.
+    end = next((i for i, b in enumerate(rest) if b & 0x80), None)
+    if end is None:
+        raise ValueError("unterminated SPar(1) block")
+    spar, rest = rest[:end+1], rest[end+1:]
     modes = {}
-    for bit in range(7):
-        if not spar & (1 << bit):
+    for bit in range(7 * len(spar)):
+        if not spar[bit // 7] & (1 << (bit % 7)):
             continue
         end = next((i for i, octet in enumerate(rest) if octet & 0x80), None)
         if end is None:
@@ -131,8 +142,17 @@ def decode_modes(segment):
         if bit < len(MODES):
             annex = MODES[bit]
             modes[annex] = _check(message, annex, block)
+    if nonstandard:
+        if not rest or not rest[0]:
+            raise ValueError("missing non-standard information blocks")
+        count, rest = rest[0], rest[1:]
+        for _ in range(count):
+            # Two country octets and four provider octets are mandatory.
+            if not rest or rest[0] < 6 or len(rest) <= rest[0]:
+                raise ValueError("invalid non-standard block length")
+            rest = rest[1 + rest[0]:]
     if rest:
-        raise ValueError("trailing octets after the last Par(2) block")
+        raise ValueError("trailing octets after the last parameter block")
     if message is Message.MS and len(modes) > 1:
         raise ValueError("MS must select a single mode")
     return message, modes

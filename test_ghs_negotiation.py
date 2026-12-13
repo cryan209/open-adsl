@@ -5,6 +5,26 @@ from ghs_pcm import simulate_negotiation
 
 
 class NegotiationTests(unittest.TestCase):
+    def test_nonstandard_blocks_do_not_invent_modes(self):
+        header = bytes.fromhex("0301b500000000000000c0808480")
+        blocks = bytes.fromhex("0207b50000000000010ab500000000001413c13a")
+        self.assertEqual(decode(header + blocks), (Message.CLR, AnnexA(0)))
+        for suffix in (b"", b"\x00", b"\x01\x05abcde", blocks[:-1],
+                       blocks + b"!", b"\x03" + blocks[1:]):
+            with self.assertRaises(ValueError):
+                decode(header + suffix)
+        standard = encode(Message.CL, DEFAULT_CAPABILITIES)
+        mixed = standard[:10] + b"\xc0" + standard[11:] + blocks
+        self.assertEqual(decode(mixed), (Message.CL, DEFAULT_CAPABILITIES))
+        with self.assertRaises(ValueError):
+            decode(standard + blocks)
+
+    def test_revision_three_short_ack_only(self):
+        self.assertEqual(decode(bytes.fromhex("1003")), (Message.ACK, AnnexA(0)))
+        for bad in ("100300", "0303", "1000"):
+            with self.assertRaises(ValueError):
+                decode(bytes.fromhex(bad))
+
     def test_wire_fields(self):
         vectors = (
             (Message.CLR, DEFAULT_CAPABILITIES, "0301000000000000000080808481d3"),

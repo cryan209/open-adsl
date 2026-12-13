@@ -133,7 +133,7 @@ class BitLane:
     def reset(self):
         self.shift = self.fill = self.flags = self.count = 0
         self.body = bytearray()
-        self.pending = None
+        self.pending = self.wire = None
 
     def bit(self, bit):
         if bit is None:
@@ -156,9 +156,11 @@ class BitLane:
             result, self.pending = self.pending, None
             if self.body and self.flags >= 3:
                 try:
-                    candidate = unframe(b"~~~" + bytes(self.body) + b"~~")
+                    wire = b"~~~" + bytes(self.body) + b"~~"
+                    candidate = unframe(wire)
                     if len(candidate) >= 2:  # G.994.1 §3.7: four octets including FCS.
                         self.pending = candidate
+                        self.wire = wire
                 except ValueError:
                     pass
             self.flags = self.flags + 1 if not self.body else 1

@@ -107,7 +107,7 @@ def framed_symbols(path, profile, packets):
 
 def run_direction(direction, *, loop=None, delay=3000, noise_psd=-140.0, margin_db=6.0,
                   coded=False, symbols=4, seed=1, profile=PROFILE, framed=False, packets=(),
-                  depth=8, eoc=()):
+                  depth=8, eoc=(), tx_fcs=ptm_tc.fcs, rx_fcs=ptm_tc.fcs):
     psd = transmit_psd(direction, profile)
     line = base.Line(direction, loop, delay, noise_psd, seed, profile, psd=psd)
     reverb = reverb_bins(direction, profile)
@@ -130,7 +130,8 @@ def run_direction(direction, *, loop=None, delay=3000, noise_psd=-140.0, margin_
     path = pms_rx = ptm_rx = None
     if framed:
         path = vdsl2_pmstc.choose(capacity, profile, direction=direction, d=depth)
-        ptm_tx, ptm_rx = ptm_tc.Transmitter(), ptm_tc.Receiver()
+        ptm_tx = ptm_tc.Transmitter(checksum=tx_fcs)
+        ptm_rx = ptm_tc.Receiver(checksum=rx_fcs)
         for packet in packets:
             ptm_tx.send(packet)
         pms_tx = vdsl2_pmstc.Transmitter(

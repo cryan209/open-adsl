@@ -337,6 +337,26 @@ apiReset (8), apiSetSystemInfo (9), apiPortStatus (192) and apiVersions (198).
 
 #### Starting a line
 
+Run a line startup check against the image with the same prerequisites as
+the boot tests above.
+
+```sh
+python3 bme_boot.py --line
+python3 bme_boot.py --line --profile 18 --modes 1 --tones 0x11 --board 1
+```
+
+The first command uses profile 1. It exits zero when the first two requests
+succeed, enable has no explicit error, and the firmware logs both G.hs idle
+and a normal G.hs attempt without shutdown. The JSON includes the settings,
+reply status bytes in decimal (null for no reply), tick count and log.
+The runner stops sending commands on a rejection or timeout. The optional
+positional seconds limit applies to the initial 150-tick boot only.
+
+The second command is a negative control. With this minimal system payload,
+profiles 3, 4 and 18 returned 139 (0x8b) and logged missing LOS tones.
+The profile selects system payload byte 61. The other three options affect
+only the later port request, so changing them cannot fix that rejection.
+
 `Boot.start_line` sends three ops, and each step needed something modelled
 or found:
 
@@ -349,7 +369,8 @@ or found:
    (active) is clear, or if bit 12 and bit 8 (done) are both set. Without
    completion it logged `Selected DMA Channel not available 0` and shut down
    with errno 314. The harness sets done and raises interrupt 20 + ch at the
-   tick after a start. No data moves. The firmware then loads microcode into two
+   tick after a start. These startup transfers still move no data.
+   The firmware then loads microcode into two
    engines, `FMC: CorrCRC Merged` to 0xe00a8000 and `DMC: INM changes ported
    to AVx180` to 0xe00b0000, with data at 0xe0008040 and 0xe0020040. The
    FMC data overwrites the `0xc0de` heartbeat at 0xe0008194, which then
@@ -369,13 +390,77 @@ or found:
    700 and 800 and `Try Normal GHS`. No reply to this op has been seen.
    apiActivate afterwards returns 0x82 and logs `startLine: 130`.
 
-The line then waits in G.hs idle for 1,000 ticks and logs nothing more. On
-this build the Xtensa core is the controller: the sample FIFOs, the DMA
-and the microcoded FMC, DMC and RMC engines carry the signal. Their
-microcode has not been decoded. Reaching G.hs needs a receive sample path
-through them, or a model of what they report to the core.
+### Live G.hs receive test
 
-The register semantics above come from the firmware's accesses only.
+```sh
+python3 bme_boot.py --c-tones
+OPEN_ADSL_XTENSA_TEST=1 python3 -m unittest test_bme_boot.LineTests.test_live_a43_receiver
+```
+
+This boots profile 1 and sends 48 silent windows followed by 64 windows of
+A43 C-TONES in the same guest. The JSON `receive` field records how many
+reports reached DMA and whether the firmware logged signal detection.
+A pass requires every report to transfer and detection only after C-TONES.
+The guest runs from reset without redirecting its PC to a detector.
+
+The minimal `--line` payload leaves byte 80 zero. In that case the firmware
+can print `Try Normal GHS` and still sit idle indefinitely. The parser at
+component offset 0xd7fa9 reads byte 80. At 0xd3c4d a zero flag replaces the
+start event with 109, which skips the normal receiver path for mode 1.
+With `--ghs-sets 4` the firmware starts the A43 path. The CPE6 driver writes
+1 to registers 12 and 13 and polls register 7 bit 16 and register 15 bit 4.
+The emulator reports ADC and DAC calibration complete immediately. Missing
+completion caused shutdown 304. The driver also uses halfword-aligned
+32-bit accesses to FMC data RAM.
+
+The link task configures BFIFO at 0xc5000008 on DMA channel 3. The first
+descriptors request 0x1904 bytes and later ones 0x304. The emulator holds
+the transfer until input is available, writes the guest's chosen buffer,
+then raises interrupt 23. The guest advances its own 16-slot ring at
+0x403f61e8 and delivers event 317 to the link task. The producer and
+consumer indices are at 0x40191e78 and 0x40191e74.
+
+Use `boot.queue_ghs(samples)` for normalized 1.104 MHz PCM in multiples of
+256 samples. Each window produces a type-3 report with signed big-endian
+complex bins around tones 40, 56 and 64. The guest routine at component
+offset 0xd918 accumulates eight reports and compares bins 3, 10 and 17
+against their six neighbours each. The decision and the resulting
+`signal Det for Set` message come from the firmware. For direct report
+tests, `boot.queue_bfifo(report)` accepts 0x304 bytes including the header.
+
+This models only the detector input. Bin scaling, phase convention and one
+report per timer tick are bench assumptions. Unused bins are zero-filled.
+The model does not execute the receive microcode or reproduce real-time
+line timing. A longer run reached gain control with zero reported RMS.
+A transmitted handshake response and SHOWTIME remain unverified.
+
+### Receive FIFO diagnostic capture
+
+```sh
+OPEN_ADSL_XTENSA_TEST=1 python3 -m unittest -v test_bme_boot.AfifoTests
+```
+
+`bme_boot.capture_afifo(snapshot)` takes exactly 32 KiB of bytes and returns
+the diagnostic buffer read back from guest RAM. Each call boots a disposable
+guest. During system setup the harness breaks just after the entry instruction
+of the AFIFO initializer (component offset 0xe4483). It redirects execution
+to the capture block at offset 0x450ba and stops at 0x450cb after the copy
+returns. This deliberately bypasses the diagnostic command dispatcher.
+The guest cannot resume normal line startup from this point.
+
+The firmware passes source 0xc4000000, destination 0x4033fd40 and count
+0x8000 to 0x400f550c. The observed channel 0 control word is 0x1fff1001
+for each of four consecutive 8192-byte transfers. Registers +0x80 and
++0xc0 hold source and destination, both advancing by 0x2000. The harness
+copies the requested slice before signalling completion. Other DMA sources
+still receive completion only.
+
+The test supplies eight DBPSK symbols from `ghs.modulate` as big-endian
+signed 16-bit samples. This packing is a bench convention. The capture
+checks byte transport, and the Python demodulator uses a separate reference
+symbol to check the result. The firmware does not demodulate this buffer.
+No AFIFO DMA reads were observed in ordinary profile-1 G.hs startup.
+The running receiver uses the separate BFIFO path above.
 
 ### Engine microcode
 

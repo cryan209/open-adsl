@@ -86,19 +86,67 @@ class Guest:
         del self.buffer[:end+len(mark)]
         return data
 
-    def command(self, request):
+    def send(self, data):
+        self.proc.stdin.write(data)
+        self.proc.stdin.flush()
+
+    def request(self, request):
         self.deadline = time.monotonic() + self.TIMEOUT
         body = request.encode("ascii")
-        self.proc.stdin.write(b"$"+body+b"#%02x" % (sum(body) % 256))
-        self.proc.stdin.flush()
-        if self.read(2) != b"+$":
+        self.send(b"$"+body+b"#%02x" % (sum(body) % 256))
+        if self.read() != b"+":
             raise RuntimeError("QEMU packet rejected")
+
+    def reply(self, start):
+        if start != b"$":
+            raise RuntimeError(f"invalid QEMU packet start: {start!r}")
         reply = self.read_until(b"#")
-        if int(self.read(2), 16) != sum(reply) % 256:
+        checksum = self.read(2)
+        if checksum.lower() != b"%02x" % (sum(reply) % 256):
             raise RuntimeError("QEMU checksum mismatch")
-        self.proc.stdin.write(b"+")
-        self.proc.stdin.flush()
+        self.send(b"+")
         return reply.decode("ascii")
+
+    def command(self, request):
+        self.request(request)
+        return self.reply(self.read())
+
+    def continue_for(self, seconds):
+        """Resume until a guest stop or a host timeout. True if we sent Ctrl-C."""
+        self.request("c")
+        self.deadline = time.monotonic() + seconds
+        interrupted = False
+        try:
+            start = self.read()
+        except TimeoutError:
+            self.send(b"\x03")
+            interrupted = True
+            self.deadline = time.monotonic() + self.TIMEOUT
+            start = self.read()
+        # A reply may start just before the run deadline. Give its body a
+        # full packet timeout rather than interrupting a guest already stopped.
+        self.deadline = time.monotonic() + self.TIMEOUT
+        reply = self.reply(start)
+        if len(reply) < 3 or reply[0] not in "ST" or any(
+                c not in "0123456789abcdefABCDEF" for c in reply[1:3]):
+            raise RuntimeError(f"unexpected QEMU stop reply: {reply!r}")
+        return interrupted
+
+    def read_memory(self, address, size):
+        """Read exactly size bytes, limiting each reply to one QEMU packet."""
+        out = bytearray()
+        for offset in range(0, size, 0x800):
+            count = min(size - offset, 0x800)
+            addr = address + offset
+            reply = self.command(f"m{addr:x},{count:x}")
+            try:
+                data = bytes.fromhex(reply)
+            except ValueError as exc:
+                raise RuntimeError(f"guest read at {addr:#x} failed: {reply!r}") from exc
+            if len(data) != count or len(reply) != 2 * count:
+                raise RuntimeError(f"guest read at {addr:#x} returned {len(data)} bytes, expected {count}")
+            out.extend(data)
+        return bytes(out)
 
     def get(self, index):
         return int(self.command(f"p{index:x}"), 16)
@@ -338,7 +386,7 @@ class FFTGuest:
             raise RuntimeError("memory write failed")
 
     def read(self, address, size):
-        return bytes.fromhex(self.guest.command(f"m{BASE+address:x},{size:x}"))
+        return self.guest.read_memory(BASE+address, size)
 
     def call(self, target, args):
         # a10 onwards become the callee's a2 onwards.

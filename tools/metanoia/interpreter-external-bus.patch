@@ -1,0 +1,77 @@
+diff --git a/source/dsp56kEmu/dsp.cpp b/source/dsp56kEmu/dsp.cpp
+index 2fec643..26cb495 100644
+--- a/source/dsp56kEmu/dsp.cpp
++++ b/source/dsp56kEmu/dsp.cpp
+@@ -13,6 +13,7 @@
+ #include "aar.h"
+ #include "debuggerinterface.h"
+ #include "dspconfig.h"
++#include "externalbusdevice.h"
+ #include "interrupts.h"
+ #include "opcodecycles.h"
+ 
+@@ -651,7 +652,7 @@ namespace dsp56k
+ 
+ 		const auto& func = opCache.op;
+ 
+-		while( reg.lc.var > 0 )
++		while( reg.lc.var > 0 && !m_terminate.load(std::memory_order_relaxed) )
+ 		{
+ 			--reg.lc.var;
+ 			(this->*func)(op);
+@@ -1166,6 +1167,15 @@ namespace dsp56k
+ 	//
+ 	bool DSP::memWrite( EMemArea _area, TWord _offset, TWord _value )
+ 	{
++		if ((_area == MemArea_X || _area == MemArea_Y) && m_externalBusDevice)
++		{
++			const auto& config = getJit().getConfig();
++			if (_offset >= config.externalBusBegin && _offset < config.externalBusEnd)
++			{
++				m_externalBusDevice->write(_area, _offset, _value & 0xffffff);
++				return true;
++			}
++		}
+ 		aarTranslate(_area, _offset);
+ 		return mem.dspWrite( _area, _offset, _value );
+ 	}
+@@ -1225,6 +1235,12 @@ namespace dsp56k
+ 	//
+ 	dsp56k::TWord DSP::memRead( EMemArea _area, TWord _offset ) const
+ 	{
++		if ((_area == MemArea_X || _area == MemArea_Y) && m_externalBusDevice)
++		{
++			const auto& config = getJit().getConfig();
++			if (_offset >= config.externalBusBegin && _offset < config.externalBusEnd)
++				return m_externalBusDevice->read(_area, _offset) & 0xffffff;
++		}
+ 		// app may access the instruction cache on the DSP 56362? not sure about this, not clear for me in the docs
+ 
+ 	// 	if( _area == MemArea_P && sr_test(SR_CE) )
+diff --git a/source/dsp56kEmu/externalbusdevice.h b/source/dsp56kEmu/externalbusdevice.h
+index c692108..1685978 100644
+--- a/source/dsp56kEmu/externalbusdevice.h
++++ b/source/dsp56kEmu/externalbusdevice.h
+@@ -28,5 +28,9 @@ namespace dsp56k
+ 
+ 		virtual TWord read(TWord _addr) = 0;
+ 		virtual void write(TWord _addr, TWord _value) = 0;
++
++		// Interpreter accesses retain their X/Y address space.
++		virtual TWord read(EMemArea, TWord _addr) { return read(_addr); }
++		virtual void write(EMemArea, TWord _addr, TWord _value) { write(_addr, _value); }
+ 	};
+ }
+diff --git a/source/dsp56kEmu/peripherals.h b/source/dsp56kEmu/peripherals.h
+index 05c8163..504843d 100644
+--- a/source/dsp56kEmu/peripherals.h
++++ b/source/dsp56kEmu/peripherals.h
+@@ -135,7 +135,7 @@ namespace dsp56k
+ 		PeripheralType m_type;
+ 	};
+ 
+-	class PeripheralsNop final : public IPeripherals
++	class PeripheralsNop : public IPeripherals
+ 	{
+ 	public:
+ 		PeripheralsNop() : IPeripherals(PeripheralType::PeripheralsNop) {}

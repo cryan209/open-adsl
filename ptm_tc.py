@@ -56,17 +56,18 @@ def to_bearer(data):
 from_bearer = to_bearer
 
 
-def tc_frame(packet):
+def tc_frame(packet, *, checksum=fcs):
     """The packet and its TC-CRC."""
     if len(packet) < MIN_PACKET:
         raise ValueError(f"packets must be at least {MIN_PACKET} octets (no short packets)")
-    return bytes(packet) + fcs(packet).to_bytes(2, "little")
+    return bytes(packet) + checksum(packet).to_bytes(2, "little")
 
 
 class Transmitter:
     """Packets in, a stream of 65-octet codewords out (pulled by count)."""
 
-    def __init__(self):
+    def __init__(self, *, checksum=fcs):
+        self.checksum = checksum
         self.queue = deque()
         self.current = b""       # Octets of the frame in progress still to send.
         self.started = False
@@ -74,7 +75,7 @@ class Transmitter:
         self.codewords = 0
 
     def send(self, packet):
-        self.queue.append(tc_frame(packet))
+        self.queue.append(tc_frame(packet, checksum=self.checksum))
 
     def codeword(self):
         self.codewords += 1
@@ -120,7 +121,8 @@ class Receiver:
 
     LOCK, UNLOCK = 2, 2
 
-    def __init__(self, on_packet=None):
+    def __init__(self, on_packet=None, *, checksum=fcs):
+        self.checksum = checksum
         self.on_packet = on_packet or (lambda packet: None)
         self.report = Report()
         self.buffer = bytearray()
@@ -195,7 +197,7 @@ class Receiver:
 
     def _finish(self, frame):
         packet, crc = frame[:-2], frame[-2:]
-        if len(frame) < 2 or fcs(packet).to_bytes(2, "little") != crc:
+        if len(frame) < 2 or self.checksum(packet).to_bytes(2, "little") != crc:
             self.report.crc_errors += 1
             return
         self.report.packets += 1

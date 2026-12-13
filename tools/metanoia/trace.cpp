@@ -1,0 +1,451 @@
+#include "dsp56kEmu/dsp.h"
+#include "dsp56kEmu/externalbusdevice.h"
+#include "dsp56kEmu/peripherals.h"
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <set>
+using namespace dsp56k;
+
+// These external registers are only zero-initialized latches. Their hardware
+// functions and power-on values are unknown. Stop at any other external address.
+class BootBus final : public IExternalBusDevice {
+public:
+    explicit BootBus(Memory& memory) : memory(memory) {}
+
+    DSP* cpu = nullptr;
+    unsigned step = 0;
+    bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
+    bool probeFff8 = false, probeFff0Clear = false;
+    unsigned fffdCount = 0, fffdUploadCount = 0;
+    bool countSampleUsed = false;
+    unsigned yBlocks = 0;
+    unsigned accesses = 0;
+
+    TWord read(TWord addr) override { return read(MemArea_X, addr); }
+    void write(TWord addr, TWord value) override { write(MemArea_X, addr, value); }
+
+    TWord read(EMemArea area, TWord addr) override {
+        if (unsupported) return 0;
+        finishYPort();
+        if (area == MemArea_Y && addr == 0xfffd17 && fffdWrites == fffdSize && fffdControls == 2) {
+            const auto pc = cpu->getCurrentInstructionPC();
+            if (fffdCount && !countSampleUsed) {
+                countSampleUsed = true;
+                firstCountPC = pc;
+                ++accesses;
+                printf("COUNT-PROBE step=%u pc=%06x R Y:fffd17 = %06x (one-shot)\n", step, pc, fffdCount);
+                logTable("before");
+                return fffdCount;
+            }
+            if (fffdUploadCount && countSampleUsed && !uploadSampleUsed && pc == firstCountPC + 3) {
+                uploadSampleUsed = true;
+                ++accesses;
+                printf("UPLOAD-PROBE step=%u pc=%06x R Y:fffd17 = %06x (one-shot)\n", step, pc, fffdUploadCount);
+                logTable("before-upload");
+                return fffdUploadCount;
+            }
+        }
+        TWord value = 0;
+        if (area == MemArea_Y && takeFff8(addr, 'R', value)) return value;
+        auto reg = find(area, addr, 'R');
+        if (!reg) return 0;
+        if (!reg->read) log('R', addr, reg->value);
+        reg->read = true;
+        return reg->value;
+    }
+
+    void write(EMemArea area, TWord addr, TWord value) override {
+        if (unsupported) return;
+        finishYPort();
+        if (area == MemArea_Y && value == 0 && isYInit(addr)) {
+            ++accesses;
+            printf("PROBE step=%u pc=%06x W Y:%06x = 000000\n", step, cpu->getCurrentInstructionPC(), addr);
+            return;
+        }
+        if (area == MemArea_Y && (takeTransferWord(addr, value) || takePackedWord(addr, value)
+                                  || takeFffdWrite(addr, value) || takeFff8(addr, 'W', value)
+                                  || takeFff0Clear(addr, value))) return;
+        auto reg = find(area, addr, 'W', value);
+        if (!reg) return;
+        if (!reg->written || reg->value != value) log('W', addr, value);
+        reg->value = value;
+        reg->written = true;
+    }
+
+    void traceOnChipY(TWord addr, TWord value) {
+        if (fff8Ops && addr == 0xfffffd) {
+            finishYPort();
+            yPortActive = true;
+            printf("Y-PORT step=%u pc=%06x W Y:fffffd = %06x (stub)\n",
+                   step, cpu->getCurrentInstructionPC(), value);
+        } else if (yPortActive && addr == 0xfffffc) {
+            if (yPortWords == 0) yPortFirst = value;
+            else if (value != yPortLast) ++yPortChanges;
+            yPortLast = value;
+            if (++yPortWords <= 4)
+                printf("Y-PORT step=%u pc=%06x W Y:fffffc = %06x (stub)\n",
+                       step, cpu->getCurrentInstructionPC(), value);
+        }
+        if (uploadSampleUsed && (addr == 0xffffc4 || addr == 0xffffc5 || addr == 0xffffc7)) {
+            if (addr == 0xffffc7 && value == 0x400008) uploadFinished = true;
+            printf("UPLOAD step=%u pc=%06x W Y:%06x = %06x (stub)\n",
+                   step, cpu->getCurrentInstructionPC(), addr, value);
+            return;
+        }
+        if (!fffdWrites || addr != 0xffffc5) return;
+        if ((fffdControls == 0 && value == 0x100000) || (fffdControls == 1 && value == 0x103800))
+            ++fffdControls;
+        else fffdControls = 3; // A different sequence cannot arm the sample.
+        printf("FFFD step=%u pc=%06x W Y:ffffc5 = %06x (stub)\n",
+               step, cpu->getCurrentInstructionPC(), value);
+    }
+
+    void finishYPort() {
+        if (!yPortActive) return;
+        printf("Y-PORT-DONE words=%u", yPortWords);
+        if (yPortWords)
+            printf(" first=%06x last=%06x changes=%u", yPortFirst, yPortLast, yPortChanges);
+        puts("");
+        yPortActive = false;
+        yPortWords = yPortChanges = 0;
+    }
+
+    void logTable(const char* phase) const {
+        printf("TABLE %s X:000200", phase);
+        for (unsigned i = 0; i <= fffdCount; ++i)
+            printf(" %06x", memory.get(MemArea_X, 0x200 + i));
+        puts("");
+    }
+
+private:
+    Memory& memory;
+    TWord firstCountPC = 0xffffff;
+    bool uploadSampleUsed = false, uploadFinished = false;
+    bool yPortActive = false;
+    unsigned yPortWords = 0, yPortChanges = 0;
+    TWord yPortFirst = 0, yPortLast = 0;
+    unsigned fff8Ops = 0, fff0Cleared = 0;
+    TWord fff828 = 0;
+    struct Latch { TWord value = 0; bool read = false, written = false; };
+    Latch latches[2];
+    static constexpr unsigned transferSize = 24, packedSize = 5, fffdSize = 15, fff8Size = 62;
+    static constexpr unsigned fff0ClearSize = 0x700;
+    unsigned transferWords = 0, packedWords = 0, fffdWrites = 0, fffdControls = 0;
+
+    bool takeFff0Clear(TWord addr, TWord value) {
+        if (!probeFff0Clear || fff8Ops != fff8Size || fff0Cleared >= fff0ClearSize
+                || addr != 0xfff000u + fff0Cleared || value != 0) return false;
+        ++fff0Cleared;
+        ++accesses;
+        if (fff0Cleared == fff0ClearSize)
+            printf("FFF0-CLEAR step=%u pc=%06x Y:fff000-%06x words=%u\n",
+                   step, cpu->getCurrentInstructionPC(), addr, fff0Cleared);
+        return true;
+    }
+
+    bool takeFff8(TWord addr, char op, TWord& value) {
+        // 0xa8 tags the sole read: replay the most
+        // recent Y:fff828 write just there, not an arbitrary MMIO read.
+        static constexpr unsigned seq[] = {
+            0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x1a, 0x1b, 0x06, 0x07,
+            0x40, 0x30, 0x41, 0x31, 0x42, 0x32, 0x43, 0x33, 0x34, 0x35,
+            0x36, 0x37, 0x44, 0x45, 0x46, 0x47, 0x48, 0x38, 0x20, 0x10,
+            0x21, 0x11, 0x22, 0x12, 0x13, 0x14, 0x15, 0x16, 0x23, 0x24,
+            0x25, 0x26, 0x27, 0x17, 0x28, 0x18, 0x1c, 0x08, 0x09, 0x0a,
+            0x0b, 0xa8, 0x28, 0x0c, 0x0d, 0x0e, 0x0f, 0x19, 0x1e, 0x1f, 0x1d, 0x19,
+        };
+        static_assert(sizeof(seq) / sizeof(seq[0]) == fff8Size);
+        if (!probeFff8 || !uploadFinished || fff8Ops >= fff8Size) return false;
+        auto item = seq[fff8Ops];
+        if (addr != 0xfff800u + (item & 0x7f) || op != (item & 0x80 ? 'R' : 'W')) return false;
+        if (addr == 0xfff828) {
+            if (op == 'W') fff828 = value;
+            else value = fff828;
+        }
+        ++fff8Ops;
+        ++accesses;
+        printf("FFF8 step=%u pc=%06x %c Y:%06x = %06x%s\n",
+               step, cpu->getCurrentInstructionPC(), op, addr, value, op == 'R' ? " (latch)" : "");
+        return true;
+    }
+
+    bool takeFffdWrite(TWord addr, TWord value) {
+        static constexpr unsigned offsets[] = {
+            0x00, 0x02, 0x04, 0x05, 0x06, 0x07, 0x09, 0x08,
+            0x10, 0x11, 0x14, 0x15, 0x16, 0x17, 0x18,
+        };
+        static_assert(sizeof(offsets) / sizeof(offsets[0]) == fffdSize);
+        if (!probeFffd || packedWords != packedSize || fffdWrites >= fffdSize
+                || addr != 0xfffd00u + offsets[fffdWrites]) return false;
+        ++fffdWrites;
+        ++accesses;
+        printf("FFFD step=%u pc=%06x W Y:%06x = %06x\n", step, cpu->getCurrentInstructionPC(), addr, value);
+        return true;
+    }
+
+    bool takePackedWord(TWord addr, TWord value) {
+        if (!probePacked || transferWords != transferSize || packedWords >= packedSize
+                || addr != 0xfffa00u + packedWords) return false;
+        ++packedWords;
+        ++accesses;
+        printf("PACKED step=%u pc=%06x W Y:%06x = %06x (hi=%03x lo=%03x)\n",
+               step, cpu->getCurrentInstructionPC(), addr, value, value >> 12, value & 0xfff);
+        return true;
+    }
+
+    bool takeTransferWord(TWord addr, TWord value) {
+        // One ordered pass through the observed destinations. No reads,
+        // repeats or guessed state changes. REP hides the middle writes
+        // from the outer instruction trace, but they still hit this hook.
+        if (!probeTransfer || transferWords >= transferSize) return false;
+        auto expected = transferWords < 7 ? 0xfffa06 + transferWords : 0xfffa0f + transferWords - 7;
+        if (addr != expected) return false;
+        ++transferWords;
+        ++accesses;
+        printf("TRANSFER step=%u pc=%06x W Y:%06x = %06x\n", step, cpu->getCurrentInstructionPC(), addr, value);
+        return true;
+    }
+
+    bool isYInit(TWord addr) const {
+        // Only the observed zero writes; no reads, nonzero writes or holes.
+        if (yBlocks >= 1 && (addr >> 8) == 0xfffb) {
+            auto offset = addr & 0xff;
+            return (offset >= 0x01 && offset <= 0x0d)
+                || (offset >= 0x10 && offset <= 0x14)
+                || (offset >= 0x16 && offset <= 0x2a)
+                || (offset >= 0x2c && offset <= 0x2f);
+        }
+        if (yBlocks >= 2 && (addr >> 8) == 0xfffc) {
+            auto offset = addr & 0xff;
+            return (offset >= 0x01 && offset <= 0x0f)
+                || offset == 0x11 || offset == 0x12
+                || (offset >= 0x19 && offset <= 0x1b)
+                || (offset >= 0x32 && offset <= 0x39)
+                || (offset >= 0x3b && offset <= 0x3d)
+                || (offset >= 0x50 && offset <= 0x5a)
+                || (offset >= 0x5c && offset <= 0x6f);
+        }
+        return false;
+    }
+
+    Latch* find(EMemArea area, TWord addr, char op, TWord value = 0) {
+        ++accesses;
+        if (area == MemArea_X && addr >= 0xfff70c && addr <= 0xfff70d)
+            return &latches[addr - 0xfff70c];
+        printf("STOP step=%u pc=%06x unsupported external %c %c:%06x",
+               step, cpu->getCurrentInstructionPC(), op, area == MemArea_X ? 'X' : 'Y', addr);
+        if (op == 'W') printf(" = %06x", value);
+        puts("");
+        unsupported = true;
+        cpu->terminate(); // Also break out of nested DO/REP dispatches.
+        return nullptr;
+    }
+
+    void log(char op, TWord addr, TWord value) const {
+        printf("BUS step=%u pc=%06x %c X:%06x = %06x\n", step, cpu->getCurrentInstructionPC(), op, addr, value);
+    }
+};
+
+// Preserve Nop behavior unless an explicit Xenos probe is selected. A probe
+// pulses ready only for the observed command prefix, never for an arbitrary read.
+class TraceX final : public PeripheralsNop {
+public:
+    const BootBus* bus = nullptr;
+    unsigned readyLimit = 0, pollReads = 0;
+    bool unknownAfterReady = false;
+    TWord pollPC = 0xffffff;
+    static constexpr unsigned tableSize() { return sizeof(commands) / sizeof(commands[0]); }
+
+private:
+    static constexpr TWord commandPC = 0x000a97, pollAddress = 0xffffbb, readyPC = 0x000a9b;
+    static constexpr TWord commands[] = { // Xenos OT Y:2324–233b, even addresses.
+        0x000700, 0x200b00, 0x008900, 0x107100, 0x120d00, 0x000d00,
+        0x400f00, 0x000300, 0x008700, 0x000b00, 0x400500, 0x0c0300,
+    };
+    bool armed = false;
+    unsigned pulses = 0;
+
+    TWord read(TWord addr, Instruction) override {
+        if (!bus) return 0;
+        const auto pc = getDSP().getCurrentInstructionPC();
+        if (pulses && !(armed && pc == readyPC && addr == pollAddress)) {
+            if (!unknownAfterReady) {
+                printf("STOP step=%u pc=%06x unsupported on-chip R X:%06x after ready pulse\n",
+                       bus->step, pc, addr);
+                unknownAfterReady = true;
+                getDSP().terminate();
+            }
+            return 0;
+        }
+        if (addr == pollAddress) {
+            if (pc != pollPC) {
+                pollPC = pc;
+                pollReads = 0;
+            }
+            ++pollReads;
+            if (armed && pc == readyPC && pollReads == 3) {
+                printf("READY-PROBE step=%u pc=%06x R X:ffffbb = 000010 (one-shot)\n", bus->step, pc);
+                armed = false;
+                ++pulses;
+                return 0x10;
+            }
+            if (pollReads <= 3)
+                printf("IO step=%u pc=%06x R X:ffffbb = 000000 (stub)\n", bus->step, pc);
+        }
+        return 0;
+    }
+
+    void write(TWord addr, TWord value) override {
+        if (!bus) return;
+        auto pc = getDSP().getCurrentInstructionPC();
+        if (addr == 0xffffba) {
+            armed = pc == commandPC && pulses < readyLimit && value == commands[pulses];
+            if (armed) pollReads = 0;
+        }
+        if (addr == 0xffffba || addr == pollAddress || pulses)
+            printf("IO step=%u pc=%06x W X:%06x = %06x (stub)\n", bus->step, pc, addr, value);
+    }
+};
+
+// Observe FFFD setup and upload writes without changing the on-chip stub.
+class TraceY final : public PeripheralsNop {
+public:
+    BootBus* bus = nullptr;
+
+private:
+    void write(TWord addr, TWord value) override {
+        if (bus) bus->traceOnChipY(addr, value);
+    }
+};
+
+int main(int argc, char** argv) {
+    unsigned steps = 126;
+    unsigned yBlocks = 0;
+    bool probeTransfer = false, probePacked = false, probeFffd = false;
+    bool probeFff8 = false, probeFff0Clear = false;
+    unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
+    if (argc >= 4) {
+        if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
+        if (strcmp(argv[3], "--probe-y-zero=both") == 0) yBlocks = 2;
+    }
+    constexpr char countPrefix[] = "--probe-fffd-count=", uploadPrefix[] = "--probe-fffd-upload-count=";
+    auto parseCount = [](const char* arg, unsigned min) -> unsigned {
+        char* end;
+        auto n = strtoul(arg, &end, 10);
+        return n >= min && n <= 16 && !*end ? static_cast<unsigned>(n) : 0;
+    };
+    bool validProbes = argc <= 4 || yBlocks == 2;
+    for (int i = 4; validProbes && i < argc; ++i) {
+        if (!probeTransfer && strcmp(argv[i], "--probe-transfer") == 0) probeTransfer = true;
+        else if (!probePacked && strcmp(argv[i], "--probe-packed") == 0) probePacked = true;
+        else if (!probeFffd && strcmp(argv[i], "--probe-fffd") == 0) probeFffd = true;
+        else if (!probeFff8 && strcmp(argv[i], "--probe-fff8") == 0) probeFff8 = true;
+        else if (!probeFff0Clear && strcmp(argv[i], "--probe-fff0-clear") == 0) probeFff0Clear = true;
+        else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
+            fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
+            validProbes = fffdCount != 0;
+        } else if (!fffdUploadCount && strncmp(argv[i], uploadPrefix, sizeof(uploadPrefix) - 1) == 0) {
+            fffdUploadCount = parseCount(argv[i] + sizeof(uploadPrefix) - 1, 2);
+            validProbes = fffdUploadCount != 0;
+        } else if (!readyLimit && strcmp(argv[i], "--probe-xenos-ready-once") == 0) readyLimit = 1;
+        else if (!readyLimit && strcmp(argv[i], "--probe-xenos-ready-table") == 0) readyLimit = TraceX::tableSize();
+        else validProbes = false;
+    }
+    if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
+            || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8)) validProbes = false;
+    bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
+    if (boot) {
+        char* end;
+        auto count = strtoul(argv[2], &end, 10);
+        if (count < 127 || count > 1000000 || *end) boot = false;
+        else steps = static_cast<unsigned>(count);
+    }
+    if (argc != 1 && !boot) {
+        fprintf(stderr, "usage: metaTrace [--boot STEPS [--probe-y-zero[=both]] [PROBES]] < image.map\n"
+                        "       STEPS must be in 127..1000000; probes require =both\n"
+                        "       --probe-transfer [--probe-packed [--probe-fffd [--probe-fffd-count=1..16]]]\n"
+                        "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear]]\n"
+                        "       plus at most one of\n"
+                        "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
+        return 1;
+    }
+    static DefaultMemoryValidator validator;
+    static Memory mem(validator, 0x20000, 0x20000, 0x20000);
+    static TraceX x;
+    static TraceY y;
+    static BootBus bus(mem);
+    static DSP cpu(mem, &x, &y);
+    const EMemArea spaces[] = {MemArea_P, MemArea_X, MemArea_Y};
+    std::set<unsigned> program;
+    unsigned a, v;
+    int scanned;
+    while ((scanned = scanf("%x%x", &a, &v)) == 2) {
+        if (a >> 22 >= 3 || (a & 0x3fffff) >= 0x20000 || v > 0xffffff) return 1;
+        if (a < 0x20000) program.insert(a);
+        mem.set(spaces[a >> 22], a & 0x3fffff, v);
+    }
+    if (scanned != EOF || ferror(stdin)) return 1;
+    if (boot) {
+        bus.yBlocks = yBlocks;
+        bus.probeTransfer = probeTransfer;
+        bus.probePacked = probePacked;
+        bus.probeFffd = probeFffd;
+        bus.probeFff8 = probeFff8;
+        bus.probeFff0Clear = probeFff0Clear;
+        bus.fffdCount = fffdCount;
+        bus.fffdUploadCount = fffdUploadCount;
+        bus.cpu = &cpu;
+        x.bus = &bus;
+        y.bus = &bus;
+        x.readyLimit = readyLimit;
+        auto config = cpu.getJit().getConfig();
+        config.externalBusBegin = 0x20000; // Just past the backed RAM.
+        config.externalBusEnd = XIO_Reserved_High_First;
+        cpu.getJit().setConfig(config);
+        cpu.setExternalBusDevice(&bus);
+    }
+    cpu.setPC(0);
+    for (unsigned i = 1; i <= steps; ++i) {
+        auto pc = cpu.getPC().toWord();
+        if (!program.count(pc)) {
+            printf("STOP step=%u pc=%06x unmapped program address\n", i, pc);
+            return 2;
+        }
+        auto op = mem.get(MemArea_P, pc);
+        std::string line;
+        auto size = cpu.disassembler().disassemble(line, op, program.count(pc+1) ? mem.get(MemArea_P, pc+1) : 0,
+                                                   cpu.getSR().toWord(), 0, pc);
+        if (!size || (size == 2 && !program.count(pc+1))) {
+            printf("STOP step=%u pc=%06x missing or invalid instruction\n", i, pc);
+            return 3;
+        }
+        bus.step = i;
+        cpu.execInterpreter();
+        auto next = cpu.getPC().toWord();
+        printf("%3u %06x %06x %-40s -> %06x\n", i, pc, op, line.c_str(), next);
+        if (bus.unsupported) {
+            if (bus.countSampleUsed) bus.logTable("after");
+            return 6;
+        }
+        if (x.unknownAfterReady) return 9;
+        if (op == 0x04bb04 && x.pollPC == pc && x.pollReads >= 3 && next < pc) {
+            printf("STOP step=%u pc=%06x polling X:ffffbb bit 4 (stub reads zero)\n", i, pc);
+            return 8;
+        }
+        if (next == pc) {
+            printf("STOP step=%u pc=%06x self-loop\n", i, pc);
+            return 4;
+        }
+    }
+    bus.finishYPort();
+    auto counter = mem.get(MemArea_X, 0x6c70);
+    printf("X:006c70 = %06x\n", counter);
+    if (boot && !bus.accesses) {
+        fprintf(stderr, "No external accesses traced; check the interpreter patch and image\n");
+        return 7;
+    }
+    if (boot) printf("STOP step=%u pc=%06x dispatch budget\n", steps, cpu.getPC().toWord());
+    return counter == 1 ? 0 : 5;
+}

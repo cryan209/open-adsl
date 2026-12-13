@@ -11,6 +11,20 @@ def packets(count, seed=1, sizes=(64, 65, 127, 128, 129, 1500, 1518)):
 
 
 class CodewordTests(unittest.TestCase):
+    def test_independent_checksum_endpoints(self):
+        packet = bytes(range(64))
+        alternate = lambda data: fcs(data) ^ 1
+        tx = P.Transmitter(checksum=alternate)
+        tx.send(packet)
+        stream = tx.take(5 * P.CODEWORD)
+        native = P.Receiver()
+        native.push(stream)
+        self.assertEqual(native.packets, [])
+        self.assertEqual(native.report.crc_errors, 1)
+        matched = P.Receiver(checksum=alternate)
+        matched.push(stream)
+        self.assertEqual(matched.packets, [packet])
+
     def test_control_characters(self):
         # Table N.2.
         self.assertEqual([P.c(k) for k in (0, 1, 2, 3, 62, 63)], [0x90, 0x11, 0x12, 0x93, 0x4E, 0xCF])
