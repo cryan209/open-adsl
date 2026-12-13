@@ -12,7 +12,23 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual([p[n].max_down for n in ("8a", "8b", "8c", "8d")], [17.5, 20.5, 11.5, 14.5])
         self.assertEqual({p[n].spacing for n in p if n != "30a"}, {4312.5})
         self.assertEqual(p["30a"].spacing, 8625.0)
-        self.assertEqual((p["17a"].top_down, p["17a"].top_up), (4095, 2782))
+        self.assertEqual(p["17a"].tops["998ADE17"], (4095, 2782))
+        self.assertEqual(p["30a"].tops["998ADE17"], (2885, 3478))
+        self.assertEqual([p[n].d_max for n in ("8a", "17a", "30a")], [2048, 3072, 4096])
+        self.assertEqual([p[n].inverse_s for n in ("8a", "12a", "17a")], [(24, 12), (24, 24), (48, 24)])
+        self.assertEqual([p[n].us0 for n in ("12a", "17a", "30a")],
+                         ["required", "regional", "not supported"])
+
+    def test_top_subcarriers_depend_on_the_plan(self):
+        # Table 6-1, Annex B 997E: 8a reaches 8.832 MHz upstream, 8c 5.1 MHz.
+        self.assertEqual(phy.g993_2("8a", "997").upstream[-1], 2047)
+        self.assertEqual(phy.g993_2("8c", "997").upstream[-1], 1182)
+        self.assertEqual(phy.g993_2("8a", "998ADE17").upstream[-1], 1205)
+
+    def test_30a_has_no_us0(self):
+        self.assertEqual(phy.g993_2("30a").upstream[0], 435)          # US1 from 3.75 MHz.
+        with self.assertRaises(ValueError):
+            phy.g993_2("30a", us0=True)
 
     def test_dmt_sizing(self):
         # 2N-point IDFT at 2N x spacing; cyclic extension m x N/32 with m = 5.

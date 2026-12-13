@@ -60,6 +60,7 @@ document.
 | [G.992.3 (2009)](https://www.itu.int/rec/T-REC-G.992.3/en) | ADSL2 | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.3-200904-I%21%21ZPF-E&lang=e&type=items) |
 | [G.992.4 (2002)](https://www.itu.int/rec/T-REC-G.992.4/en) | Splitterless ADSL2 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.4-200207-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.5 (2009)](https://www.itu.int/rec/T-REC-G.992.5/en) | ADSL2+ | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.5-200901-I%21%21ZPF-E&lang=e&type=items) |
+| [G.993.2 (2019)](https://www.itu.int/rec/T-REC-G.993.2/en) | VDSL2. Table 6-1 profiles, 10.4 DMT sizing and Annex B band plans in `phy.py`, `vdsl2_link.py` | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.2-201902-I%21%21PDF-E&lang=e&type=items) |
 | [G.996.1 (2001)](https://www.itu.int/rec/T-REC-G.996.1/en) | DSL transceiver testing | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.996.1-200102-I%21%21PDF-E&lang=e&type=items) |
 | [G.997.1 (2019)](https://www.itu.int/rec/T-REC-G.997.1/en) | Physical layer management | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.997.1-201902-I%21%21PDF-E&lang=e&type=items) |
 | [G.998.4 (2018)](https://www.itu.int/rec/T-REC-G.998.4/en) | Impulse noise protection | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.998.4-201811-I%21%21PDF-E&lang=e&type=items) |
