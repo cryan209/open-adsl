@@ -7,7 +7,8 @@ random data, with the receiver joined to the transmitter only by samples:
 1. REVERB: a repeating unprefixed 4-QAM symbol. The receiver averages it
    and recovers the far symbol boundary from the phase slope across tones
    and each tone's gain. The downstream pattern is the C-REVERB PRBS of
-   G.992.3 8.13.4.1.1; upstream reuses G.992.1's PRU (bench choice).
+   G.992.3 8.13.4.1.1; upstream is R-REVERB (8.13.4.2.1), the same
+   PRBS as G.992.1's PRU.
 2. SEGUE: the REVERB inverted. The receiver finds the reversal on its
    recovered boundary, which places the first prefixed symbol.
 3. MEDLEY: prefixed 4-QAM symbols from a bench pattern both ends know. The

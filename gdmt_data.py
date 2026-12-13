@@ -128,13 +128,21 @@ def map_frame(frame, table):
     return map_bits(int.from_bytes(frame, "little"), table)
 
 
-def map_bits(stream, table):
+def loaded_order(bits, order=None):
+    """Loaded tones in mapping order: G.992.1 §7.7, or a G.992.3 tone
+    ordering table (8.6.1) whose zero-bit entries are skipped."""
+    if order is None:
+        return tone_order(bits)
+    return [k for k in order if bits.get(k)]
+
+
+def map_bits(stream, table, order=None):
     """Map an integer in extraction order, including non-octet Annex C bitmaps."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     if stream < 0 or stream.bit_length() > sum(bits.values()):
         raise ValueError("symbol exceeds bitmap capacity")
     out = {}
-    for k in tone_order(bits):
+    for k in loaded_order(bits, order):
         b = bits[k]
         label = stream & ((1 << b) - 1)
         stream >>= b
@@ -150,11 +158,11 @@ def unmap_frame(points, table):
     return unmap_bits(points, table).to_bytes(total // 8, "little")
 
 
-def unmap_bits(points, table):
+def unmap_bits(points, table, order=None):
     """Recover an integer with the first transmitted bit at bit zero."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     stream, shift = 0, 0
-    for k in tone_order(bits):
+    for k in loaded_order(bits, order):
         b = bits[k]
         gain = table[k - 1].gain / 512
         stream |= demodulate(points[k] / gain, b) << shift

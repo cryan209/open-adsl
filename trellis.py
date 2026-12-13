@@ -45,8 +45,15 @@ _BRANCHES = [[(u1, u2, next_state(s, u1, u2),
 _FORCE = [(((s >> 1) ^ (s >> 3)) & 1, (s >> 2) & 1) for s in range(16)]
 
 
-def pairs(bits):
-    """4-D symbols as (x tone or None, y tone) in extraction order."""
+def pairs(bits, order=None):
+    """4-D symbols as (x tone or None, y tone) in extraction order.
+
+    With `order`, a G.992.3 tone ordering table (8.6.1, without 1-bit
+    tones so t' = t): b'0 = 0 is prepended and consecutive entries pair up
+    (8.6.2.1); pairs of two zero-bit tones carry nothing.
+    """
+    if order is not None:
+        return _ordered_pairs(bits, order)
     order = tone_order(bits)
     if len(order) < 2 * ZERO_FORCED:
         raise ValueError("trellis coding needs at least four loaded tones")
@@ -55,8 +62,29 @@ def pairs(bits):
     return head + [(rest[i], rest[i + 1]) for i in range(0, len(rest), 2)]
 
 
-def data_bits(bits):
+def _ordered_pairs(bits, order):
+    if sum(1 for b in bits.values() if b) < 2 * ZERO_FORCED:
+        raise ValueError("trellis coding needs at least four loaded tones")
+    seq = [None] + list(order)
+    if len(seq) % 2:
+        seq.append(None)
+    out = []
+    for a, c in zip(seq[0::2], seq[1::2]):
+        x, y = bits.get(a, 0) if a else 0, bits.get(c, 0) if c else 0
+        if not x and not y:
+            continue
+        if x == 1 or y < 2:
+            raise ValueError(f"tone pair ({a}, {c}) is not allowed by G.992.3 Table 8-17")
+        out.append((a if x else None, c))
+    if any(xt is None for xt, _ in out[-ZERO_FORCED:]):
+        raise ValueError("a (0, y) pair cannot be one of the last two 4-D symbols")
+    return out
+
+
+def data_bits(bits, order=None):
     """Data bits per DMT symbol carried by a coded bit table."""
+    if order is not None:
+        return sum(bits.get(x, 0) + bits[y] - 1 for x, y in pairs(bits, order)) - 2 * ZERO_FORCED
     loaded = sum(1 for b in bits.values() if b)
     return sum(bits.values()) - overhead(loaded)
 
@@ -81,11 +109,11 @@ def encode(frame, table):
     return encode_bits(int.from_bytes(frame, "little"), table)
 
 
-def encode_bits(stream, table):
+def encode_bits(stream, table, order=None):
     """Integer input for rate converters whose outputs need not be octet aligned."""
     bits = {i: e.bits for i, e in enumerate(table, 1)}
-    groups = pairs(bits)
-    if stream < 0 or stream.bit_length() > data_bits(bits):
+    groups = pairs(bits, order)
+    if stream < 0 or stream.bit_length() > data_bits(bits, order):
         raise ValueError("symbol exceeds coded bitmap capacity")
     state = 0
     out = {}
@@ -165,9 +193,9 @@ def decode(points, table):
     return decode_bits(points, table).to_bytes(size // 8, "little")
 
 
-def decode_bits(points, table):
+def decode_bits(points, table, order=None):
     bits = {i: e.bits for i, e in enumerate(table, 1)}
-    groups = pairs(bits)
+    groups = pairs(bits, order)
     metrics = [0.0] + [math.inf] * 15
     history = []
     for n, (xt, yt) in enumerate(groups):

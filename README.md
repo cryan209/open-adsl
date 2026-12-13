@@ -84,6 +84,21 @@ python3 adsl2plus_link.py --metres 3000 --noise -125 --trellis
 python3 adsl2plus_link.py --metres 1500 --noise -125 --framed 4
 ```
 
+`adsl2_init.py` runs G.992.3/G.992.5 initialization between an ATU-C and
+an ATU-R that share only the two lines. It covers channel analysis and
+exchange: C/R-MSG1, the REVERB5/SEGUE2 hand-over, MEDLEY on the specified
+PRBS patterns, C/R-MSG2, and C/R-PARAMS carrying each receiver's bits,
+gains, tone ordering, trellis choice and PMS-TC framing. Both ends then
+enter SHOWTIME and carry AAL5 packets with those parameters. The message
+formats are in `adsl2_messages.py`. G.994.1, channel discovery and
+training are replaced by a short REVERB and SEGUE, as the module notes
+explain.
+
+```sh
+python3 adsl2_init.py --metres 1500 --noise -125
+python3 adsl2_init.py --metres 3000 --noise -125 --no-trellis --margin 8
+```
+
 ### Generate and inspect WAV vectors
 
 `r` is the remote endpoint and `c` is the central endpoint. With no
