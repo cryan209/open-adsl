@@ -117,13 +117,18 @@ class Report:
 
 
 class Receiver:
-    """A stream of codeword octets in, packets out (to `on_packet`)."""
+    """Decode codewords and deliver packets to `on_packet`.
+
+    Set `retain_packets=False` for streams that consume packets via the callback
+    and do not need a second copy in `packets`.
+    """
 
     LOCK, UNLOCK = 2, 2
 
-    def __init__(self, on_packet=None, *, checksum=fcs):
+    def __init__(self, on_packet=None, *, checksum=fcs, retain_packets=True):
         self.checksum = checksum
         self.on_packet = on_packet or (lambda packet: None)
+        self.retain_packets = retain_packets
         self.report = Report()
         self.buffer = bytearray()
         self.synced = False
@@ -201,5 +206,6 @@ class Receiver:
             self.report.crc_errors += 1
             return
         self.report.packets += 1
-        self.packets.append(packet)
+        if self.retain_packets:
+            self.packets.append(packet)
         self.on_packet(packet)

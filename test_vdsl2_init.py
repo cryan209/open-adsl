@@ -4,7 +4,9 @@ import unittest
 
 import adsl2plus_link as base
 import bitloading
+import dmt
 import gdmt_data
+import phy
 import trellis
 import vdsl2_init as init
 import vdsl2_link as link
@@ -304,6 +306,40 @@ class BitSwap(unittest.TestCase):
         for changes in self.r.olr["changes"]:
             self.assertLessEqual(len(changes), olr.MAX_TONES)
         self.assertEqual(self.o.olr["requests"], 0)          # The upstream stayed quiet.
+
+
+@unittest.skipUnless(dmt.native() is not None, "native kernels not built")
+class UncodedBitSwap(unittest.TestCase):
+    def test_17a_fused_matches_unfused_with_packets_across_switch(self):
+        profile = phy.g993_2("17a", "998ADE17")
+        # Fill the downstream long enough to span the last swap, and vary
+        # every packet so missing, duplicated or reordered data is visible.
+        downstream = [i.to_bytes(4, "big") + bytes(1514) for i in range(4000)]
+        upstream = link.bench_packets(4, seed=2)
+        snapshots = []
+        for fused in (True, False):
+            with self.subTest(fused=fused):
+                result = init.initialize(
+                    profile=profile, interferer=INTERFERER, superframes=8, limit=60000,
+                    central=init.Config(trellis=False, fused_showtime=fused, packets=downstream),
+                    remote=init.Config(trellis=False, fused_showtime=fused, packets=upstream))
+                o, r = result.central, result.remote
+                self.assertTrue(result.showtime)
+                self.assertEqual(r.showtime_packets, downstream)
+                self.assertEqual(o.showtime_packets, upstream)
+                self.assertEqual(o.tx_table, r.rx_table)
+                self.assertEqual(o.olr["tx_swaps"], r.olr["rx_swaps"])
+                self.assertGreater(r.olr["rx_swaps"], 0)
+                self.assertGreater(r.olr["packets_at_switch"], 0)
+                self.assertLess(r.olr["packets_at_switch"], len(downstream))
+                self.assertEqual(r.olr["errors_at_switch"], (0, 0))
+                for endpoint in (o, r):
+                    self.assertEqual((endpoint.report.crc_errors, endpoint.report.uncorrectable), (0, 0))
+                    self.assertEqual((endpoint.monitor["sync_errors"], endpoint.monitor["monitor_errors"]), (0, 0))
+                snapshots.append((result.symbols, o.states, r.states, r.rx_table, r.olr["changes"],
+                                  r.olr["switched_at"], r.olr["packets_at_switch"], r.monitor, r.report, o.report))
+        if len(snapshots) == 2:
+            self.assertEqual(*snapshots)
 
 
 class BitSwapFaults(unittest.TestCase):

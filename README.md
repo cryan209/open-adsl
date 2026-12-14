@@ -9,7 +9,7 @@ training and check the recovered data without line hardware.
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
-| **ADSL2+ and VDSL2** | Simulated links run channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 runs G.993.2 channel discovery and training first, and bit swaps in showtime; ADSL2+ substitutes a short signal sequence for channel discovery and training. Neither runs G.hs. |
+| **ADSL2+ and VDSL2** | Simulated links run channel discovery, training, channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 also bit swaps in showtime. Neither Python initialization bench runs G.hs. |
 | **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md). |
 
 **Live interoperability has not been verified.** The bench has not been
@@ -26,8 +26,12 @@ Optional native kernels in Rust (`native/`) cover:
 - the FFT, synthesis and spectrum, about fourteen times faster
 - the VDSL2 bench's line noise, MEDLEY symbol synthesis, equalizer and
   SOC decisions
+- fused uncoded QAM transmission (mapping, gain, synthesis and cyclic
+  prefix) and reception (FFT, equalization and slicing)
 - the trellis encoder and Viterbi decoder, Reed-Solomon encoding and
-  syndromes, and the CRC-8
+  error correction, and the CRC-8
+- the shared G.992/G.993.2 scrambler and the VDSL2 convolutional
+  interleaver and deinterleaver
 - the G.dmt bench's line noise (Python's `random.gauss`, same sequence) and
   its clocked receive sampling
 
@@ -114,15 +118,16 @@ python3 adsl2plus_link.py --metres 3000 --noise -125 --trellis
 python3 adsl2plus_link.py --metres 1500 --noise -125 --framed 4
 ```
 
-`adsl2_init.py` runs G.992.3/G.992.5 initialization between an ATU-C and
-an ATU-R that share only the two lines. It covers channel analysis and
-exchange: C/R-MSG1, the REVERB5/SEGUE2 hand-over, MEDLEY on the specified
-PRBS patterns, C/R-MSG2, and C/R-PARAMS carrying each receiver's bits,
-gains, tone ordering, trellis choice and PMS-TC framing. Both ends then
-enter SHOWTIME and carry AAL5 packets with those parameters. The message
-formats are in `adsl2_messages.py`. G.994.1, channel discovery and
-training are replaced by a short REVERB and SEGUE, as the module notes
-explain.
+`adsl2_init.py` models G.992.5 initialization, following the G.992.3
+state sequence as amended for ADSL2+, between an ATU-C and an ATU-R that
+share only the two sampled lines. Channel discovery uses COMB signals
+and exchanges C/R-MSG-FMT and C/R-MSG-PCB. During training the receivers
+learn symbol timing and estimate the channel. They then measure SNR
+with MEDLEY and exchange C/R-PARAMS carrying each receiver's bits,
+gains, tone ordering, trellis choice and PMS-TC framing. Both ends enter
+SHOWTIME and carry AAL5 packets with those parameters. Message formats
+are in `adsl2_messages.py`. The bench starts after G.994.1 and omits
+line probing, echo-canceller training and power cutbacks.
 
 ```sh
 python3 adsl2_init.py --metres 1500 --noise -125
@@ -200,7 +205,10 @@ In showtime each receiver measures per-subcarrier SNR from its decisions
 - Both ends switch tables at symbol 9 of the next superframe.
 
 `--interferer TONE DB` adds a downstream sinusoid in showtime to drive this.
-SRA, SOS and segmented requests are not modelled.
+With `--no-trellis`, the fused QAM transmitter and receiver rebuild their
+plans at symbol 9 without resetting the filler PRBS or packet framer.
+`--unfused-showtime` keeps the separate uncoded processing stages for
+comparison. SRA, SOS and segmented requests are not modelled.
 
 G.994.1 and the lineprobe are not modelled. Neither are TEQ filters and
 echo cancellers: the bench line has no inter-symbol interference or echo.
@@ -213,7 +221,7 @@ reference PSD for upstream power back-off.
 python3 vdsl2_init.py --metres 500
 python3 vdsl2_init.py --metres 1200 --upbo 53 16.2
 python3 vdsl2_init.py --profile 12a --metres 800 --no-trellis --margin 8
-python3 vdsl2_init.py --interferer 1500.5 35
+python3 vdsl2_init.py --profile 17a --no-trellis --interferer 1500.5 35 --superframes 8
 ```
 
 ### Generate and inspect WAV vectors

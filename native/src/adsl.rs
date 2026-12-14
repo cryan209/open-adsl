@@ -1,11 +1,13 @@
-//! Kernels for the G.992 benches: the Wei trellis code (trellis.py), the
-//! Reed-Solomon code (rs.py), the CRC-8 (gdmt_data.py) and the line's
+//! Kernels for the G.992 and G.993 benches: uncoded QAM (gdmt_data.py),
+//! the Wei trellis code (trellis.py), Reed-Solomon (rs.py), CRC-8 and the line's
 //! Gaussian noise (random.Random.gauss). Each reproduces the Python
 //! arithmetic exactly, including CPython's complex-by-float rounding.
 
 use std::slice;
 
-/// gdmt_data.constellation for b = 0..15, as flat tables built by dmt.py.
+use super::{mul, oa_equalize, transform, C};
+
+/// gdmt_data.constellation for b = 0..15, as flat tables built by gdmt_data.py.
 #[repr(C)]
 pub struct Constellations {
     points: *const i16,     // (x, y) per label, b-bit labels from points_at[b]
@@ -54,6 +56,245 @@ fn snap(value: f64, residue: i64, limit: i64) -> i64 {
 #[inline(always)]
 fn sq(v: f64) -> f64 {
     v * v
+}
+
+/// Uncoded QAM: nearest label in the same search and tie order as
+/// gdmt_data.demodulate (local lattice first; label order in the fallback).
+unsafe fn qam_label(c: &Constellations, b: usize, re: f64, im: f64) -> u32 {
+    let limit = *c.limit.add(b) as f64;
+    let odd = |v: f64| (2.0 * (v / 2.0).floor() + 1.0).clamp(-limit, limit) as i64;
+    let (x0, y0) = (odd(re), odd(im));
+    if let Some(label) = c.label(b, x0, y0) {
+        return label;
+    }
+    let mut best = (f64::INFINITY, 0);
+    let mut consider = |x: i64, y: i64, label| {
+        let distance = sq(x as f64 - re) + sq(y as f64 - im);
+        if distance < best.0 {
+            best = (distance, label);
+        }
+    };
+    let mut nearby = false;
+    for dx in [0, -2, 2, -4, 4] {
+        for dy in [0, -2, 2, -4, 4] {
+            let (x, y) = (x0 + dx, y0 + dy);
+            if let Some(label) = c.label(b, x, y) {
+                nearby = true;
+                consider(x, y, label);
+            }
+        }
+    }
+    if !nearby {
+        for label in 0..1u32 << b {
+            let (x, y) = c.point(b, label);
+            consider(i64::from(x), i64::from(y), label);
+        }
+    }
+    best.1
+}
+
+/// Map a little-endian bit stream to gain-scaled complex QAM points.
+///
+/// # Safety
+/// `widths` and `gains` each hold `n` values, `data` holds at least
+/// ceil(sum(widths) / 8) bytes, and `out` holds 2*n doubles. The caller
+/// guarantees disjoint buffers, valid constellation tables and widths 2..15.
+#[no_mangle]
+pub unsafe extern "C" fn oa_qam_map(
+    c: *const Constellations, n: usize, widths: *const u8, gains: *const f64,
+    data: *const u8, out: *mut f64,
+) {
+    let c = &*c;
+    let widths = slice::from_raw_parts(widths, n);
+    let gains = slice::from_raw_parts(gains, n);
+    let out = slice::from_raw_parts_mut(out, 2 * n);
+    map_qam(c, widths, gains, data, |i, re, im| (out[2 * i], out[2 * i + 1]) = (re, im));
+}
+
+unsafe fn map_qam(
+    c: &Constellations, widths: &[u8], gains: &[f64], mut data: *const u8,
+    mut emit: impl FnMut(usize, f64, f64),
+) {
+    let (mut bits, mut available) = (0u32, 0);
+    for (i, (&b, &gain)) in widths.iter().zip(gains).enumerate() {
+        while available < b {
+            bits |= u32::from(*data) << available;
+            data = data.add(1);
+            available += 8;
+        }
+        let (x, y) = c.point(b as usize, bits & ((1 << b) - 1));
+        let (re, im) = cmul(x as f64, y as f64, *c.scale.add(b as usize));
+        let (re, im) = cmul(re, im, gain);
+        let (re, im) = cdiv(re, im, 512.0);
+        emit(i, re, im);
+        bits >>= b;
+        available -= b;
+    }
+}
+
+/// Slice gain-scaled complex QAM points and pack labels in wire bit order.
+/// Returns 0 for non-finite or extreme points to preserve Python's errors.
+///
+/// # Safety
+/// `widths` and `gains` each hold `n` values, `points` holds 2*n doubles,
+/// and `out` holds `size = ceil(sum(widths) / 8)` bytes. Buffers are disjoint,
+/// widths are 2..15, and `c` points to valid constellation tables.
+#[no_mangle]
+pub unsafe extern "C" fn oa_qam_unmap(
+    c: *const Constellations, n: usize, widths: *const u8, gains: *const f64,
+    points: *const f64, size: usize, out: *mut u8,
+) -> i32 {
+    let c = &*c;
+    let widths = slice::from_raw_parts(widths, n);
+    let gains = slice::from_raw_parts(gains, n);
+    let points = slice::from_raw_parts(points, 2 * n);
+    let out = slice::from_raw_parts_mut(out, size);
+    pack_qam(c, widths, gains, points.chunks_exact(2).map(|z| (z[0], z[1])), out)
+}
+
+unsafe fn pack_qam(
+    c: &Constellations, widths: &[u8], gains: &[f64],
+    tones: impl Iterator<Item = (f64, f64)>, out: &mut [u8],
+) -> i32 {
+    let (mut bits, mut available, mut cursor) = (0u32, 0, 0);
+    for ((&b, &gain), (re, im)) in widths.iter().zip(gains).zip(tones) {
+        let (re, im) = cdiv(re, im, gain / 512.0);
+        let scale = *c.scale.add(b as usize);
+        let (re, im) = (re / scale, im / scale);
+        if !(re.abs() <= 1e150 && im.abs() <= 1e150) {
+            return 0;
+        }
+        bits |= qam_label(c, b as usize, re, im) << available;
+        available += b;
+        while available >= 8 {
+            out[cursor] = bits as u8;
+            cursor += 1;
+            bits >>= 8;
+            available -= 8;
+        }
+    }
+    if available != 0 {
+        out[cursor] = bits as u8;
+    }
+    1
+}
+
+/// Decode one FFT window. Apply either complex equalizer multipliers or
+/// real divisors, visit only loaded tones, and pack uncoded QAM decisions.
+///
+/// # Safety
+/// Input and FFT tables follow `oa_spectrum`. The remaining buffers
+/// follow `oa_qam_unmap`, except `tones` has `n` bin indices less than
+/// `size`, and `eq` has `n` real divisors or `2*n` complex coefficients.
+#[no_mangle]
+pub unsafe extern "C" fn oa_qam_receive(
+    c: *const Constellations, size: usize, input: *const f64, rev: *const u32,
+    tw: *const f64, fused: i32, n: usize, tones: *const u32, widths: *const u8,
+    gains: *const f64, eq: *const f64, divide: i32, len: usize, out: *mut u8,
+) -> i32 {
+    let bins = transform(size, input, false, rev, tw, fused != 0);
+    let tones = slice::from_raw_parts(tones, n);
+    let widths = slice::from_raw_parts(widths, n);
+    let gains = slice::from_raw_parts(gains, n);
+    let eq = slice::from_raw_parts(eq, if divide != 0 { n } else { 2 * n });
+    let out = slice::from_raw_parts_mut(out, len);
+    let factor = C { re: 2.0 / size as f64, im: 0.0 };
+    let decoded_tones = tones.iter().enumerate().map(|(i, &k)| {
+        let bin = bins[k as usize];
+        let z = if fused != 0 { mul::<true>(factor, bin) } else { mul::<false>(factor, bin) };
+        if divide != 0 {
+            cdiv(z.re, z.im, eq[i])
+        } else {
+            let gain = C { re: eq[2 * i], im: eq[2 * i + 1] };
+            let v = if fused != 0 { mul::<true>(z, gain) } else { mul::<false>(z, gain) };
+            (v.re, v.im)
+        }
+    });
+    pack_qam(&*c, widths, gains, decoded_tones, out)
+}
+
+/// Equalize all monitored tones and slice the loaded subset in extraction
+/// order. Also returns mean monitored-tone power for silence detection, or
+/// NaN if the slicer needs the reference path's handling of an invalid point.
+///
+/// # Safety
+/// Buffers `input`, `rev`, `tw`, `tones`, `eq` and `points` follow
+/// `oa_equalize`. For slicing, `widths`, `gains`, `c` and `out` follow
+/// `oa_qam_unmap` with `loaded` tones and `len` bytes; `slots` holds `loaded`
+/// indices into the equalized points, each less than `n`. No buffers alias.
+#[no_mangle]
+pub unsafe extern "C" fn oa_qam_observe(
+    c: *const Constellations, size: usize, input: *const f64, rev: *const u32,
+    tw: *const f64, fused: i32, n: usize, tones: *const u32, eq: *const f64,
+    points: *mut f64, loaded: usize, slots: *const u32, widths: *const u8,
+    gains: *const f64, len: usize, out: *mut u8,
+) -> f64 {
+    let power = oa_equalize(size, input, n, tones, eq, rev, tw, fused, points);
+    if loaded == 0 {
+        return power;
+    }
+    let points = slice::from_raw_parts(points, 2 * n);
+    let slots = slice::from_raw_parts(slots, loaded);
+    let widths = slice::from_raw_parts(widths, loaded);
+    let gains = slice::from_raw_parts(gains, loaded);
+    let out = slice::from_raw_parts_mut(out, len);
+    let z = slots.iter().map(|&k| (points[2 * k as usize], points[2 * k as usize + 1]));
+    if pack_qam(&*c, widths, gains, z, out) != 0 { power } else { f64::NAN }
+}
+
+/// Synthesize a complete uncoded QAM symbol, including its cyclic prefix.
+/// `extra` tones replace any mapped tones at the same indices (pilots/filler).
+///
+/// # Safety
+/// FFT plan and size follow `oa_synthesize`; `prefix` is at most `size`.
+/// The data, constellation tables, widths and gains follow `oa_qam_map`.
+/// `tones` and `line_gain` each hold `n` values; `amplitude` is null or holds
+/// `n` factors applied before line gain. `extra` and `extra_points`
+/// hold `nextra` tone indices and `2*nextra` already line-scaled values.
+/// All tone indices are positive and below `size / 2`; all buffers are
+/// disjoint, with `out` holding `size + prefix` real samples.
+#[no_mangle]
+pub unsafe extern "C" fn oa_qam_transmit(
+    c: *const Constellations, size: usize, prefix: usize, scale: f64, rev: *const u32,
+    tw: *const f64, fused: i32, n: usize, tones: *const u32, widths: *const u8,
+    gains: *const f64, amplitude: *const f64, line_gain: *const f64, data: *const u8,
+    nextra: usize, extra: *const u32, extra_points: *const f64, out: *mut f64,
+) {
+    let mut bins = vec![0.0; 2 * size];
+    if n != 0 {
+        let tones = slice::from_raw_parts(tones, n);
+        let widths = slice::from_raw_parts(widths, n);
+        let gains = slice::from_raw_parts(gains, n);
+        let line_gain = slice::from_raw_parts(line_gain, n);
+        let scale_point = |z, gain| {
+            let gain = C { re: gain, im: 0.0 };
+            if fused != 0 { mul::<true>(z, gain) } else { mul::<false>(z, gain) }
+        };
+        map_qam(&*c, widths, gains, data, |i, re, im| {
+            let mut z = C { re, im };
+            if !amplitude.is_null() {
+                z = scale_point(z, *amplitude.add(i));
+            }
+            let v = scale_point(z, line_gain[i]);
+            let k = tones[i] as usize;
+            (bins[2 * k], bins[2 * k + 1]) = (v.re, -v.im);
+        });
+    }
+    if nextra != 0 {
+        let extra = slice::from_raw_parts(extra, nextra);
+        let points = slice::from_raw_parts(extra_points, 2 * nextra);
+        for (&k, z) in extra.iter().zip(points.chunks_exact(2)) {
+            let k = k as usize;
+            (bins[2 * k], bins[2 * k + 1]) = (z[0], -z[1]);
+        }
+    }
+    let a = transform(size, bins.as_ptr(), true, rev, tw, fused != 0);
+    let out = slice::from_raw_parts_mut(out, size + prefix);
+    let (cp, body) = out.split_at_mut(prefix);
+    for (sample, v) in body.iter_mut().zip(a) {
+        *sample = scale * v.re;
+    }
+    cp.copy_from_slice(&body[size - prefix..]);
 }
 
 /// trellis._nearest: per 2-D coset, (squared distance, label).
@@ -387,25 +628,132 @@ pub unsafe extern "C" fn oa_rs_encode(n: usize, message: *const u8, r: usize, g:
     }
 }
 
-/// rs.decode's syndromes S_j = C(α^j), j < r. Returns whether any is non-zero.
+// Polynomial evaluation, coefficients in descending order. Reverse an
+// iterator before calling this for locator and evaluator polynomials.
+fn geval(coefficients: impl IntoIterator<Item = u8>, x: u8) -> u8 {
+    coefficients.into_iter().fold(0, |s, c| gmul(s, x) ^ c)
+}
+
+fn gdiv(a: u8, b: u8) -> u8 {
+    debug_assert_ne!(b, 0);
+    if a == 0 {
+        0
+    } else {
+        GF.exp[255 + GF.log[a as usize] as usize - GF.log[b as usize] as usize]
+    }
+}
+
+fn rs_locator(syndromes: &[u8], locator: &mut [u8; 256]) -> Result<usize, i32> {
+    let mut previous = [0; 256];
+    locator[0] = 1;
+    previous[0] = 1;
+    let (mut degree, mut previous_len, mut length, mut shift, mut last) = (0, 1, 0, 1, 1);
+    for (k, &s) in syndromes.iter().enumerate() {
+        let mut delta = s;
+        for i in 1..=length {
+            delta ^= gmul(locator[i], syndromes[k - i]);
+        }
+        if delta == 0 {
+            shift += 1;
+            continue;
+        }
+        let grows = 2 * length <= k;
+        let old = if grows { Some(*locator) } else { None };
+        let scale = gdiv(delta, last);
+        for i in 0..previous_len {
+            locator[shift + i] ^= gmul(scale, previous[i]);
+        }
+        let next_degree = degree.max(shift + previous_len - 1);
+        if let Some(old) = old {
+            previous = old;
+            previous_len = degree + 1;
+            length = k + 1 - length;
+            last = delta;
+            shift = 1;
+        } else {
+            shift += 1;
+        }
+        degree = next_degree;
+    }
+    while degree > 0 && locator[degree] == 0 {
+        degree -= 1;
+    }
+    if degree > syndromes.len() / 2 || degree != length {
+        return Err(-1);
+    }
+    Ok(degree)
+}
+
+/// Correct a shortened RS codeword with first consecutive root α⁰.
+/// Returns the correction count, or -1 through -4 for decoding failures
+/// (in the same order as rs.py). Clean words leave `out` untouched.
 ///
 /// # Safety
-/// `word` holds n bytes, `out` r.
+/// `word` holds `n` bytes; `out` holds `n - r` bytes and does not overlap.
 #[no_mangle]
-pub unsafe extern "C" fn oa_rs_syndromes(n: usize, word: *const u8, r: usize, out: *mut u8) -> i32 {
-    let word = slice::from_raw_parts(word, n);
-    let out = slice::from_raw_parts_mut(out, r);
-    let mut any = 0;
-    for j in 0..r {
-        let root = GF.exp[j];
-        let mut s = 0u8;
-        for &byte in word {
-            s = gmul(s, root) ^ byte;
-        }
-        out[j] = s;
-        any |= (s != 0) as i32;
+pub unsafe extern "C" fn oa_rs_decode(n: usize, word: *const u8, r: usize, out: *mut u8) -> i32 {
+    if n > 255 || r > n {
+        return -5;
     }
-    any
+    let word = slice::from_raw_parts(word, n);
+    let mut syndromes = [0; 255];
+    let syndromes = &mut syndromes[..r];
+    for (j, s) in syndromes.iter_mut().enumerate() {
+        *s = geval(word.iter().copied(), GF.exp[j]);
+    }
+    if syndromes.iter().all(|&s| s == 0) {
+        return 0;
+    }
+
+    // Berlekamp–Massey, then Chien search over degrees 0 through n - 1.
+    let mut locator = [0; 256];
+    let errors = match rs_locator(syndromes, &mut locator) {
+        Ok(errors) => errors,
+        Err(status) => return status,
+    };
+    let locator = &locator[..=errors];
+    let mut positions = [0; 127];
+    let mut found = 0;
+    for p in 0..n {
+        let x_inv = GF.exp[255 - p];
+        if geval(locator.iter().rev().copied(), x_inv) == 0 {
+            if found == errors {
+                return -2;
+            }
+            positions[found] = p;
+            found += 1;
+        }
+    }
+    if found != errors {
+        return -2;
+    }
+
+    // Forney: e = X·Ω(X^-1)/Λ'(X^-1), Ω = S·Λ mod x^r.
+    let mut omega = [0; 255];
+    for (i, &s) in syndromes.iter().enumerate() {
+        for (j, &l) in locator.iter().take(r - i).enumerate() {
+            omega[i + j] ^= gmul(s, l);
+        }
+    }
+    let mut corrected = [0; 255];
+    let corrected = &mut corrected[..n];
+    corrected.copy_from_slice(word);
+    for &p in &positions[..found] {
+        let x_inv = GF.exp[255 - p];
+        let numerator = geval(omega[..r].iter().rev().copied(), x_inv);
+        // Only odd powers survive differentiation; evaluate in x².
+        let derivative = locator[1..].iter().step_by(2).rev().copied();
+        let denominator = geval(derivative, gmul(x_inv, x_inv));
+        if denominator == 0 {
+            return -3;
+        }
+        corrected[n - 1 - p] ^= gmul(GF.exp[p], gdiv(numerator, denominator));
+    }
+    if (0..r).any(|j| geval(corrected.iter().copied(), GF.exp[j]) != 0) {
+        return -4;
+    }
+    slice::from_raw_parts_mut(out, n - r).copy_from_slice(&corrected[..n - r]);
+    errors as i32
 }
 
 /// gdmt_data.crc8: G(D) = D^8 + D^4 + D^3 + D^2 + 1, bytes LSB first;

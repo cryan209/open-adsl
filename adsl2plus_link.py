@@ -158,12 +158,21 @@ class Receiver:
                         for k, g in self.gain.items()}
         return self.first
 
-    def equalized(self, index):
-        """Equalized subcarriers of prefixed symbol `index` after SEGUE."""
+    def data_window(self, index):
         p = self.profile
         start = self.first + index * p.symbol + p.window
-        coefficients = dmt.spectrum(self.samples[start:start + p.size])
+        return self.block(start)
+
+    def equalized(self, index):
+        """Equalized subcarriers of prefixed symbol `index` after SEGUE."""
+        coefficients = dmt.spectrum(self.data_window(index))
         return {k: coefficients[k] * self.inverse[k] for k in self.tones}
+
+    def data_decoder(self, table, coded):
+        if coded:
+            return lambda index: trellis.decode_bits(self.equalized(index), table)
+        receiver = gdmt_data.QamWindowReceiver(self.profile.size, table, self.inverse)
+        return lambda index: receiver(self.data_window(index))
 
     def measure_snr(self):
         """Per-tone SNR in dB over the MEDLEY symbols."""
@@ -279,19 +288,23 @@ def run_direction(direction, *, loop=None, delay=1500, noise_psd=-140.0, margin_
         payload = [pms_tx.symbol() for _ in range(symbols)]
     else:
         payload = [rng.getrandbits(capacity) if capacity else 0 for _ in range(symbols)]
-    for value in payload:
-        points = (trellis.encode_bits(value, table) if coded else gdmt_data.map_bits(value, table)) \
-            if capacity else {}
-        if pilot is not None:
-            points[pilot] = complex(1, 1)
-        line.send(points, True)
+    fixed = {pilot: complex(1, 1)} if pilot is not None else {}
+    if coded:
+        for value in payload:
+            points = trellis.encode_bits(value, table) if capacity else {}
+            points.update(fixed)
+            line.send(points, True)
+    else:
+        encode = gdmt_data.QamWindowTransmitter(profile, table, line.gain, line.scale, fixed=fixed)
+        for value in payload:
+            line.samples.extend(encode(value))
     rx.samples = line.received(extra=delay)
     errors = 0
+    decode = rx.data_decoder(table, coded)
     for i, value in enumerate(payload):
         if not capacity:
             continue
-        z = rx.equalized(MEDLEY + i)
-        got = trellis.decode_bits(z, table) if coded else gdmt_data.unmap_bits(z, table)
+        got = decode(MEDLEY + i)
         errors += bin(got ^ value).count("1")
         if pms_rx:
             pms_rx.symbol(got)

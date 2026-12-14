@@ -220,6 +220,12 @@ class StreamLine(base.Line):
                 self._cache[key] = x
         self._append(x)
 
+    def prefixed(self, samples):
+        """Append a synthesized symbol through the usual line noise model."""
+        if len(samples) != self.profile.symbol:
+            raise ValueError("wrong number of samples in prefixed symbol")
+        self._append(samples)
+
     def quiet(self, count):
         self._append([0.0] * count)
 
@@ -292,6 +298,7 @@ class Config:
     drop_olr: int = 0             # Fault: OLR requests this VTU never receives.
     defer_olr: bool = False       # Fault: answer every OLR request with Defer (busy).
     packets: list = field(default_factory=list)
+    fused_showtime: bool = True  # Use the fused QAM paths for uncoded SHOWTIME.
 
 
 @dataclass(frozen=True)
@@ -436,7 +443,7 @@ class Endpoint:
         self.olr = {"requests": 0, "resent": 0, "deferred": 0, "abandoned": 0, "dropped": 0,
                     "defers_sent": 0, "syncflags": 0, "tx_swaps": 0, "rx_swaps": 0,
                     "unexpected_syncflags": 0, "hold": 0, "changes": [], "snr": None,
-                    "switched_at": None, "errors_at_switch": None}
+                    "switched_at": None, "errors_at_switch": None, "packets_at_switch": None}
         self._last_z = self._eq_cache = self._w_cache = None
         self._script = self.script()
         self._tx = self.transmit()
@@ -461,6 +468,9 @@ class Endpoint:
             item, kind = ("quiet", state, p.symbol, 1), "quiet"
         if kind == "symbol":
             self.line_out.symbol(item[2], item[3])
+            samples, symbols = p.symbol, 1
+        elif kind == "waveform":
+            self.line_out.prefixed(item[2])
             samples, symbols = p.symbol, 1
         elif kind == "medley":
             self.line_out.medley(*item[2])
@@ -667,6 +677,13 @@ class Endpoint:
         framer = self.framer = vdsl2_pmstc.Transmitter(
             framing, self.profile, {0: lambda n: ptm_tc.to_bearer(ptm_tx.take(n))})
         mapper = trellis.encode_bits if pmd.trellis else gdmt_data.map_bits
+
+        def transmitter(table):
+            if not pmd.trellis and self.config.fused_showtime:
+                return gdmt_data.QamWindowTransmitter(self.profile, table, self.line_out.gain,
+                                                      self.line_out.scale, order, amplitude=amp)
+
+        encode = transmitter(table)
         pilots = self.tx_pilots = set(getattr(pmd, "pilots", ()))  # R-PMD: the VTU-R's pilots.
         prbs = ShowtimePrbs()
         frame, generation, armed = 3, 0, None      # Sync frame: all ones until a Syncflag.
@@ -678,11 +695,17 @@ class Endpoint:
             for i in range(SUPERFRAME):
                 if armed is not None and i == olr.SWITCH_SYMBOL:
                     table = self.tx_table = armed       # 13.3: from symbol count 9.
+                    encode = transmitter(table)
                     armed, generation = None, generation + 1
                     self.olr["tx_swaps"] += 1
-                points = mapper(framer.symbol(), table, order)
-                points.update(fill_points(prbs, table, order, pilots))
-                yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
+                value = framer.symbol()
+                filler = fill_points(prbs, table, order, pilots)
+                if encode is None:
+                    points = mapper(value, table, order)
+                    points.update(filler)
+                    yield ("symbol", state, {k: z * amp[k] for k, z in points.items()}, None)
+                else:
+                    yield ("waveform", state, encode(value, filler))
                 self.after_data_symbol()
             if self.tx_olr is not None:                 # Acknowledge: the Syncflag (10.5.3).
                 armed, self.tx_olr = self.tx_olr, None
@@ -1007,6 +1030,13 @@ class Endpoint:
         mapper = trellis.encode_bits if choice.trellis else gdmt_data.map_bits
         table, pilots = choice.table, set(choice.pilots)
         self.rx_table = table
+
+        def receiver(table):
+            if not choice.trellis and self.config.fused_showtime:
+                return gdmt_data.QamMonitoredReceiver(self.profile.size, table, self.inverse,
+                                                       self.rx_tones, order)
+
+        observe = receiver(table)
         prbs = ShowtimePrbs()
         stats = self.monitor = {"sync": 0, "sync_errors": 0, "monitored": 0,
                                 "monitor_errors": 0, "pilot_phase": 0.0}
@@ -1023,6 +1053,7 @@ class Endpoint:
             for i in range(SUPERFRAME):
                 if armed is not None and i == olr.SWITCH_SYMBOL:
                     table = self.rx_table = armed
+                    observe = receiver(table)
                     armed = None
                     sync_tones, reset, weight = sync_reference()
                     noise, count = {}, 0
@@ -1030,8 +1061,17 @@ class Endpoint:
                     self.olr["switched_at"] = self.rx_count
                     self.olr["errors_at_switch"] = (self.report.crc_errors,
                                                     self.report.uncorrectable)
-                z = yield from self._symbol()
-                value = decode(z, table, order)
+                    self.olr["packets_at_switch"] = len(self.showtime_packets)
+                if observe is None:
+                    z = yield from self._symbol()
+                    value = decode(z, table, order)
+                else:
+                    p = self.profile
+                    samples = yield (self.pos, p.symbol)
+                    self.pos += p.symbol
+                    value, z, power = observe(samples[p.window:p.window + p.size])
+                    if self.watch_silence:
+                        self.check_silence(power)
                 deframer.symbol(value)
                 sent = mapper(value, table, order)
                 for k, e in fill_points(prbs, table, order, pilots).items():
@@ -1645,6 +1685,8 @@ def main():
     ap.add_argument("--noise", type=float, default=-140.0, help="white noise PSD, dBm/Hz")
     ap.add_argument("--margin", type=float, default=6.0, help="TARSNRM both ways, dB")
     ap.add_argument("--no-trellis", action="store_true")
+    ap.add_argument("--unfused-showtime", action="store_true",
+                    help="use the separate uncoded SHOWTIME stages for comparison")
     ap.add_argument("--upbo", type=float, nargs=2, metavar=("A", "B"),
                     help="UPBO reference PSD -a - b sqrt(f) for every upstream band but US0")
     ap.add_argument("--packets", type=int, default=4, help="Ethernet-sized packets each way")
@@ -1658,8 +1700,10 @@ def main():
     if a.upbo:
         upbo = (tuple(a.upbo),) * len(upbo_bands(base.tones_of("up", profile), profile))
     central = Config(margin_db=a.margin, up_margin_db=a.margin, trellis=not a.no_trellis,
-                     upbo=upbo, packets=link.bench_packets(a.packets, seed=1))
-    remote = Config(trellis=not a.no_trellis, packets=link.bench_packets(a.packets, seed=2))
+                     upbo=upbo, packets=link.bench_packets(a.packets, seed=1),
+                     fused_showtime=not a.unfused_showtime)
+    remote = Config(trellis=not a.no_trellis, packets=link.bench_packets(a.packets, seed=2),
+                    fused_showtime=not a.unfused_showtime)
     interferer = ("down", 1, a.interferer[0], a.interferer[1]) if a.interferer else None
     superframes = a.superframes or (8 if interferer else 0)
     result = initialize(profile=profile, metres=a.metres, noise_psd=a.noise, central=central,

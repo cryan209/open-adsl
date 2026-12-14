@@ -65,6 +65,18 @@ class CodewordTests(unittest.TestCase):
 
 
 class TransportTests(unittest.TestCase):
+    def test_callback_without_packet_history(self):
+        sent = packets(4, sizes=(64, 257, 1518))
+        tx = P.Transmitter()
+        for packet in sent:
+            tx.send(packet)
+        delivered = []
+        rx = P.Receiver(delivered.append, retain_packets=False)
+        rx.push(tx.take(P.CODEWORD * 100))
+        self.assertEqual(delivered, sent)
+        self.assertEqual(rx.report.packets, len(sent))
+        self.assertEqual(rx.packets, [])
+
     def test_round_trip_from_a_misaligned_start(self):
         sent = packets(80)
         tx = P.Transmitter()

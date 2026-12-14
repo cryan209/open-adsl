@@ -52,6 +52,72 @@ class PatternTests(unittest.TestCase):
         self.assertEqual(msg.reverb("up", [9])[9], complex(1 - 2 * up[19], 1 - 2 * up[20]))
 
 
+class DiscoveryTests(unittest.TestCase):
+    def test_comb_tones(self):
+        # G.992.5 8.13.3.1.2: sixteen base tones plus ten extensions.
+        # The next extension (515) is outside the 512-tone profile.
+        self.assertEqual(msg.C_COMB_TONES,
+                         (11, 23, 35, 47, 59, 64, 71, 83, 95, 107, 119, 143, 179, 203, 227, 251,
+                          275, 299, 323, 347, 371, 395, 419, 443, 467, 491))
+        self.assertEqual(msg.R_COMB_TONES, (6, 12, 18, 24, 30))
+        comb = msg.comb("down", range(33, 512))
+        self.assertEqual(set(comb), set(msg.C_COMB_TONES) - {11, 23})
+        reverb = msg.reverb("down", range(33, 512))
+        self.assertTrue(all(comb[k] == reverb[k] for k in comb))     # Same bits as C-REVERB.
+
+    def test_field_layouts(self):
+        # Table 8-26 (G.992.5): FMT_R-QUIET4 = 0b10110 in bits 7..3, MSB high.
+        self.assertEqual(msg.CMsgFmt(r_reverb1=True, r_quiet4=22, blackout=True).bits(),
+                         [1, 0, 0, 0, 1, 1, 0, 1, 1, 0, 0, 0, 0, 0, 0, 0])
+        # Table 8-31: FMT-C-TREF1 = 5 in bits 6..3; C-TREF2 bit 8, C-PILOT bit 9.
+        self.assertEqual(msg.RMsgFmt(c_tref1=5, c_tref2=True, c_pilot=False).bits(),
+                         [0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0])
+        # Table 8-32: C-PILOT 0x4c3 in bits 26..16, hook 2 in bits 13..12, PCBds 5 in 5..0.
+        m = msg.RMsgPcb(c_pilot=0x4C3, min_pcb_ds=5, hook=msg.HOOK_OFF).bits(False)
+        self.assertEqual(len(m), 32)
+        self.assertEqual(m[0:6], [1, 0, 1, 0, 0, 0])
+        self.assertEqual(m[12:14], [0, 1])
+        self.assertEqual(m[16:27], [1, 1, 0, 0, 0, 0, 1, 1, 0, 0, 1])
+        self.assertEqual(m[27:], [0] * 5)
+        # Table 8-27b: C-BLACKOUT bit 16 + k for subcarrier k.
+        m = msg.CMsgPcb(min_pcb_us=40, blackout=frozenset({1, 31})).bits(True)
+        self.assertEqual(len(m), 16 + 32)
+        self.assertEqual(m[6:12], [0, 0, 0, 1, 0, 1])
+        self.assertEqual([i - 16 for i, b in enumerate(m) if b and i >= 16], [1, 31])
+
+    def test_lengths(self):
+        self.assertEqual(msg.fmt_length(), 96)
+        self.assertEqual((msg.c_pcb_length(False), msg.c_pcb_length(True)), (96, 96 + 3 * 32))
+        self.assertEqual((msg.r_pcb_length(False), msg.r_pcb_length(True)), (144, 144 + 3 * 512))
+
+    def test_three_symbols_a_bit_with_crc(self):
+        body = msg.RMsgPcb(c_pilot=64, blackout=frozenset({100})).bits(True)
+        symbols = msg.discovery_bits(body)
+        self.assertEqual(len(symbols), msg.r_pcb_length(True))
+        self.assertEqual(symbols[0::3], body + crc16_reference(body))
+        self.assertEqual(symbols[0::3], symbols[2::3])
+        scores = [-1.0 if b else 1.0 for b in symbols]
+        # One weak symbol of three does not flip its bit.
+        scores[3 * 16] = -scores[3 * 16] * 0.4
+        parsed = msg.parse_discovery(msg.RMsgPcb, scores, "R-MSG-PCB", True)
+        self.assertEqual(parsed, msg.RMsgPcb(c_pilot=64, blackout=frozenset({100})))
+        scores[3 * 20:3 * 21] = [-x for x in scores[3 * 20:3 * 21]]
+        with self.assertRaises(MessageError):
+            msg.parse_discovery(msg.RMsgPcb, scores, "R-MSG-PCB", True)
+
+    def test_round_trips_and_ranges(self):
+        for m in (msg.CMsgFmt(), msg.CMsgFmt(True, True, 31, True, True, True)):
+            self.assertEqual(msg.CMsgFmt.parse(m.bits()), m)
+        for m in (msg.RMsgFmt(), msg.RMsgFmt(True, True, 15, True, False, False, True)):
+            self.assertEqual(msg.RMsgFmt.parse(m.bits()), m)
+        with self.assertRaises(ValueError):
+            msg.RMsgFmt(c_tref1=0).bits()
+        with self.assertRaises(ValueError):
+            msg.RMsgPcb(c_pilot=2048).bits(False)
+        with self.assertRaises(ValueError):
+            msg.CMsgPcb(blackout=frozenset({3})).bits(False)
+
+
 class MessageTests(unittest.TestCase):
     def test_msg1_lengths_prefix_and_crc(self):
         self.assertEqual(msg.msg1_length(msg.CMsg1), 240)          # Table 8-37.

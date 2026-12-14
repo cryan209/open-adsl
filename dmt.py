@@ -69,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 4
+NATIVE_VERSION = 10
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -107,13 +107,31 @@ def native():
                 lib.oa_trellis_decode.argtypes = [p, n, p, p, p, p, p]
                 lib.oa_trellis_decode.restype = n
                 lib.oa_trellis_encode.argtypes = [p, n, p, p, p, p, n, p]
+                lib.oa_qam_map.argtypes = [p, n, p, p, p, p]
+                lib.oa_qam_map.restype = None
+                lib.oa_qam_unmap.argtypes = [p, n, p, p, p, n, p]
+                lib.oa_qam_unmap.restype = i
+                lib.oa_qam_receive.argtypes = [p, n, p, p, p, i, n, p, p, p, p, i, n, p]
+                lib.oa_qam_receive.restype = i
+                lib.oa_qam_observe.argtypes = [p, n, p, p, p, i, n, p, p, p, n, p, p, p, n, p]
+                lib.oa_qam_observe.restype = ctypes.c_double
+                lib.oa_qam_transmit.argtypes = [p, n, n, ctypes.c_double, p, p, i, n,
+                                               p, p, p, p, p, p, n, p, p, p]
+                lib.oa_qam_transmit.restype = None
                 lib.oa_rs_encode.argtypes = [n, p, n, p, p]
-                lib.oa_rs_syndromes.argtypes = [n, p, n, p]
+                lib.oa_rs_decode.argtypes = [n, p, n, p]
+                lib.oa_rs_decode.restype = i
                 lib.oa_crc8.argtypes = [n, p]
                 lib.oa_crc8.restype = ctypes.c_uint32
                 lib.oa_clocked_samples.argtypes = [n, n, n, ctypes.c_double, ctypes.c_double,
                                                    ctypes.c_double, p, p, p, n, n, p, p]
                 lib.oa_gauss_add.argtypes = [n, p, ctypes.c_double, ctypes.c_double, p, p, p]
+                lib.oa_scramble.argtypes = [n, p, p, ctypes.c_uint32, i]
+                lib.oa_scramble.restype = ctypes.c_uint32
+                lib.oa_vdsl_interleave.argtypes = [n, p, p, p, n, n, n]
+                lib.oa_vdsl_interleave.restype = None
+                lib.oa_vdsl_deinterleave.argtypes = [n, p, p, p, n, n, n, n]
+                lib.oa_vdsl_deinterleave.restype = n
                 _native = _calibrate(lib)
     return _native or None
 
@@ -263,8 +281,8 @@ def python_fft(x):
 def spectrum(samples):
     """Subcarrier coefficients scaled so a tone A·cos(2πkn/N + θ) reads A·e^{jθ}."""
     n = len(samples)
-    lib = native()
-    if lib is not None and (n != N or _uses_float_fft()):
+    lib = native_float_fft(n)
+    if lib is not None:
         reals = _as_reals(samples)
         if reals is not None:
             rev, tw = _native_plan(n)
@@ -272,6 +290,11 @@ def spectrum(samples):
             lib.oa_spectrum(n, _addr(reals), 2 / n, _addr(rev), _addr(tw), _fused, _addr(out))
             return _complex_list(out)
     return [2 / n * z for z in fft(samples)]
+
+
+def native_float_fft(size):
+    """Native float DMT kernels, unless the selected FFT is firmware."""
+    return native() if size != N or _uses_float_fft() else None
 
 
 def _uses_float_fft():
@@ -287,8 +310,8 @@ def analyse(samples):
 
 def synthesize(bins, scale, size=N):
     """Real IDFT of a {subcarrier: value} map with Hermitian symmetry (7-22)."""
-    lib = native()
-    if lib is not None and (size != N or _uses_float_fft()):
+    lib = native_float_fft(size)
+    if lib is not None:
         buf = array("d", bytes(16 * size))
         for k, value in bins.items():
             if not 0 < k < size // 2:

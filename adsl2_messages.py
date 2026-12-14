@@ -1,4 +1,10 @@
-"""G.992.3/G.992.5 channel analysis and exchange messages (§§8.13.5-8.13.6).
+"""G.992.3/G.992.5 initialization messages and patterns (§§8.13.3-8.13.6).
+
+Channel discovery (8.13.3) sends C/R-MSG-FMT and C/R-MSG-PCB three
+symbols per bit, a 0 as COMB and a 1 as ICOMB, each message followed by
+the same CRC. Field layouts are Tables 8-26, 8-27a/b, 8-31 and 8-32 as
+G.992.5 widens them (FMT bits 9 and 10, an 11-bit C-PILOT). The bench
+sends no virtual noise breakpoints (NBPds = 0).
 
 Message bits are numbered m0 first: the PMD octets, then PMS-TC, then
 TPS-TC (Ntps = 0 for ATM here), each octet least significant bit first.
@@ -72,6 +78,149 @@ def medley(direction, index, tones):
     else:
         bits = _Prbs23.take(width * index, width)
     return qam4_bins(bits, tones)
+
+
+# --- Channel discovery (8.13.3) -------------------------------------------------
+
+# 8.13.3.1.2 as G.992.5 extends it past subcarrier 255; 8.13.3.2.2.
+C_COMB_TONES = (11, 23, 35, 47, 59, 64, 71, 83, 95, 107, 119, 143, 179, 203, 227, 251) + tuple(
+    range(251 + 24, NSC["down"], 24))
+R_COMB_TONES = tuple(range(6, NSC["up"], 6))
+COMB_TONES = {"down": C_COMB_TONES, "up": R_COMB_TONES}
+SYMBOLS_PER_BIT = 3
+HOOK_UNKNOWN, HOOK_ON, HOOK_OFF, HOOK_NOT_CAPABLE = range(4)   # Tables 8-30, 8-35.
+
+
+def comb(direction, tones):
+    """C-COMB / R-COMB: the REVERB points on the COMB subcarriers among `tones`."""
+    return reverb(direction, [k for k in COMB_TONES[direction] if k in tones])
+
+
+def _field(value, width, name):
+    if not 0 <= value < 1 << width:
+        raise ValueError(f"{name} does not fit in {width} bits")
+    return [value >> i & 1 for i in range(width)]
+
+
+def _value(bits):
+    return sum(b << i for i, b in enumerate(bits))
+
+
+def _blackout(tones, nsc):
+    if 0 in tones or any(not 0 < k < nsc for k in tones):
+        raise ValueError("BLACKOUT names subcarriers 1..NSC-1")
+    return [int(k in tones) for k in range(nsc)]
+
+
+@dataclass(frozen=True)
+class CMsgFmt:
+    """C-MSG-FMT, Table 8-26 (G.992.5)."""
+    r_reverb1: bool = False      # Extended R-REVERB1 (592 symbols).
+    c_reverb4: bool = False      # Extended C-REVERB4 (1024 symbols).
+    r_quiet4: int = 0            # LEN_R-QUIET4 = 512 x this.
+    blackout: bool = False       # C-MSG-PCB carries C-BLACKOUT.
+    windowing: bool = False      # FMT_C-MSG1.
+    medley_prbs: bool = False    # FMT-C-MEDLEYPRBS.
+
+    def bits(self):
+        return ([int(self.r_reverb1), 0, int(self.c_reverb4)] + _field(self.r_quiet4, 5, "FMT_R-QUIET4")
+                + [int(self.blackout), int(self.windowing), int(self.medley_prbs)] + [0] * 5)
+
+    @classmethod
+    def parse(cls, m):
+        return cls(bool(m[0]), bool(m[2]), _value(m[3:8]), bool(m[8]), bool(m[9]), bool(m[10]))
+
+
+@dataclass(frozen=True)
+class RMsgFmt:
+    """R-MSG-FMT, Table 8-31 (G.992.5)."""
+    r_reverb1: bool = False
+    c_reverb4: bool = False
+    c_tref1: int = 2             # LEN_C-TREF1 = 512 x this (1..15).
+    blackout: bool = False       # R-MSG-PCB carries R-BLACKOUT.
+    c_tref2: bool = True         # C-TREF (not C-QUIET) during R-ECT.
+    c_pilot: bool = True         # Fixed {0,0} on the C-TREF pilot after C-TREF1.
+    medley_prbs: bool = False
+
+    def bits(self):
+        if not 1 <= self.c_tref1 <= 15:
+            raise ValueError("FMT-C-TREF1 is 1..15")
+        return ([int(self.r_reverb1), 0, int(self.c_reverb4)] + _field(self.c_tref1, 4, "FMT-C-TREF1")
+                + [int(self.blackout), int(self.c_tref2), int(self.c_pilot), int(self.medley_prbs)]
+                + [0] * 5)
+
+    @classmethod
+    def parse(cls, m):
+        return cls(bool(m[0]), bool(m[2]), _value(m[3:7]), bool(m[7]), bool(m[8]), bool(m[9]), bool(m[10]))
+
+
+@dataclass(frozen=True)
+class CMsgPcb:
+    """C-MSG-PCB, Tables 8-27a/8-27b, with NBPds = 0."""
+    min_pcb_ds: int = 0          # dB, 0..40.
+    min_pcb_us: int = 0
+    hook: int = HOOK_UNKNOWN
+    blackout: frozenset = frozenset()    # Upstream subcarriers the ATU-R shall not send.
+
+    def bits(self, with_blackout):
+        if self.blackout and not with_blackout:
+            raise ValueError("C-BLACKOUT needs FMT_C-MSG-PCB")
+        m = (_field(self.min_pcb_ds, 6, "C-MIN_PCB_DS") + _field(self.min_pcb_us, 6, "C-MIN_PCB_US")
+             + _field(self.hook, 2, "HOOK_STATUS") + [0, 0])
+        return m + (_blackout(self.blackout, NSC["up"]) if with_blackout else [])
+
+    @classmethod
+    def parse(cls, m, with_blackout):
+        tones = frozenset(k for k, b in enumerate(m[16:], 0) if b) if with_blackout else frozenset()
+        return cls(_value(m[0:6]), _value(m[6:12]), _value(m[12:14]), tones)
+
+
+@dataclass(frozen=True)
+class RMsgPcb:
+    """R-MSG-PCB, Table 8-32 (G.992.5: an 11-bit C-PILOT in bits 26..16)."""
+    c_pilot: int
+    min_pcb_ds: int = 0
+    min_pcb_us: int = 0
+    hook: int = HOOK_UNKNOWN
+    blackout: frozenset = frozenset()    # Downstream subcarriers the ATU-C shall not send.
+
+    def bits(self, with_blackout):
+        if self.blackout and not with_blackout:
+            raise ValueError("R-BLACKOUT needs FMT-R-MSG-PCB")
+        m = (_field(self.min_pcb_ds, 6, "R-MIN_PCB_DS") + _field(self.min_pcb_us, 6, "R-MIN_PCB_US")
+             + _field(self.hook, 2, "HOOK_STATUS") + [0, 0] + _field(self.c_pilot, 11, "C-PILOT")
+             + [0] * 5)
+        return m + (_blackout(self.blackout, NSC["down"]) if with_blackout else [])
+
+    @classmethod
+    def parse(cls, m, with_blackout):
+        tones = frozenset(k for k, b in enumerate(m[32:]) if b) if with_blackout else frozenset()
+        return cls(_value(m[16:27]), _value(m[0:6]), _value(m[6:12]), _value(m[12:14]), tones)
+
+
+def discovery_bits(body):
+    """Message and CRC, three symbols a bit (0: COMB, 1: ICOMB)."""
+    return [b for b in with_crc(body) for _ in range(SYMBOLS_PER_BIT)]
+
+
+def fmt_length():
+    return SYMBOLS_PER_BIT * (16 + 16)
+
+
+def c_pcb_length(with_blackout):
+    """96 or 96 + 3 x NSCus symbols (8.13.3.1.11, NBPds = 0)."""
+    return SYMBOLS_PER_BIT * (16 + 16 + (NSC["up"] if with_blackout else 0))
+
+
+def r_pcb_length(with_blackout):
+    """144 or 144 + 3 x NSCds symbols (8.13.3.2.11)."""
+    return SYMBOLS_PER_BIT * (32 + 16 + (NSC["down"] if with_blackout else 0))
+
+
+def parse_discovery(cls, scores, name, *args):
+    """Message from per-symbol COMB (+) / ICOMB (-) scores, three to a bit."""
+    bits = [int(sum(scores[i:i + SYMBOLS_PER_BIT]) < 0) for i in range(0, len(scores), SYMBOLS_PER_BIT)]
+    return cls.parse(check_crc(bits, name), *args)
 
 
 # --- MSG1 -----------------------------------------------------------------------

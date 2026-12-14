@@ -6,6 +6,8 @@ convolutional interleaver (7.6.3), tone ordering (7.7), constellation
 encoder without trellis (7.8.4, 7.9) and gain scaling (7.10). The receiver
 inverts each step. The upstream path (8.4-8.10) uses the same algorithms.
 """
+from array import array
+import ctypes
 from dataclasses import dataclass
 from functools import lru_cache
 import math
@@ -105,6 +107,37 @@ def demodulate(z, b):
     return best[1]
 
 
+# Shared tables for the Rust uncoded and trellis kernels.
+class _Constellations(ctypes.Structure):
+    _fields_ = [(name, ctypes.c_void_p) for name in
+                ("points", "points_at", "scale", "limit", "grid", "grid_at")]
+
+
+@lru_cache(maxsize=1)
+def _native_tables():
+    points, points_at, grid, grid_at = array("h"), array("I"), array("i"), array("I")
+    scale, limit = array("d", [1.0] * 16), array("i", [0] * 16)
+    for b in range(16):
+        points_at.append(len(points) // 2)
+        grid_at.append(len(grid))
+        if b < 2:
+            continue
+        labels, inverse, scale[b], limit[b] = constellation(b)
+        for label in range(1 << b):
+            points.extend(labels[label])
+        w = 2 * limit[b] + 1
+        cells = array("i", [-1]) * (w * w)
+        for (x, y), label in inverse.items():
+            cells[(y + limit[b]) * w + x + limit[b]] = label
+        grid.extend(cells)
+    keep = (points, points_at, scale, limit, grid, grid_at)
+    return _Constellations(*map(dmt.address, keep)), keep
+
+
+def _constellations():
+    return ctypes.byref(_native_tables()[0])
+
+
 # --- Tone ordering (7.7) ----------------------------------------------------
 
 def tone_order(bits):
@@ -137,8 +170,49 @@ def loaded_order(bits, order=None):
     return [k for k in order if bits.get(k)]
 
 
+_uncoded_plans = {}
+
+
+def _uncoded_plan(table, order):
+    # Immutable tables and orderings are reused for every symbol. Keep the
+    # original objects alive so an id cannot alias a different configuration.
+    key = id(table), id(order)
+    cacheable = isinstance(table, tuple) and (order is None or isinstance(order, tuple))
+    if cacheable and key in _uncoded_plans:
+        return _uncoded_plans[key][2]
+    bits = {i: e.bits for i, e in enumerate(table, 1)}
+    tones = loaded_order(bits, order)
+    widths = [bits[k] for k in tones]
+    gains = array("d", (table[k - 1].gain for k in tones))
+    packed = array("B", widths) if all(2 <= b <= 15 for b in widths) else None
+    plan = tones, packed, gains, sum(bits.values()), (sum(widths) + 7) // 8, 0 not in gains
+    if cacheable:
+        if len(_uncoded_plans) >= 128:
+            _uncoded_plans.clear()
+        _uncoded_plans[key] = table, order, plan
+    return plan
+
+
 def map_bits(stream, table, order=None):
     """Map an integer in extraction order, including non-octet Annex C bitmaps."""
+    lib = dmt.native()
+    if (lib is not None and isinstance(table, (tuple, list))
+            and (order is None or isinstance(order, (tuple, list)))):
+        tones, widths, gains, capacity, size, _ = _uncoded_plan(table, order)
+        if stream < 0 or stream.bit_length() > capacity:
+            raise ValueError("symbol exceeds bitmap capacity")
+        if not tones:
+            return {}
+        if widths is not None:
+            data = stream.to_bytes(max(size, (stream.bit_length() + 7) // 8), "little")
+            out = array("d", [0.0]) * (2 * len(tones))
+            a = dmt.address
+            lib.oa_qam_map(_constellations(), len(tones), a(widths), a(gains), data, a(out))
+            return {k: complex(out[2*i], out[2*i + 1]) for i, k in enumerate(tones)}
+    return _python_map_bits(stream, table, order)
+
+
+def _python_map_bits(stream, table, order):
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     if stream < 0 or stream.bit_length() > sum(bits.values()):
         raise ValueError("symbol exceeds bitmap capacity")
@@ -161,6 +235,25 @@ def unmap_frame(points, table):
 
 def unmap_bits(points, table, order=None):
     """Recover an integer with the first transmitted bit at bit zero."""
+    lib = dmt.native()
+    if (lib is not None and isinstance(table, (tuple, list))
+            and (order is None or isinstance(order, (tuple, list)))):
+        tones, widths, gains, _, size, nonzero = _uncoded_plan(table, order)
+        if not tones:
+            return 0
+        if widths is not None and nonzero:
+            z = array("d")
+            for k in tones:
+                v = points[k]
+                z.extend((v.real, v.imag))
+            out = ctypes.create_string_buffer(size)
+            a = dmt.address
+            if lib.oa_qam_unmap(_constellations(), len(tones), a(widths), a(gains), a(z), size, out):
+                return int.from_bytes(out.raw, "little")
+    return _python_unmap_bits(points, table, order)
+
+
+def _python_unmap_bits(points, table, order):
     bits = {i: e.bits for i, e in enumerate(table, 1)}
     stream, shift = 0, 0
     for k in loaded_order(bits, order):
@@ -169,6 +262,153 @@ def unmap_bits(points, table, order=None):
         stream |= demodulate(points[k] / gain, b) << shift
         shift += b
     return stream
+
+
+class QamWindowTransmitter:
+    """Synthesize an uncoded symbol with cyclic prefix and optional extra tones.
+
+    `line_gain` is a real gain per subcarrier. Optional `amplitude` scales
+    the transmitter PSD before that gain. `fixed` and per-symbol `extra`
+    points are specified before both gains and can replace mapped tones.
+    """
+
+    def __init__(self, profile, table, line_gain, scale, order=None, *, fixed=None, amplitude=None):
+        self.size, self.prefix = profile.size, profile.prefix
+        if self.size < 2 or self.size & (self.size - 1) or not 0 <= self.prefix <= self.size:
+            raise ValueError("invalid FFT size or cyclic prefix")
+        self.table, self.order = tuple(table), None if order is None else tuple(order)
+        self.line_gain, self.scale = dict(line_gain), scale
+        self.amplitude = None if amplitude is None else dict(amplitude)
+        self.fixed = dict(fixed or {})
+        tones, self.widths, self.gains, self.capacity, self.nbytes, _ = _uncoded_plan(self.table, self.order)
+        self.indices = self._indices(tones)
+        self.channel = array("d", (self.line_gain.get(k, 0.0) for k in tones))
+        self.amp = None if self.amplitude is None else array("d", (self.amplitude[k] for k in tones))
+        self.fixed_bins = self._extra_bins(self.fixed)
+
+    def _indices(self, tones):
+        indices = array("I")
+        for k in tones:
+            if not 0 < k < self.size // 2:
+                raise ValueError(f"subcarrier outside 1..{self.size // 2 - 1}")
+            indices.append(k)
+        return indices
+
+    def _line_point(self, k, z):
+        if self.amplitude is not None:
+            z *= self.amplitude[k]
+        return z * self.line_gain.get(k, 0.0)
+
+    def _extra_bins(self, extra):
+        indices = self._indices(extra)
+        points = array("d")
+        for k, z in extra.items():
+            v = self._line_point(k, z)
+            points.extend((v.real, v.imag))
+        return indices, points
+
+    def __call__(self, stream, extra=None):
+        if stream < 0 or stream.bit_length() > self.capacity:
+            raise ValueError("symbol exceeds bitmap capacity")
+        additional = self.fixed if not extra else {**self.fixed, **extra}
+        lib = dmt.native_float_fft(self.size)
+        if lib is not None and self.widths is not None:
+            a = dmt.address
+            extra_indices, points = self.fixed_bins if not extra else self._extra_bins(additional)
+            rev, tw = dmt.native_plan(self.size)
+            data = stream.to_bytes(max(self.nbytes, (stream.bit_length() + 7) // 8), "little")
+            out = array("d", bytes(8 * (self.size + self.prefix)))
+            lib.oa_qam_transmit(_constellations(), self.size, self.prefix, self.scale, a(rev),
+                               a(tw), dmt.native_fused(), len(self.indices), a(self.indices),
+                               a(self.widths), a(self.gains), None if self.amp is None else a(self.amp),
+                               a(self.channel), data,
+                               len(extra_indices), a(extra_indices), a(points), a(out))
+            return out
+        bins = _python_map_bits(stream, self.table, self.order)
+        bins.update(additional)
+        waveform = dmt.synthesize({k: self._line_point(k, z) for k, z in bins.items()},
+                                  self.scale, self.size)
+        return array("d", waveform[self.size - self.prefix:] + waveform)
+
+
+class QamWindowReceiver:
+    """An uncoded receive path for a fixed FFT size, bitmap and equalizer.
+
+    Call with one prefix-free sample window. `equalizer` maps loaded tones
+    to complex multipliers, or to real divisors with `divide=True`.
+    """
+
+    def __init__(self, size, table, equalizer, order=None, *, divide=False):
+        if size < 2 or size & (size - 1):
+            raise ValueError("FFT size must be a power of two of at least 2")
+        self.size, self.table, self.order = size, tuple(table), None if order is None else tuple(order)
+        self.divide = divide
+        self.tones, self.widths, self.gains, _, self.nbytes, self.nonzero = _uncoded_plan(self.table, self.order)
+        if any(not 0 <= k < size for k in self.tones):
+            raise ValueError("loaded tone outside FFT window")
+        self.equalizer = {k: float(equalizer[k]) if divide else complex(equalizer[k]) for k in self.tones}
+        self.indices = array("I", self.tones)
+        self.coeffs = (array("d", (self.equalizer[k] for k in self.tones)) if divide else
+                       array("d", (v for k in self.tones for v in (self.equalizer[k].real, self.equalizer[k].imag))))
+        self.native_ok = self.widths is not None and self.nonzero and (not divide or 0 not in self.coeffs)
+
+    def __call__(self, samples):
+        if len(samples) != self.size:
+            raise ValueError("wrong number of samples in QAM window")
+        if not self.tones:
+            return 0
+        lib = dmt.native_float_fft(self.size)
+        if lib is not None and self.native_ok:
+            reals = samples if isinstance(samples, array) and samples.typecode == "d" else array("d", samples)
+            rev, tw = dmt.native_plan(self.size)
+            a = dmt.address
+            out = ctypes.create_string_buffer(self.nbytes)
+            if lib.oa_qam_receive(_constellations(), self.size, a(reals), a(rev), a(tw),
+                                  dmt.native_fused(), len(self.tones), a(self.indices), a(self.widths),
+                                  a(self.gains), a(self.coeffs), self.divide, self.nbytes, out):
+                return int.from_bytes(out.raw, "little")
+        bins = dmt.spectrum(samples)
+        points = ({k: bins[k] / eq for k, eq in self.equalizer.items()} if self.divide else
+                  {k: bins[k] * eq for k, eq in self.equalizer.items()})
+        return _python_unmap_bits(points, self.table, self.order)
+
+
+class QamMonitoredReceiver(QamWindowReceiver):
+    """Decode and return the same FFT's equalized data, pilot and filler bins."""
+
+    def __init__(self, size, table, equalizer, monitor, order=None):
+        super().__init__(size, table, equalizer, order)
+        self.monitor = tuple(monitor)
+        if any(not 0 <= k < size for k in self.monitor):
+            raise ValueError("monitored tone outside FFT window")
+        slots = {k: i for i, k in enumerate(self.monitor)}
+        self.slots = array("I", (slots[k] for k in self.tones))
+        self.monitor_indices = array("I", self.monitor)
+        self.monitor_eq = {k: equalizer[k] for k in self.monitor}
+        self.monitor_coeffs = array("d", (v for k in self.monitor
+                                          for v in (equalizer[k].real, equalizer[k].imag)))
+
+    def __call__(self, samples):
+        if len(samples) != self.size:
+            raise ValueError("wrong number of samples in QAM window")
+        lib = dmt.native_float_fft(self.size)
+        if lib is not None and self.native_ok and self.monitor:
+            reals = samples if isinstance(samples, array) and samples.typecode == "d" else array("d", samples)
+            rev, tw = dmt.native_plan(self.size)
+            z = array("d", bytes(16 * len(self.monitor)))
+            out = ctypes.create_string_buffer(self.nbytes)
+            a = dmt.address
+            power = lib.oa_qam_observe(_constellations(), self.size, a(reals), a(rev), a(tw),
+                                      dmt.native_fused(), len(self.monitor), a(self.monitor_indices),
+                                      a(self.monitor_coeffs), a(z), len(self.tones), a(self.slots),
+                                      a(self.widths), a(self.gains), self.nbytes, out)
+            if not math.isnan(power):
+                points = dict(zip(self.monitor, map(complex, z[0::2], z[1::2])))
+                return int.from_bytes(out.raw, "little"), points, power
+        bins = dmt.spectrum(samples)
+        points = {k: bins[k] * eq for k, eq in self.monitor_eq.items()}
+        power = sum(abs(points[k]) ** 2 for k in self.monitor) / len(self.monitor) if self.monitor else 0.0
+        return _python_unmap_bits(points, self.table, self.order), points, power
 
 
 # --- Scrambler (7.5) and superframe CRC (7.4.1.5) ----------------------------
@@ -181,6 +421,12 @@ class Scrambler:
         self.descramble = descramble
 
     def __call__(self, data):
+        lib = dmt.native()
+        if lib is not None and data:
+            data = bytes(data)
+            out = ctypes.create_string_buffer(len(data))
+            self.state = lib.oa_scramble(len(data), data, out, self.state, self.descramble)
+            return out.raw
         # Both taps reach back further than a byte, so a whole byte's
         # feedback comes from the state before it: bit i of the byte uses
         # state bits 17 - i and 22 - i.

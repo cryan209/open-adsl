@@ -18,7 +18,7 @@ import ctypes
 import math
 
 import dmt
-from gdmt_data import constellation, modulate, tone_order
+from gdmt_data import constellation, modulate, tone_order, _constellations
 
 ZERO_FORCED = 2      # Final 4-D symbols that return the encoder to state 0.
 
@@ -234,38 +234,6 @@ def _nearest(z, b):
 
 
 # --- Native kernels (native/src/adsl.rs) ---------------------------------------
-
-class _Constellations(ctypes.Structure):
-    _fields_ = [(name, ctypes.c_void_p) for name in
-                ("points", "points_at", "scale", "limit", "grid", "grid_at")]
-
-
-_tables = None
-
-
-def _constellations():
-    """gdmt_data.constellation for every b as the flat tables the kernels read."""
-    global _tables
-    if _tables is None:
-        points, points_at, grid, grid_at = array("h"), array("I"), array("i"), array("I")
-        scale, limit = array("d", [1.0] * 16), array("i", [0] * 16)
-        for b in range(16):
-            points_at.append(len(points) // 2)
-            grid_at.append(len(grid))
-            if b < 2:
-                continue
-            labels, inverse, scale[b], limit[b] = constellation(b)
-            for label in range(1 << b):
-                points.extend(labels[label])
-            w = 2 * limit[b] + 1
-            cells = array("i", [-1]) * (w * w)
-            for (x, y), label in inverse.items():
-                cells[(y + limit[b]) * w + x + limit[b]] = label
-            grid.extend(cells)
-        keep = (points, points_at, scale, limit, grid, grid_at)
-        _tables = (_Constellations(*map(dmt.address, keep)), keep)
-    return ctypes.byref(_tables[0])
-
 
 _plans = {}
 

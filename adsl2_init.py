@@ -18,12 +18,31 @@ Covered from G.992.3 §8.13 (as G.992.5 amends it):
 - SHOWTIME carries AAL5 packets in ATM cells through the PMS-TC each
   receiver configured, mapped with the tone ordering it sent.
 
-Bench stand-ins: the G.994.1, channel discovery and transceiver training
-phases are replaced by an unprefixed REVERB (the 8.13.4 patterns) and
-10 SEGUE1 symbols, from which each receiver takes symbol timing and its
-frequency-domain equalizer (as adsl2plus_link does). Variable states end
-a bench-chosen number of symbols inside their allowed windows. SHOWTIME
-sends no sync symbols. The line model is adsl2plus_link's.
+Before those, from 8.13.3 and 8.13.4:
+
+- 8.13.3 channel discovery: C/R-QUIET1..4, C/R-COMB1..3, the ICOMB2 time
+  markers and C/R-MSG-FMT and C/R-MSG-PCB, three COMB or ICOMB symbols a
+  bit. The ATU-R picks the C-TREF pilot from what it measured on C-COMB2.
+  Either receiver may ask for subcarriers to be blacked out from
+  transceiver training on.
+- 8.13.4 transceiver training: C-REVERB1..4, C-TREF1 (512-symbol
+  multiples, until the ATU-C has its upstream estimate), C-ECT, C-TREF2 or
+  C-QUIET5, C-SEGUE1; R-REVERB1..4, R-QUIET4, R-QUIET5 (512-symbol
+  multiples, until the ATU-R has its downstream estimate), R-ECT,
+  R-SEGUE1. With FMT-C-PILOT the C-TREF pilot then carries {0,0} in every
+  later ATU-C state but ECT and QUIET.
+
+Receivers find the far signal from quiet-line energy, then classify their
+own symbol-spaced windows against the averaged far COMB: +1 COMB or
+REVERB, -1 ICOMB, 0 quiet (or C-TREF, with the pilot left out). Each
+takes its symbol boundary and frequency-domain equalizer from the far
+REVERB (C-REVERB3, R-REVERB2) and the cyclic prefix from the far SEGUE1.
+
+Bench stand-ins: there is no G.994.1 phase, so both ATUs leave it at time
+zero. Neither sends a line probe, ECT is quiet, power cutbacks are 0 dB,
+NBPds is 0 and there is no windowing. Variable states end a bench-chosen
+number of symbols inside their allowed windows. SHOWTIME sends no sync
+symbols. The line model is adsl2plus_link's.
 """
 from dataclasses import dataclass, field
 import math
@@ -42,8 +61,15 @@ import trellis
 
 PROFILE = link.PROFILE
 N, SYMBOL = PROFILE.size, PROFILE.symbol
-TRAIN, SEGUE1 = 64, 10           # Bench training: REVERB symbols, then SEGUE1.
 SETTLE = link.SETTLE
+C_QUIET1 = 512                   # 512..2048 after both leave G.994.1 (bench: together at 0).
+LEN_C_COMB2 = 1024               # 1024 or 3872.
+FLOOR = 64                       # Quiet windows for the noise floor.
+COMB_AVERAGE = 64                # Far COMB1 windows averaged for the reference.
+PILOT_WINDOWS = 128              # C-COMB2 windows measured for C-TREF pilot selection.
+ESTIMATE = 128                   # Far REVERB windows averaged for the equalizer.
+R_REVERB4_EXTRA = 16             # 0..80 beyond LEN_C-REVERB4.
+SEGUE1 = 10
 SEGUE = 10                       # SEGUE2, SEGUE3, SEGUE4.
 EXCHMARKER = 64
 HANDOVER = 16                    # Bench symbols after a far transition (within 80 or 128).
@@ -82,6 +108,11 @@ class Config:
     depth: int = 8                # Interleaving depth this receiver configures.
     ca_medley: int = 1
     packets: list = field(default_factory=list)
+    blackout: frozenset = frozenset()   # Subcarriers the far transmitter shall leave silent.
+    c_tref1: int = 2                    # ATU-R: FMT-C-TREF1, LEN_C-TREF1 = 512 x this.
+    c_tref2: bool = True                # ATU-R: C-TREF (not C-QUIET5) during R-ECT.
+    r_quiet4: int = 0                   # ATU-C: FMT_R-QUIET4, LEN_R-QUIET4 = 512 x this.
+    long_reverb: bool = False           # Ask for the extended R-REVERB1 and C-REVERB4.
 
 
 def receiver_tables(snr_db, tones, nsc, margin_db, bimax, coded, pilot=None):
@@ -106,8 +137,11 @@ class Endpoint:
         self.config = config
         self.line_out, self.line_in = line_out, line_in
         self.tx_dir, self.rx_dir = TX[self.side], RX[self.side]
-        self.tx_tones = link.tones_of(self.tx_dir)
-        self.rx_tones = link.tones_of(self.rx_dir)
+        self.tx_tones = link.tones_of(self.tx_dir)       # Less the far BLACKOUTset from training on.
+        self.rx_tones = tuple(k for k in link.tones_of(self.rx_dir) if k not in config.blackout)
+        self.pilot = None                 # The C-TREF pilot, once the ATU-R has chosen it.
+        self.fixed_pilot = False          # Whether the ATU-C sends {0,0} on it.
+        self.pos = 0                      # Next far sample this receiver windows.
         self.tx_time = 0
         self.tx_count = 0
         self.states = []              # (state, own symbol index, transmit sample).
@@ -148,11 +182,53 @@ class Endpoint:
         self.far[key] = (value, self.tx_count)
 
     # Transmitter helpers ----------------------------------------------------
+    def _with_pilot(self, bins):
+        """FMT-C-PILOT: the C-TREF pilot keeps {0,0} after C-TREF1 (8.13.4.1.2)."""
+        if self.fixed_pilot and self.pilot in bins:
+            bins[self.pilot] = complex(1, 1)
+        return bins
+
     def _reverb(self):
-        return msg.reverb(self.tx_dir, self.tx_tones)
+        return self._with_pilot(msg.reverb(self.tx_dir, self.tx_tones))
 
     def _segue(self):
-        return {k: -z for k, z in self._reverb().items()}
+        return self._with_pilot({k: -z for k, z in msg.reverb(self.tx_dir, self.tx_tones).items()})
+
+    def _quiet(self, state, count):
+        for _ in range(count):
+            yield {}, False, state
+
+    def _comb(self, state, count, invert=False):
+        bins = msg.comb(self.tx_dir, self.tx_tones)
+        if invert:
+            bins = {k: -z for k, z in bins.items()}
+        for _ in range(count):
+            yield bins, False, state
+
+    def _comb_bits(self, state, bits):
+        comb = msg.comb(self.tx_dir, self.tx_tones)
+        icomb = {k: -z for k, z in comb.items()}
+        for bit in bits:
+            yield (icomb if bit else comb), False, state
+
+    def _unprefixed(self, state, count, segue=False):
+        for item in self._symbols(state, count, segue):
+            yield item[0], False, state
+
+    def _wait(self, state, bins, key, tail, minimum=0, maximum=None, multiple=1):
+        """Unprefixed `bins` (a callable) for at least `minimum` symbols, until
+        the receiver has learnt `key`, then `tail` more, rounded up to `multiple`."""
+        sent = 0
+        while sent < minimum or key not in self.far:
+            yield bins(), False, state
+            sent += 1
+            if maximum is not None and sent > maximum:
+                raise InitError(f"{self.side}: {state} timed out waiting for {key}")
+        end = -(-(sent + tail) // multiple) * multiple
+        if maximum is not None and end > maximum:
+            raise InitError(f"{self.side}: {state} would exceed {maximum} symbols")
+        for _ in range(end - sent):
+            yield bins(), False, state
 
     def _symbols(self, state, count, segue=False):
         bins = self._segue() if segue else self._reverb()
@@ -175,13 +251,6 @@ class Endpoint:
         for _ in range(tail):
             yield self._reverb(), True, state
 
-    def training(self):
-        reverb, segue = self._reverb(), self._segue()
-        for _ in range(TRAIN):
-            yield reverb, False, "TRAIN"
-        for _ in range(SEGUE1):
-            yield segue, False, "SEGUE1"
-
     def showtime(self, params):
         prefix = "C" if self.side == "C" else "R"
         if params.success != msg.SUCCESS or params.framing is None:
@@ -193,41 +262,117 @@ class Endpoint:
                 cells.submit(head, body)
         framer = pmstc.Transmitter(params.framing, {0: cells.take})
         mapper = trellis.encode_bits if params.trellis else gdmt_data.map_bits
-        pilot = PROFILE.pilot if self.side == "C" else None
+        pilot = self.pilot if self.side == "C" else None
         while True:
             points = mapper(framer.symbol(), params.table, params.order)
             if pilot is not None:
                 points[pilot] = complex(1, 1)
             yield points, True, f"{prefix}-SHOWTIME"
 
-    # Receiver helpers ---------------------------------------------------------
-    def _acquire(self):
-        """Bench acquisition: timing and equalizer from REVERB, then SEGUE1."""
-        reverb = msg.reverb(self.rx_dir, self.rx_tones)
-        start = SETTLE * N
+    # Receiver helpers: channel discovery and training -------------------------
+    def _window(self):
+        """Spectrum of the next unprefixed far window on this receiver's grid."""
+        samples = yield (self.pos, N)
+        self.pos += N
+        return dmt.spectrum(samples)
+
+    def _onset(self, name, maximum):
+        """Quiet-line noise floor, then the first windows of far COMB."""
+        tones = [k for k in msg.COMB_TONES[self.rx_dir] if k in link.tones_of(self.rx_dir)]
+        energy = lambda c: sum(abs(c[k]) ** 2 for k in tones)
+        floor = 0.0
+        for _ in range(FLOOR):
+            floor += energy((yield from self._window())) / FLOOR
+        self.floor = floor
+        for _ in range(maximum):
+            if energy((yield from self._window())) > 10 * floor:
+                break
+        else:
+            raise InitError(f"{self.side}: no far {name}")
+        yield from self._window()                  # The first may straddle the onset.
+        total = {k: 0j for k in tones}
+        for _ in range(COMB_AVERAGE):
+            c = yield from self._window()
+            for k in tones:
+                total[k] += c[k] / COMB_AVERAGE
+        self.comb_ref = total
+
+    def _comb_window(self):
+        return self._comb_score((yield from self._window()))
+
+    def _comb_score(self, c):
+        """+1 for far COMB or REVERB, -1 for ICOMB, near 0 for quiet."""
+        ref = self.comb_ref
+        top = sum((c[k] * ref[k].conjugate()).real for k in ref)
+        return top / sum(abs(z) ** 2 for z in ref.values())
+
+    def _await(self, value, name, maximum, score=None, run=2):
+        """Windows until `run` in a row classify as `value`; returns the first."""
+        score = score or self._comb_window
+        found = []
+        for _ in range(maximum):
+            start = self.pos
+            s = yield from score()
+            if (value > 0 and s > 0.5) or (value < 0 and s < -0.5) or (value == 0 and abs(s) < 0.25):
+                found.append(start)
+                if len(found) == run:
+                    return found[0]
+            else:
+                found = []
+        raise InitError(f"{self.side}: no far {name}")
+
+    def _messages(self, marker, lengths):
+        """Read discovery messages after the 10-symbol ICOMB2 starting at `marker`.
+        `lengths` yields each message's symbol count from the ones before."""
+        self.pos = marker + 10 * N
+        out = []
+        for parse in lengths:
+            count, cls, name, args = parse(out)
+            part = []
+            for _ in range(count):
+                part.append(self._comb_score((yield from self._window())))
+            out.append(msg.parse_discovery(cls, part, name, *args))
+        return out
+
+    def _far_reverb(self):
+        bins = msg.reverb(self.rx_dir, self.rx_tones)
+        if self.rx_dir == "down" and self.fixed_pilot:
+            bins[self.pilot] = complex(1, 1)
+        return bins
+
+    def _estimate(self, start):
+        """Boundary and equalizer from far REVERB windows from `start` on.
+        Leaves this receiver on the far symbol grid."""
+        reverb = self._far_reverb()
         blocks = []
-        for i in range(TRAIN - 2 * SETTLE):
-            blocks.append(dmt.spectrum((yield (start + i * N, N))))
-        mean = [sum(b[k] for b in blocks) / len(blocks) for k in range(N // 2)]
+        self.pos = start
+        for _ in range(ESTIMATE):
+            blocks.append((yield from self._window()))
+        mean = {k: sum(b[k] for b in blocks) / len(blocks) for k in self.rx_tones}
         q = {k: mean[k] / reverb[k] for k in self.rx_tones}
         lag = sum(q[k + 1] * q[k].conjugate() for k in self.rx_tones if k + 1 in q)
         boundary = round(-math.atan2(lag.imag, lag.real) * N / (2 * math.pi)) % N
         gain = {k: q[k] * dmt.rotation(k, boundary, N) for k in self.rx_tones}
-        template = dmt.synthesize({k: gain[k] * reverb[k] for k in self.rx_tones}, 1.0, N)
-        energy = sum(v * v for v in template)
-        pos = start + boundary
-        for _ in range(4 * TRAIN):
-            block = yield (pos, N)
-            if sum(a * b for a, b in zip(block, template)) / energy < -0.5:
-                break
-            pos += N
-        else:
-            raise InitError(f"{self.side}: no far SEGUE1")
+        # The pilot (in C-TREF) is left out so it cannot pass for REVERB.
+        tones = [k for k in self.rx_tones if k != self.pilot]
+        self.template = dmt.synthesize({k: gain[k] * reverb[k] for k in tones}, 1.0, N)
+        self.template_energy = sum(v * v for v in self.template)
         self.inverse = {k: 1 / (g * dmt.rotation(k, PROFILE.window - PROFILE.prefix, N))
                         for k, g in gain.items()}
         self.weight = {k: abs(g) ** 2 for k, g in gain.items()}   # For maximum-ratio combining.
         self.reverb_rx = reverb
-        self.pos = pos + SEGUE1 * N          # First prefixed far symbol.
+        self.pos = start + boundary
+
+    def _aligned_score(self):
+        """Unprefixed far window against the REVERB template: +1, -1 or 0."""
+        block = yield (self.pos, N)
+        self.pos += N
+        return sum(a * b for a, b in zip(block, self.template)) / self.template_energy
+
+    def _segue1(self, maximum):
+        """The far SEGUE1, after which the far symbols carry the cyclic prefix."""
+        start = yield from self._await(-1, "SEGUE1", maximum, self._aligned_score, run=1)
+        self.pos = start + SEGUE1 * N
 
     def _symbol(self):
         """Equalized subcarriers of the next prefixed far symbol."""
@@ -263,6 +408,8 @@ class Endpoint:
         errors = {k: 0.0 for k in self.rx_tones}
         for i in range(length):
             sent = msg.medley(self.rx_dir, i, self.rx_tones)
+            if self.rx_dir == "down" and self.fixed_pilot:
+                sent[self.pilot] = complex(1, 1)
             for k, z in (yield from self._symbol()).items():
                 errors[k] += abs(z - sent[k]) ** 2
             if i + 1 >= 64:
@@ -270,12 +417,12 @@ class Endpoint:
 
     def params_tones(self):
         """Subcarriers good enough for 4-QAM PARAMS (named in our MSG2)."""
-        pilot = PROFILE.pilot if self.rx_dir == "down" else None
+        pilot = self.pilot if self.rx_dir == "down" else None
         return tuple(k for k in self.rx_tones if k != pilot and self.snr.get(k, -99) >= PARAMS_SNR_DB)
 
     def _choose(self, margin_db, bimax):
         nsc = msg.NSC[self.rx_dir]
-        pilot = PROFILE.pilot if self.rx_dir == "down" else None
+        pilot = self.pilot if self.rx_dir == "down" else None
         coded = self.config.trellis
         table, order, snrm = receiver_tables(self.snr, set(self.rx_tones), nsc, margin_db, bimax,
                                              coded, pilot)
@@ -313,16 +460,56 @@ class Central(Endpoint):
 
     def __init__(self, config, line_out, line_in):
         self.c_msg1 = msg.CMsg1(tarsnrm=round(10 * config.margin_db), ca_medley=config.ca_medley)
+        self.c_fmt = msg.CMsgFmt(r_reverb1=config.long_reverb, c_reverb4=config.long_reverb,
+                                 r_quiet4=config.r_quiet4, blackout=bool(config.blackout))
+        self.c_pcb = msg.CMsgPcb(hook=msg.HOOK_NOT_CAPABLE, blackout=frozenset(config.blackout))
         super().__init__(config, line_out, line_in)
 
+    def discovery(self):
+        quiet = lambda: {}
+        yield from self._quiet("C-QUIET1", C_QUIET1)
+        yield from self._comb("C-COMB1", 128)
+        yield from self._quiet("C-QUIET2", 256)
+        yield from self._comb("C-COMB2", LEN_C_COMB2)
+        yield from self._wait("C-QUIET3", quiet, "r_quiet3", HANDOVER, 256, 906)
+        yield from self._comb("C-COMB3", 64)
+        yield from self._comb("C-ICOMB2", 10, invert=True)
+        yield from self._comb_bits("C-MSG-FMT", msg.discovery_bits(self.c_fmt.bits()))
+        yield from self._comb_bits("C-MSG-PCB", msg.discovery_bits(self.c_pcb.bits(self.c_fmt.blackout)))
+        yield from self._wait("C-QUIET4", quiet, "r_reverb1", HANDOVER, 314, 474 + 3 * msg.NSC["down"])
+
+    def training(self):
+        r_fmt, r_pcb = self.far["r_fmt"][0], self.far["r_pcb"][0]
+        self.tx_tones = tuple(k for k in self.tx_tones if k not in r_pcb.blackout)
+        self.pilot = r_pcb.c_pilot
+        if self.pilot not in self.tx_tones:
+            raise InitError(f"C: C-PILOT {self.pilot} is not in the downstream MEDLEYset")
+        long_r1 = self.c_fmt.r_reverb1 or r_fmt.r_reverb1
+        long_c4 = self.c_fmt.c_reverb4 or r_fmt.c_reverb4
+        yield from self._unprefixed("C-REVERB1", (592 if long_r1 else 272) + 512 * self.c_fmt.r_quiet4 - 80)
+        tref = {self.pilot: complex(1, 1)}
+        yield from self._wait("C-TREF1", lambda: tref, "up_estimate", 0, 512 * r_fmt.c_tref1, 15872, 512)
+        self.fixed_pilot = r_fmt.c_pilot
+        yield from self._unprefixed("C-REVERB2", 64)
+        yield from self._quiet("C-ECT", 512)
+        yield from self._wait("C-REVERB3", self._reverb, "r_reverb3", HANDOVER, 448, 15936)
+        if r_fmt.c_tref2:
+            for _ in range(576):
+                yield tref, False, "C-TREF2"
+        else:
+            yield from self._quiet("C-QUIET5", 576)
+        yield from self._unprefixed("C-REVERB4", 1024 if long_c4 else 256)
+        yield from self._unprefixed("C-SEGUE1", SEGUE1, segue=True)
+
     def transmit(self):
+        yield from self.discovery()
         yield from self.training()
         yield from self._bits("C-MSG1", msg.msg1_bits(self.c_msg1))
         yield from self._until("C-REVERB5", "r_medley", HANDOVER, 218 + LEN_MSG1["R"])
         yield from self._symbols("C-SEGUE2", SEGUE, segue=True)
         length = msg.len_medley(self.c_msg1, self.far["r_msg1"][0])
         for i in range(length):
-            yield msg.medley("down", i, self.tx_tones), True, "C-MEDLEY"
+            yield self._with_pilot(msg.medley("down", i, self.tx_tones)), True, "C-MEDLEY"
         yield from self._symbols("C-EXCHMARKER", EXCHMARKER)
         if "up_params" not in self.far:
             raise InitError("C: upstream MEDLEY not measured before C-MSG2")
@@ -338,15 +525,46 @@ class Central(Endpoint):
         tones = self.far["r_msg2"][0]
         up = self.far["up_params"][0]
         for bins in msg.params_symbols(up.bits(msg.NSC["up"]), tones):
-            if PROFILE.pilot not in tones:
-                bins[PROFILE.pilot] = complex(1, 1)          # Fixed {0,0} on C-TREF.
+            if self.pilot not in tones:
+                bins[self.pilot] = complex(1, 1)             # Fixed {0,0} on C-TREF.
             yield bins, True, "C-PARAMS"
         yield from self._until("C-REVERB7", "r_reverb7", REVERB7_TAIL)
         yield from self._symbols("C-SEGUE4", SEGUE, segue=True)
         yield from self.showtime(self.far["r_params"][0])
 
     def receive(self):
-        yield from self._acquire()
+        # Channel discovery: R-COMB1, R-QUIET2, R-COMB2, R-QUIET3, then the messages.
+        yield from self._onset("R-COMB1", 4396 + 2048)
+        yield from self._await(0, "R-QUIET2", 128)
+        yield from self._await(1, "R-COMB2", 714 + 3872 + 64)
+        yield from self._await(0, "R-QUIET3", 256 + 64)
+        self.learnt("r_quiet3")
+        yield from self._await(1, "R-COMB3", 410 + 3 * msg.NSC["up"] + 128)
+        marker = yield from self._await(-1, "R-ICOMB2", 64 + 16)
+        nscds = msg.NSC["down"]
+        r_fmt, r_pcb = yield from self._messages(marker, (
+            lambda _: (msg.fmt_length(), msg.RMsgFmt, "R-MSG-FMT", ()),
+            lambda m: (msg.r_pcb_length(m[0].blackout), msg.RMsgPcb, "R-MSG-PCB", (m[0].blackout,))))
+        if not 0 < r_pcb.c_pilot < nscds:
+            raise InitError(f"C: R-MSG-PCB names C-PILOT {r_pcb.c_pilot}")
+        self.learnt("r_fmt", r_fmt)
+        self.learnt("r_pcb", r_pcb)
+        self.learnt("r_reverb1")                       # It follows R-MSG-PCB at once.
+        # Transceiver training: the upstream estimate from R-REVERB2, in the
+        # last 512 symbols of LEN_C-TREF1 (8.13.4.1.2). Receive and transmit
+        # samples share this ATU's clock.
+        long_r1 = self.c_fmt.r_reverb1 or r_fmt.r_reverb1
+        r_reverb2 = self.pos + ((592 if long_r1 else 272) + 512 * self.c_fmt.r_quiet4) * N
+        while self.state != "C-TREF1":
+            yield from self._window()
+        tref1 = self.states[-1][2]
+        yield from self._estimate(max(r_reverb2 + SETTLE * N, tref1 + 512 * (r_fmt.c_tref1 - 1) * N))
+        self.learnt("up_estimate")
+        yield from self._await(0, "R-QUIET5", 15888 + 64, self._aligned_score)
+        yield from self._await(1, "R-REVERB3", 16384 + 64, self._aligned_score)
+        self.learnt("r_reverb3")
+        long_c4 = self.c_fmt.c_reverb4 or r_fmt.c_reverb4
+        yield from self._segue1(64 + 512 + (1024 if long_c4 else 256) + 80 + 64)
         yield from self._hunt("R-SEGUE2", 192 + LEN_MSG1["C"] + 64)
         r_msg1 = msg.parse_msg1(msg.RMsg1, (yield from self._read_bits(LEN_MSG1["R"])), "R-MSG1")
         self.learnt("r_msg1", r_msg1)
@@ -376,9 +594,44 @@ class Remote(Endpoint):
 
     def __init__(self, config, line_out, line_in):
         self.r_msg1 = msg.RMsg1(ca_medley=config.ca_medley)
+        # Without C-TREF during R-ECT the ATU-R must ask for the long C-REVERB4 (8.13.4.2.7).
+        self.r_fmt = msg.RMsgFmt(r_reverb1=config.long_reverb,
+                                 c_reverb4=config.long_reverb or not config.c_tref2,
+                                 c_tref1=config.c_tref1, blackout=bool(config.blackout),
+                                 c_tref2=config.c_tref2, c_pilot=True)
         super().__init__(config, line_out, line_in)
 
+    def discovery(self):
+        quiet = lambda: {}
+        yield from self._wait("R-QUIET1", quiet, "c_quiet2", HANDOVER, 640, 4396)
+        yield from self._comb("R-COMB1", 128)
+        yield from self._wait("R-QUIET2", quiet, "c_quiet3", HANDOVER, 64 + 1024, 714 + 3872)
+        yield from self._comb("R-COMB2", 256)
+        yield from self._wait("R-QUIET3", quiet, "c_quiet4", HANDOVER, 266, 410 + 3 * msg.NSC["up"])
+        yield from self._comb("R-COMB3", 64)
+        yield from self._comb("R-ICOMB2", 10, invert=True)
+        r_pcb = msg.RMsgPcb(c_pilot=self.pilot, hook=msg.HOOK_NOT_CAPABLE,
+                            blackout=frozenset(self.config.blackout))
+        self.r_pcb = r_pcb
+        yield from self._comb_bits("R-MSG-FMT", msg.discovery_bits(self.r_fmt.bits()))
+        yield from self._comb_bits("R-MSG-PCB", msg.discovery_bits(r_pcb.bits(self.r_fmt.blackout)))
+
+    def training(self):
+        c_fmt, c_pcb = self.far["c_fmt"][0], self.far["c_pcb"][0]
+        self.tx_tones = tuple(k for k in self.tx_tones if k not in c_pcb.blackout)
+        long_r1 = c_fmt.r_reverb1 or self.r_fmt.r_reverb1
+        long_c4 = c_fmt.c_reverb4 or self.r_fmt.c_reverb4
+        yield from self._unprefixed("R-REVERB1", 592 if long_r1 else 272)
+        yield from self._quiet("R-QUIET4", 512 * c_fmt.r_quiet4)
+        yield from self._wait("R-REVERB2", self._reverb, "c_reverb2", HANDOVER, 432, 15888)
+        yield from self._wait("R-QUIET5", lambda: {}, "down_estimate", 0, 1024, 16384, 512)
+        yield from self._unprefixed("R-REVERB3", 64)
+        yield from self._quiet("R-ECT", 512)
+        yield from self._unprefixed("R-REVERB4", (1024 if long_c4 else 256) + R_REVERB4_EXTRA)
+        yield from self._unprefixed("R-SEGUE1", SEGUE1, segue=True)
+
     def transmit(self):
+        yield from self.discovery()
         yield from self.training()
         yield from self._until("R-REVERB5", "c_reverb5", HANDOVER, 192 + LEN_MSG1["C"])
         yield from self._symbols("R-SEGUE2", SEGUE, segue=True)
@@ -404,8 +657,47 @@ class Remote(Endpoint):
         yield from self._symbols("R-SEGUE4", SEGUE, segue=True)
         yield from self.showtime(self.far["c_params"][0])
 
+    def _choose_pilot(self):
+        """C-TREF pilot: the C-COMB tone in the downstream MEDLEYset with the
+        best SNR over C-COMB2 (8.13.3.2.11). It is then left out of the
+        classifier, since C-TREF sends it alone."""
+        error = {k: 0.0 for k in self.comb_ref}
+        for _ in range(PILOT_WINDOWS):
+            c = yield from self._window()
+            for k in error:
+                error[k] += abs(c[k] - self.comb_ref[k]) ** 2
+        snr = {k: abs(self.comb_ref[k]) ** 2 * PILOT_WINDOWS / max(e, 1e-30)
+               for k, e in error.items() if k in self.rx_tones}
+        self.pilot = max(snr, key=snr.get)
+        del self.comb_ref[self.pilot]
+
     def receive(self):
-        yield from self._acquire()
+        # Channel discovery: C-COMB1 and C-COMB2 (choosing the pilot), then the messages.
+        yield from self._onset("C-COMB1", 4204 + 2048)
+        yield from self._await(0, "C-QUIET2", 128)
+        self.learnt("c_quiet2")
+        yield from self._await(1, "C-COMB2", 256 + 64)
+        yield from self._choose_pilot()
+        yield from self._await(0, "C-QUIET3", 3872)
+        self.learnt("c_quiet3")
+        yield from self._await(1, "C-COMB3", 906 + 128)
+        marker = yield from self._await(-1, "C-ICOMB2", 64 + 16)
+        c_fmt, c_pcb = yield from self._messages(marker, (
+            lambda _: (msg.fmt_length(), msg.CMsgFmt, "C-MSG-FMT", ()),
+            lambda m: (msg.c_pcb_length(m[0].blackout), msg.CMsgPcb, "C-MSG-PCB", (m[0].blackout,))))
+        self.learnt("c_fmt", c_fmt)
+        self.learnt("c_pcb", c_pcb)
+        self.learnt("c_quiet4")
+        # Transceiver training: C-REVERB1, C-TREF1, then C-REVERB2 marks C-ECT.
+        yield from self._await(1, "C-REVERB1", 474 + 3 * msg.NSC["down"] + 64)
+        yield from self._await(0, "C-TREF1", 592 + 512 * 31)
+        start = yield from self._await(1, "C-REVERB2", 15872 + 64)
+        self.learnt("c_reverb2")
+        self.fixed_pilot = self.r_fmt.c_pilot
+        yield from self._estimate(start + (64 + 512 + SETTLE) * N)        # C-REVERB3.
+        self.learnt("down_estimate")
+        long_c4 = c_fmt.c_reverb4 or self.r_fmt.c_reverb4
+        yield from self._segue1(15936 + 576 + (1024 if long_c4 else 256) + 64)
         c_msg1 = msg.parse_msg1(msg.CMsg1, (yield from self._read_bits(LEN_MSG1["C"])), "C-MSG1")
         self.learnt("c_msg1", c_msg1)
         self.learnt("c_reverb5")
@@ -442,7 +734,7 @@ class Result:
 
 
 def initialize(*, metres=1500, gauge=26, noise_psd=-125.0, delay=1500, reverse_delay=None,
-               central=None, remote=None, seed=1, showtime_symbols=400, limit=8000):
+               central=None, remote=None, seed=1, showtime_symbols=400, limit=30000):
     """Run both ATUs until each has decoded `showtime_symbols` of far SHOWTIME
     (or delivered all far packets), or `limit` symbols pass."""
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None

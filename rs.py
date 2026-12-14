@@ -78,26 +78,38 @@ class DecodeFailure(ValueError):
     """More errors than the code can correct were detected."""
 
 
+_DECODE_FAILURES = (
+    "too many errors",
+    "error locations outside the codeword",
+    "degenerate error locator",
+    "correction did not clear the syndromes",
+)
+
+
 def decode(codeword, r):
     """Correct up to r//2 byte errors. Returns (message bytes, corrections)."""
     n = len(codeword)
-    word = list(codeword)
     if r == 0:
-        return bytes(word), 0
-    # Syndromes S_j = C(α^j), j = 0..R-1; position p from the end has degree p.
+        return bytes(codeword), 0
+    if not 0 < r <= n <= 255:
+        raise ValueError("expected 0 < check bytes <= codeword length <= 255")
     lib = dmt.native()
     if lib is not None:
-        out = ctypes.create_string_buffer(r)
-        if not lib.oa_rs_syndromes(n, bytes(word), r, out):
-            return bytes(word[:n - r]), 0
-        syndromes = list(out.raw)
-    else:
-        syndromes = []
-        for j in range(r):
-            s = 0
-            for byte in word:
-                s = mul(s, EXP[j]) ^ byte
-            syndromes.append(s)
+        word = bytes(codeword)
+        out = ctypes.create_string_buffer(n - r)
+        errors = lib.oa_rs_decode(n, word, r, out)
+        if errors < 0:
+            raise DecodeFailure(_DECODE_FAILURES[-errors - 1])
+        return (out.raw if errors else word[:n - r]), errors
+
+    # Syndromes S_j = C(α^j), j = 0..R-1; position p from the end has degree p.
+    word = list(codeword)
+    syndromes = []
+    for j in range(r):
+        s = 0
+        for byte in word:
+            s = mul(s, EXP[j]) ^ byte
+        syndromes.append(s)
     if not any(syndromes):
         return bytes(word[:n - r]), 0
 

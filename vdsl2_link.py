@@ -144,16 +144,19 @@ def run_direction(direction, *, loop=None, delay=3000, noise_psd=-140.0, margin_
         payload = [pms_tx.symbol() for _ in range(symbols)]
     else:
         payload = [rng.getrandbits(capacity) if capacity else 0 for _ in range(symbols)]
-    for value in payload:
-        points = (trellis.encode_bits(value, table) if coded else gdmt_data.map_bits(value, table)) \
-            if capacity else {}
-        line.send(points, True)
+    if coded:
+        for value in payload:
+            line.send(trellis.encode_bits(value, table) if capacity else {}, True)
+    else:
+        encode = gdmt_data.QamWindowTransmitter(profile, table, line.gain, line.scale)
+        for value in payload:
+            line.samples.extend(encode(value))
     rx.samples = line.received(extra=delay)
     errors = 0
+    decode = rx.data_decoder(table, coded)
     for i, value in enumerate(payload):
         if capacity:
-            z = rx.equalized(base.MEDLEY + i)
-            got = trellis.decode_bits(z, table) if coded else gdmt_data.unmap_bits(z, table)
+            got = decode(base.MEDLEY + i)
             errors += bin(got ^ value).count("1")
             if pms_rx:
                 pms_rx.symbol(got)

@@ -25,12 +25,15 @@ rather than kbit/s.
 Not modelled: the second latency path and ROC mode (OH frame Type 2),
 ToD synchronization octets, dynamic interleaver depth change and OLR.
 """
+from array import array
 from collections import deque
+from ctypes import create_string_buffer, string_at
 from dataclasses import dataclass, field
 from fractions import Fraction
 import math
 
 import clear_eoc
+import dmt
 import gdmt_data
 import phy
 import rs
@@ -264,44 +267,77 @@ def _role(index, seq):
 
 # --- Interleaver (9.4) ----------------------------------------------------------
 
-class Interleaver:
-    """Byte j of each I-byte block is delayed (D - 1) x j bytes."""
-
+class _DelayLine:
     def __init__(self, block, depth):
+        if block < 1 or depth < 1 or math.gcd(block, depth) != 1:
+            raise ValueError("interleaver block and depth must be positive and coprime")
         self.block, self.step = block, depth - 1
-        self.slots = {}
+        # Keep the same ring and cursors when switching native mode midstream.
+        self.ring = array("B", bytes(1 + (block - 1) * self.step))
         self.n_in = self.n_out = 0
+        self._scratch = None
+
+    def _buffer(self, size):
+        if self._scratch is None or len(self._scratch) < size:
+            self._scratch = create_string_buffer(size)
+        return self._scratch
 
     def push(self, data):
-        for byte in data:
-            self.slots[self.n_in + self.step * (self.n_in % self.block)] = byte
-            self.n_in += 1
-        out = bytearray()
-        while self.n_out < self.n_in:
-            out.append(self.slots.pop(self.n_out, 0))
-            self.n_out += 1
+        data = bytes(data)
+        if not data or len(self.ring) == 1:
+            self.n_in += len(data)
+            self.n_out += len(data)
+            return data
+        lib = dmt.native()
+        out = self._native(lib, data) if lib is not None else self._python(data)
+        self.n_in += len(data)
+        self.n_out += len(out)
+        return out
+
+
+class Interleaver(_DelayLine):
+    """Byte j of each I-byte block is delayed (D - 1) x j bytes."""
+
+    def _native(self, lib, data):
+        out = self._buffer(len(data))
+        lib.oa_vdsl_interleave(len(data), data, out, dmt.address(self.ring),
+                               self.block, self.step, self.n_in)
+        return string_at(out, len(data))
+
+    def _python(self, data):
+        ring, block, step = self.ring, self.block, self.step
+        span = len(ring)
+        out = bytearray(len(data))
+        for offset, byte in enumerate(data):
+            index = self.n_in + offset
+            ring[(index + step * (index % block)) % span] = byte
+            slot = index % span
+            out[offset] = ring[slot]
+            ring[slot] = 0
         return bytes(out)
 
 
-class Deinterleaver:
+class Deinterleaver(_DelayLine):
     """Releases input byte n once line byte n + (D - 1)(n mod I) has arrived."""
 
-    def __init__(self, block, depth):
-        self.block, self.step = block, depth - 1
-        self.line = {}
-        self.received = self.n_out = 0
+    def _native(self, lib, data):
+        out = self._buffer(len(data) + len(self.ring) - 1)
+        n = lib.oa_vdsl_deinterleave(len(data), data, out, dmt.address(self.ring),
+                                    self.block, self.step, self.n_in, self.n_out)
+        return string_at(out, n)
 
-    def push(self, data):
-        for byte in data:
-            self.line[self.received] = byte
-            self.received += 1
+    def _python(self, data):
+        ring, block, step = self.ring, self.block, self.step
+        span = len(ring)
+        start = self.n_out
+        source = start + step * (start % block)
         out = bytearray()
-        while True:
-            source = self.n_out + self.step * (self.n_out % self.block)
-            if source >= self.received:
-                break
-            out.append(self.line.pop(source))
-            self.n_out += 1
+        for index, byte in enumerate(data, self.n_in):
+            ring[index % span] = byte
+            while source <= index:
+                out.append(ring[source % span])
+                start += 1
+                source = start + step * (start % block)
         return bytes(out)
 
 
