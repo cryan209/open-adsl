@@ -268,6 +268,34 @@ Award RT at 5708/P:00189e. The same address was zeroed earlier.
 This does not identify the physical controller, validate the transferred
 data in hardware, or establish that the scheduler can start.
 
+### Post-transfer reconfiguration and the next wait
+
+The first `Y:ffffcc` burst is identical in Award OT and RT, not a
+blank fill: 108 of 320 words are nonzero. OT reads 80 consecutive
+X-memory words starting at `X:003ed8`; RT starts at `X:003ed9`.
+The guest repeats each successive pair four times before fetching the
+next pair. The optional word trace verifies all 320 values in order.
+
+`--probe-y-reconfigure` extends the trace only after that burst and
+both follow-up writes. It accepts ten ordered writes beginning with
+`Y:fffc02 = 008a0a` and ending at `Y:fffc01 = 12e12e`. The guest
+composes four of the values from working memory; the other six are
+literals. The probe does not supply reads, implement the hardware
+behind these addresses, or alter on-chip state. A changed first
+literal is rejected. A static scan of explicit references to
+`Y:fffc02` in Award OT found only writes; that does not rule out
+indirect accesses.
+
+Both guests return from the configuration routine, write to
+`Y:fffff3` and `Y:fffff7`, and directly call a routine that exits via
+`RTI`. This is not evidence of an externally delivered interrupt.
+The caller then loops on bit 23 of `Y:ffffee`: OT at `P:006373`
+and RT at `P:006873`. The on-chip stub reads zero and the trace
+returns status 10 after three visits to the loop. The register's
+event source is not established; the next test should identify what
+arms it before supplying a status bit. Neither guest reaches the
+scheduler from reset.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
@@ -298,6 +326,12 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
 "$work/build/metanoia/metaTrace" --boot 6000 --probe-y-zero=both \
   --probe-xenos-ready-table --probe-transfer --probe-packed --probe-fffd \
   --probe-fffd-count=4 --probe-fffd-upload-count=3 --probe-fff8 --probe-fff0-clear \
+  < "$work/image.map"
+# Award only: re-decode the Award package for ot and rt, then run for each role.
+"$work/build/metanoia/metaTrace" --boot 6000 --probe-y-zero=both \
+  --probe-transfer --probe-packed --probe-fffd --probe-fffd-count=4 \
+  --probe-fffd-upload-count=4 --probe-fff8 --probe-fff0-clear --probe-fff0-memory \
+  --probe-x-control --probe-y-command --probe-y-ready --probe-y-reconfigure \
   < "$work/image.map"
 ```
 

@@ -1,4 +1,5 @@
 """Bounded DSP reset traces using the local patched metaTrace build."""
+import hashlib
 from pathlib import Path
 import subprocess
 import unittest
@@ -22,7 +23,7 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM-DONE ', 'Y-FOLLOW '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -211,13 +212,43 @@ class BootTraceTests(unittest.TestCase):
                 self.assertEqual(len(ready), 1)
                 self.assertEqual(int(ready[0].split()[1][5:]) - int(starts[0].split()[1][5:]), 8)
                 self.assertIn(f'pc={poll:06x} R Y:ffffce = 800000', ready[0])
-                self.assertIn('Y-STREAM-DONE words=320 first=000000 last=000000', events)
+                self.assertIn('Y-STREAM-DONE words=320 first=000000 last=000000 nonzero=108', events)
                 self.assertIn(f'STOP step={stop_step} pc={stop_pc:06x} unsupported external W Y:fffc02 = 008a0a', events)
                 self.assertEqual(memory[start], 0x0a8f61)  # BSET #1,Y:ffffcf
                 memory[start] = 0x0a8f60  # BSET #0: no start transition.
                 events = self.check_both_blocks(memory, *flags, status=4)
                 self.assertFalse(any(e.startswith(('Y-START ', 'Y-READY ')) for e in events))
                 self.assertTrue(events[-1].endswith(f'pc={poll:06x} self-loop'))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_reconfigure_records_full_stream_and_preserves_line_wait(self):
+        flags = (*self.fff8_flags[:-2], '--probe-fffd-upload-count=4', '--probe-fff8',
+                 '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure')
+        expected = ['fffc02 = 008a0a', 'fffc03 = 00bbaa', 'fffc04 = 00812c',
+                    'fffc06 = 000095', 'fffc08 = 00012c', 'fffc1a = 000095',
+                    'fffc0a = 000000', 'fffc0c = 000000', 'fffc0e = 000000', 'fffc01 = 12e12e']
+        for role, config_pc, poll_pc, stream_pc in (
+            ('ot', 0x18e7, 0x6373, 0x3219), ('rt', 0x189e, 0x6873, 0x3276),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags, status=10)
+                stream = [line for line in events if line.startswith('Y-STREAM ')]
+                self.assertEqual(len(stream), 320)
+                for i, line in enumerate(stream):
+                    self.assertIn(f'pc={stream_pc+i%2:06x} word={i+1} ', line)
+                words = b''.join(bytes.fromhex(line.rsplit('=', 1)[1]) for line in stream)
+                self.assertEqual(hashlib.sha256(words).hexdigest(), 'b95477a3c868bc3620c30befd96cc14d22a6adb36cf7c6ebdcbe09b942b18d45')
+                self.assertEqual([line.split(' W Y:')[1].split(' (')[0] for line in events
+                                  if line.startswith('Y-RECONFIG ')], expected)
+                self.assertTrue(events[-1].endswith(f'pc={poll_pc:06x} polling Y:ffffee bit 23 (stub reads zero)'))
+
+                # An incorrect config word is neither stored nor acknowledged.
+                memory[config_pc - 1] = 0x008a0b
+                events = self.check_both_blocks(memory, *flags)
+                self.assertFalse(any(line.startswith('Y-RECONFIG ') for line in events))
+                self.assertIn('unsupported external W Y:fffc02 = 008a0b', events[-2])
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):

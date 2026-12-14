@@ -6,6 +6,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <set>
+#include <utility>
 using namespace dsp56k;
 
 // These external registers are only zero-initialized latches. Their hardware
@@ -17,7 +18,7 @@ public:
     DSP* cpu = nullptr;
     unsigned step = 0;
     bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false;
     unsigned fffdCount = 0, fffdUploadCount = 0;
     bool countSampleUsed = false;
     unsigned yBlocks = 0;
@@ -60,6 +61,7 @@ public:
     void write(EMemArea area, TWord addr, TWord value) override {
         if (unsupported) return;
         finishYPort();
+        if (area == MemArea_Y && takeYReconfigure(addr, value)) return;
         if (area == MemArea_Y && value == 0 && isYInit(addr)) {
             ++accesses;
             printf("PROBE step=%u pc=%06x W Y:%06x = 000000\n", step, cpu->getCurrentInstructionPC(), addr);
@@ -80,8 +82,8 @@ public:
             && ((yFollowWrites == 0 && addr == 0xfff900)
                 || (yFollowWrites == 1 && addr == 0xfff904))) {
             if (!yFollowWrites)
-                printf("Y-STREAM-DONE words=%u first=%06x last=%06x\n",
-                       yReadyWords, yReadyFirst, yReadyLast);
+                printf("Y-STREAM-DONE words=%u first=%06x last=%06x nonzero=%u\n",
+                       yReadyWords, yReadyFirst, yReadyLast, yReadyNonzero);
             ++yFollowWrites;
             ++accesses;
             printf("Y-FOLLOW step=%u pc=%06x W Y:%06x = 000002 (no side effects)\n",
@@ -117,6 +119,10 @@ public:
         if (probeYReady && readyReported && !yFollowWrites && addr == 0xffffcc) {
             if (yReadyWords++ == 0) yReadyFirst = value;
             yReadyLast = value;
+            yReadyNonzero += value != 0;
+            if (probeYReconfigure)
+                printf("Y-STREAM step=%u pc=%06x word=%u value=%06x\n",
+                       step, cpu->getCurrentInstructionPC(), yReadyWords, value);
         }
         if (probeYReady && addr == 0xffffcf) {
             if (y904Written && !readyAt && !(yControl & 2) && (value & 2)) {
@@ -184,6 +190,29 @@ private:
     bool y904Written = false, readyReported = false;
     TWord yControl = 0;
     unsigned readyAt = 0, lastReadyRead = 0, yFollowWrites = 0, yReadyWords = 0;
+    unsigned yReadyNonzero = 0, yReconfigureWrites = 0;
+    // The initial post-stream setup contains two literal writes, four derived
+    // values, three clears and a final literal. No read or interrupt semantics
+    // are inferred here, and later uses of these addresses remain unsupported.
+    bool takeYReconfigure(TWord addr, TWord value) {
+        constexpr int derived = -1;
+        constexpr std::pair<TWord, int> sequence[] = {
+            {0xfffc02, 0x008a0a}, {0xfffc03, 0x00bbaa},
+            {0xfffc04, derived}, {0xfffc06, derived}, {0xfffc08, derived},
+            {0xfffc1a, derived}, {0xfffc0a, 0}, {0xfffc0c, 0}, {0xfffc0e, 0},
+            {0xfffc01, 0x12e12e},
+        };
+        if (!probeYReconfigure || yFollowWrites != 2 || yReadyWords != 320
+            || yReconfigureWrites >= std::size(sequence)) return false;
+        const auto [expectedAddr, expectedValue] = sequence[yReconfigureWrites];
+        if (addr != expectedAddr || (expectedValue != derived && value != static_cast<TWord>(expectedValue)))
+            return false;
+        ++yReconfigureWrites;
+        ++accesses;
+        printf("Y-RECONFIG step=%u pc=%06x W Y:%06x = %06x (no side effects)\n",
+               step, cpu->getCurrentInstructionPC(), addr, value);
+        return true;
+    }
     TWord yReadyFirst = 0, yReadyLast = 0;
     static constexpr unsigned transferSize = 24, packedSize = 5, fffdSize = 15, fff8Size = 62;
     static constexpr unsigned fff0ClearSize = 0x700;
@@ -404,7 +433,7 @@ int main(int argc, char** argv) {
     unsigned steps = 126;
     unsigned yBlocks = 0;
     bool probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
     if (argc >= 4) {
         if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
@@ -427,6 +456,7 @@ int main(int argc, char** argv) {
         else if (!probeXControl && strcmp(argv[i], "--probe-x-control") == 0) probeXControl = true;
         else if (!probeYCommand && strcmp(argv[i], "--probe-y-command") == 0) probeYCommand = true;
         else if (!probeYReady && strcmp(argv[i], "--probe-y-ready") == 0) probeYReady = true;
+        else if (!probeYReconfigure && strcmp(argv[i], "--probe-y-reconfigure") == 0) probeYReconfigure = true;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -439,7 +469,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -452,6 +482,7 @@ int main(int argc, char** argv) {
                         "       STEPS must be in 127..1000000; probes require =both\n"
                         "       --probe-transfer [--probe-packed [--probe-fffd [--probe-fffd-count=1..16]]]\n"
                         "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear [--probe-fff0-memory [--probe-x-control [--probe-y-command [--probe-y-ready]]]]]]\n"
+                        "       --probe-y-reconfigure requires --probe-y-ready\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -483,6 +514,7 @@ int main(int argc, char** argv) {
         bus.probeXControl = probeXControl;
         bus.probeYCommand = probeYCommand;
         bus.probeYReady = probeYReady;
+        bus.probeYReconfigure = probeYReconfigure;
         bus.fffdCount = fffdCount;
         bus.fffdUploadCount = fffdUploadCount;
         bus.cpu = &cpu;
@@ -496,6 +528,7 @@ int main(int argc, char** argv) {
         cpu.setExternalBusDevice(&bus);
     }
     cpu.setPC(0);
+    unsigned linePollPC = 0xffffff, linePollReads = 0;
     for (unsigned i = 1; i <= steps; ++i) {
         auto pc = cpu.getPC().toWord();
         if (!program.count(pc)) {
@@ -523,6 +556,15 @@ int main(int argc, char** argv) {
             printf("STOP step=%u pc=%06x polling X:ffffbb bit 4 (stub reads zero)\n", i, pc);
             return 8;
         }
+        if (probeYReconfigure && op == 0x0bae77 && next == pc + 1) { // BTST #23,Y:ffffee
+            if (linePollPC != pc) linePollReads = 0;
+            linePollPC = pc;
+            ++linePollReads;
+        }
+        if (probeYReconfigure && linePollReads >= 3 && pc == linePollPC + 1 && next == linePollPC) {
+            printf("STOP step=%u pc=%06x polling Y:ffffee bit 23 (stub reads zero)\n", i, linePollPC);
+            return 10;
+        }
         if (next == pc && !bus.readyPending()) {
             printf("STOP step=%u pc=%06x self-loop\n", i, pc);
             return 4;
@@ -536,5 +578,5 @@ int main(int argc, char** argv) {
         return 7;
     }
     if (boot) printf("STOP step=%u pc=%06x dispatch budget\n", steps, cpu.getPC().toWord());
-    return counter == 1 ? 0 : 5;
+    return !probeYReconfigure && counter == 1 ? 0 : 5;
 }
