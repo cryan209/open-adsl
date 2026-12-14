@@ -471,9 +471,9 @@ Run the short native controls with
 and the runner, and otherwise skip. The decoder tests
 `python3 -m unittest test_ghs_vdsl2` require no external binaries.
 
-## Two native endpoints through firmware SHOWTIME entry
+## Two native endpoints through SHOWTIME and continuous symbol timing
 
-Rebuild the metaHandshake target with the current handshake.cpp. Use Award for
+Build metaHandshake with Verilator as described in the Ethernet PTM section. Use Award for
 the remote in both runs because the Xenos package lacks an RT image.
 
 ```sh
@@ -482,6 +482,12 @@ python3 -m tools.metanoia.native "$bench/metaHandshake" "$bench/award.b"
 python3 -m tools.metanoia.native "$bench/metaHandshake" "$bench/award.b" \
   --central specs/pdfs/dsl-co/public-archives/planet-xenos-v1416c4-firmware_package.b
 ```
+
+Both commands run 4,000 SHOWTIME symbols by default. Append
+`--symbols 40000` for ten simulated seconds or `--symbols 0` to run
+until Ctrl-C. The clock advances in simulated time, independent of
+wall-clock speed. A finite run needs at least 32 symbols for the packet
+check.
 
 The DSPs generate CLR, segmented CL, ACK2, ACK1, MS, ACK1 and GALF.
 The G.hs PCM model sees GALF at 3769 ms in both runs. The RT selects
@@ -569,9 +575,22 @@ tone ordering in the receiving image before accepting the run.
 
 ### Evidence for SHOWTIME
 
-The harness resumes the firmware RX state table at the post-PMD
-boundary. It initializes X:2a to the table address below and clocks
-the image's own dispatch instructions. The central TX jobs generate
+The DSP writes the RX cursor X:2a and timer X:20. After the individually
+scheduled exchanges the runner clears the old TX countdown X:1f and
+enters the training table initializer at P:3b66 (Award OT), P:3b7f
+(Xenos OT) or P:3f58 (Award RT). It runs the guest dispatcher up to
+its indirect jump for each previously replayed slot, skipping those
+handlers. At the PMD expectation job it follows the jump. The guest
+then selects the RQ handler and parser through its own table.
+
+After the HDLC check the runner enters the valid-frame branch of RQ.
+It services the posted tasks in X:2d and clocks the completion callbacks
+in X:21. For the hardware setup job (X:1d bit 8) it runs only the guest
+task retirement routine. RT also clocks its 1024-symbol accumulation
+and schedules R-PMD. The final segment check at P:bc2a releases the
+RT receive timer. The RX cursor values below are observations.
+
+The central TX jobs generate
 the 5/5/5 SYNCHRO 6 pattern. Python carries those decisions over DMT
 and supplies the recovered hard decisions at the output of the DSP
 slicer. The RT detector arms the response sequence. The DSPs set the
@@ -580,7 +599,7 @@ The runner clocks the installed handlers once. It checks both directions
 in X:6c6c, mode bits in X:6c35 and X:14, Y:1e2c = 6, X:20 = fd and
 both callback addresses. All addresses in this table are hexadecimal.
 
-| Image | RX table | X:21 | X:22 |
+| Image | X:2a before SYNCHRO 6 | X:21 | X:22 |
 | --- | --- | --- | --- |
 | Award OT | 4632 | 5658 | 73ce |
 | Xenos OT | 4835 | 5838 | 748b |
@@ -589,12 +608,268 @@ both callback addresses. All addresses in this table are hexadecimal.
 Run `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_firmware_showtime`
 for the two image pairs and negative controls. A damaged PMD fails
 the guest FCS check. Replacing the synchronization decisions with
-zeros prevents the receive transition.
+zeros prevents the receive transition. Replacing the timer store at
+P:5625 (Award OT), P:5805 (Xenos OT) or P:bc33 (Award RT) with NOPs
+in the test image stalls the corresponding DSP before SYNCHRO 6.
 
-This is a scheduled firmware replay. It omits autonomous boot,
-continuous hardware interrupt timing, the full training waveforms
-and dedicated channel estimation hardware. The packet check uses
-the Python PMS-TC, PTM and DMT models with the actual peer parameters
-read from guest RAM. It sends a 64-byte packet in each direction
-over the same simulated loop. It does not demonstrate a firmware-only
-packet path, a physical modem link or full-band throughput.
+### Continuous SHOWTIME clock
+
+Each endpoint keeps the interpreter, registers and RAM from its final
+training replay. The runner executes the firmware's stack and callback
+initializers for services skipped during startup. It selects channel
+zero, fills unused board callback slots with the image's RTS routine
+and parks the CPU at the existing self-loop at P:00000a. Only idle
+spins are skipped between events.
+
+Python sends a shared deadline every 250 microseconds and waits for
+both DSPs before advancing. At each deadline the runner clears the TX
+latch flag in Y:18, injects vector 36, then posts channel zero in Y:3ee9
+and injects vector 18 (hexadecimal). The emulator executes the guest
+vector, register save, scheduler and interrupt return. Both dispatchers
+must run exactly once per symbol. Each interrupt must restore the stack
+and return to idle. The runner checks the RX pending mask and SHOWTIME
+flags every symbol. A 100,000-step interpreter watchdog bounds each interrupt.
+
+Both pairs completed 40,000 symbols with 40,000 TX and 40,000 RX
+interrupts per DSP. Both ends finished with TX/RX countdowns of 91/88
+(decimal). The native test checks timer transitions across two
+257-symbol superframes. It also skips a deadline and disables TX and RX
+vectors individually in separate test images to verify fail-stop behavior.
+
+Interrupt timing starts at SHOWTIME. Earlier exchanges still use scheduled
+replay. The clock models symbol boundaries and serializes interrupt service
+without modelling CPU frequency, nested priorities or hardware latency.
+Unmodelled line registers read as zero and discard writes.
+
+### Award firmware Type 1 bit swap over the simulated line
+
+Run `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_firmware_stages_type1_bit_swap`
+with the local RTL-enabled runner and firmware images. The opt-in `OLR`
+clock mode executes the guest's idle EOC priority initializer, services
+DMA1 completions, and runs the guest's posted management task. The runner
+provides tone-index metadata from the simulated training profile and models
+the ESAI coefficient service used by the task. The host supplies the Type 1
+request but does not write the requested changes to the firmware's table.
+
+The Award RT ignores a corrupted HDLC frame, accepts the valid request,
+and stages a one-bit move from upstream tone 870 to 871 in its working
+bits-and-gains RAM. The test reads that RAM and checks that no other entry
+changed.
+
+`python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_firmware_bit_swap_over_sample_line`
+also sends the request through the downstream PMS-TC/DMT sample path. The
+runner observes the firmware's PHY transmit command, tone table uploads,
+and bank-select register. The upstream sample model renders the Sync
+polarity and takes its bit counts from the selected firmware bank; the
+receiver independently correlates the received Sync samples and activates
+its requested map at data symbol count 9 (counting from zero). The test
+requires the maps and switch times to agree and checks delivery of three
+1,518-byte Ethernet frames: queued before the request, just before the
+switch, and after the switch.
+
+This is an Award RT firmware transmitter interoperating with the software
+PHY receiver for one upstream bit-only swap. The OT firmware and simulated
+PTM peripheral consume the recovered bearer, but the OT firmware does not
+run the OLR requester or detect Syncflag itself. Modulation, demodulation,
+and the unchanged gain coefficients are still modelled; this is not a
+physical-hardware test. The opt-in DMA clock also runs an RT training
+callback left pending by the replay, so the fixture's first upstream Sync
+is at harness tick 1009 and the switch at tick 1019. Those are fixture
+coordinates, not a claim about live training or absolute line phase.
+
+### Native packet transport in SHOWTIME
+
+The commands above send distinct 64-, 257- and 1,518-byte test packets
+in both directions over the negotiated PMS-TC overhead message slots.
+Both image pairs delivered all three sizes byte for byte by symbols
+38, 175 and 946 respectively. Short runs use smaller probes to fit
+the symbol budget. The two DSPs stay live across the transfers.
+
+The host puts FF 03 and the payload in the 64-word Y:24c0 source ring.
+It advances the producer and signals start and end with bits 5 and 4
+of the flags word. The guest consumes the octets, generates flags,
+escapes 7D and 7E, computes the FCS and fills the X:49c0 transmit ring.
+Python drains that ring through X:3559 and X:355a. It sends the actual
+wire bytes through PMS-TC, Reed-Solomon coding, interleaving and DMT
+on the simulated loop. The opposite deframer forwards raw message
+slots directly into the Y:2500 receive ring via X:355c. The guest
+consumes them via X:355b, removes escaping, checks the F0B8 residue
+and packs three octets per word in Y:3a00. The runner reads this RAM
+only when the receiver signals a valid frame at the dispatch PC.
+
+| Image | TX routine | RX routine | Source pointers | Flags | RX length | Dispatch PC |
+| --- | --- | --- | --- | --- | --- | --- |
+| Award OT | 2e6d | 2eea | 3f5f/3f60 | 32 | 3f6f | 9018 |
+| Xenos OT | 2e90 | 2f0d | 40c0/40c1 | 33 | 40d0 | 9081 |
+| Award RT | 2ed0 | 2f4d | 3f60/3f61 | 32 | 3f70 | 976c |
+
+The interpreter executes the first repeated instruction even at a
+zero repeat count. At the receive packer's REP R2 / LSL pair the runner
+skips both words when R2 is zero, after checking the PC and opcodes.
+Without this correction the third octet shifts the packed word by an
+extra byte even when the guest FCS passes.
+
+The native test also isolates the rings from the sample model. It flips
+one payload bit each way, requires both receivers to withhold delivery,
+then sends intact frames on the same running DSPs. It compares escaped
+wire bytes against an independent reference and checks both RAM outputs.
+
+FF 03 selects a bench payload outside the firmware's management command
+set. The host observes acceptance before command dispatch. The 1,518-byte
+case stresses the firmware buffers beyond the standard EOC message size.
+This demonstrates native HDLC transport on the overhead channel.
+After the probes finish, Ethernet traffic and DMT sampling continue
+until the symbol limit or Ctrl-C. Full training and autonomous boot
+remain open.
+
+### Ethernet PTM with the simulated hardware peripheral
+
+The default native command requires a Verilator-enabled runner. Using
+the interpreter checkout and build directory above, the tested setup was
+
+```sh
+python3 -m pip install --target "$work/rtl" verilator==5.38.0
+cmake -S "$work/core" -B "$work/build" -DMETA_VERILATOR_ROOT="$work/rtl/verilator"
+cmake --build "$work/build" --target metaHandshake -j4
+cp "$work/build/metanoia/metaHandshake" specs/pdfs/dsl-co/metanoia-local/
+```
+
+The runner reports `READY RTL` and fails with exit 68 if built without
+the device. The [SystemVerilog peripheral](../tools/metanoia/ptm_device.sv)
+implements start, continuation, end, idle, bit order, TC-CRC generation
+and checking, and aligned sync acquisition and loss. Each endpoint has
+its own instance. The [adapter](../tools/metanoia/rtl.h) clocks byte
+strobes and copies bytes. No PTM routine is installed at P:c000, the
+host issues no DSP checksum requests and the Python PTM codec is unused.
+The RTL runs in software through Verilator. It is a new implementation
+of the inferred peripheral, with a simulated MAC interface and no
+claim of cycle accuracy. The DSPs run their own SHOWTIME handlers.
+PMS-TC, DMT and the 500 m loop remain software models.
+
+Each direction repeatedly sends 64-, 257-, and 1,518-byte frames with
+sequence numbers. The host checks each received frame byte for byte
+and reports cumulative frame and byte counts. In finite runs it stops
+queuing frames near the deadline to let outstanding frames drain.
+PMS-TC sync symbols are still sent every 257 symbols.
+
+The device supports a single outstanding 64–1518 byte frame per
+direction, starts frames on a fresh control word and requires aligned
+65-byte words. Two consecutive valid sync bytes at word boundaries
+acquire lock and two invalid ones remove it. There is no byte-slip
+hunt, preemption or physical SMII timing. Tests compare transmitted
+bytes against the reference model, damage one bit, check rejection
+and recovery, and interrupt and restore sync in both directions.
+The line tests disable both Python PTM classes.
+
+Run the Ethernet check alone, with no HDLC test frames, on each pair.
+
+```sh
+bench=specs/pdfs/dsl-co/metanoia-local
+python3 -m tools.metanoia.native "$bench/metaHandshake" "$bench/award.b" --ptm-only --symbols 32
+python3 -m tools.metanoia.native "$bench/metaHandshake" "$bench/award.b" --ptm-only --symbols 32 \
+  --central specs/pdfs/dsl-co/public-archives/planet-xenos-v1416c4-firmware_package.b
+```
+
+### Evidence for hardware PTM
+
+The VC-2400MR driver at `get_xdsl_ptmstatus` (ARM offset 4828 hex)
+selects OID 0.3.14 with indices 1–4. The CLI labels it outOfSync.
+The package ATEM table at file offset d6e0 gives group 0.3 a stride
+of 14 words and four rows. The base is the low 16 bits of X:6c0b.
+The RX monitor tests X:ffff90 bit 13 and latches a zero bit as a
+fault in X:1547. The one-second routine consumes that latch, counts
+bad or good intervals in X:1548 and X:1549, and clears the latch.
+
+| Image | Test PC | Filter PC | Expected status word |
+| --- | --- | --- | --- |
+| Award OT | 0c36 | 1282 | X:6f09 |
+| Xenos OT | 0ce1 | 127c | X:6f12 |
+| Award RT | 0c45 | 1239 | X:6f25 |
+
+The RTL mode runs the two line-enable instruction pairs omitted by
+the training replay, supplies the package's initial 4000-symbol count
+as the timer reload, and clocks vector 28 hex before TX and RX.
+The guest reads the simulated lock bit once per symbol. With no
+incoming words for 12000 symbols both Award builds publish an alarm.
+After acquiring lock the alarm persists for nine clean intervals
+and clears on the tenth. Xenos reaches the same counter thresholds
+but reloads R4 with the counter address before calling P:07b1.
+The indexed stores at P:128f and P:129c therefore target X:1555
+and X:1556. The observed X:1555 stays set and X:6f12 stays zero.
+The emulator preserves that behaviour.
+
+The board preset maps SMII settings 2.1.30 and 2.1.32 to X:6c4e and
+X:6c50. Award OT copies them to X:ffff94 and X:ffffa3 at P:169a and
+P:16a2. The hardware lock signal and separate MAC configuration favour
+a hardware data path. The register trace establishes the sync boundary.
+It cannot establish the physical location of every framing and CRC
+operation or exclude other on-chip firmware.
+
+### Optional host framer
+
+With `--ptm-host` the runner reports `READY BOARD`. It leaves P:c000 and the
+extension buffers alone and uses the usual firmware RTS for an empty
+X:24 slot. The host [PTM model](../ptm_tc.py) frames and deframes bearer
+0. After both symbol interrupts return, the host requests a TC-CRC from
+the same live DSP for each outgoing and reconstructed frame. The runner
+saves the registers, executes an existing JSR and CRC update once per
+octet, checks the return address and stack, then restores the registers.
+No extra interpreter or Python checksum handles these requests.
+
+| Image | JSR (P, hex) | CRC update (P, hex) |
+| --- | --- | --- |
+| Award OT | 6ab5 | 2ed4 |
+| Xenos OT | 6bc6 | 2ef7 |
+| Award RT | 6f8b | 2f37 |
+
+The host schedules those calls. The original Metanoia PTM codec remains
+unidentified. Each image has nine direct calls to the reflected CRC
+update. The callers examined handle control traffic, including HDLC and
+G.hs. Searching decoded P/X/Y words for the 64 C(k) values in sequence,
+in both bit orders, found no table in individual byte lanes or packed
+24-bit words. This search cannot exclude computed controls, indirect
+calls or a peripheral implementation. The archived Planet driver exposes
+`get_xdsl_ptmstatus` and the board script configures SMII. Neither
+establishes how Ethernet payloads enter the chipset.
+
+### Optional DSP56300 PTM extension
+
+Add `--ptm-extension` to either command to run the experimental guest
+implementation. CMake embeds [ptm.asm](../tools/metanoia/ptm.asm)
+in the runner. At SHOWTIME [ptm.h](../tools/metanoia/ptm.h) assembles
+it into free program RAM starting at P:c000 and registers it in the empty
+X:24 board callback slot. The package files and original program words
+stay unchanged. The normal receive interrupt invokes the extension on
+the same CPU that runs training and the SHOWTIME scheduler.
+
+The extension generates start, continuation, end and idle fields,
+reverses bearer bit order, reconstructs frames and verifies the TC-CRC
+residue F0B8. It calls the image's original CRC update at P:2ed4
+(Award OT), P:2ef7 (Xenos OT) or P:2f37 (Award RT). Host-provided
+constant lookup tables hold bit reversals and C(k) control values.
+
+| DSP X memory (hex) | Purpose |
+| --- | --- |
+| d000–d009 | Frame length, cursors, codeword counts, CRC, delivery and rejection status |
+| d100 / d400 | Received / transmitted bearer octets |
+| d600–d8ff | Bit reversal and end-control lookup tables |
+| e000 / f000 | Ethernet transmit / receive buffers, one octet per word |
+
+Python supplies Ethernet II frames with distinct locally administered
+addresses, experimental EtherType 88B5 and a MAC FCS. The simulated DMA
+interface hands raw 65-octet codewords to and from bearer 0 of the
+negotiated PMS-TC path. Python still models PMS-TC, error correction,
+interleaving, DMT and the 500 m loop. Delivery comes from peer X:f000
+after the guest publishes a length in X:d007. Both pairs delivered
+64-, 257- and 1,518-byte frames in both directions within 32 symbols.
+
+The bench assumes aligned codewords and one outstanding frame per
+direction. It omits hardware DMA timing, sync hunt after byte slips and
+physical MAC traffic. The firmware extension checks the PTM checksum.
+The host checks all received octets including the Ethernet FCS.
+
+The extension regression disables the Python PTM transmitter and receiver
+during its line test. A separate FIFO test compares the DSP output to
+the reference encoder, exercises an exact-full-word C(0) ending, flips
+one bit each way, checks the DSP rejection counters and verifies the
+next clean transfer without restarting either interpreter.

@@ -1,9 +1,13 @@
 """Optional native controls using the local build and verified images."""
 from pathlib import Path
+from unittest.mock import patch
 import unittest
 
 from ghs import frame, unframe
 import ghs_vdsl2 as hs
+import ptm_tc
+import vdsl2_olr as olr
+from vdsl2_pmstc import eoc_frame
 from tools.metanoia.vdsl2 import Central
 from tools.metanoia import native
 
@@ -16,13 +20,143 @@ XENOS = ROOT / 'public-archives/planet-xenos-v1416c4-firmware_package.b'
 @unittest.skipUnless(all(p.is_file() for p in (RUNNER, AWARD, XENOS)),
                      'local Metanoia images and metaHandshake required')
 class NativeSelection(unittest.TestCase):
+    def check_ptm(self, clock, ports):
+        # Cross-connect only the bearer FIFOs. Compare every output
+        # codeword with the independent encoder before injecting a fault.
+        expected = [[], []]
+        errors = 0
+        for size, damage in [(64, False), (125, False), (126, False),
+                             (257, True), (257, False), (1518, False)]:
+            references = [ptm_tc.Transmitter(), ptm_tc.Transmitter()]
+            for i, port in enumerate(ports):
+                packet = native.ethernet_frame(size, i)
+                port.ethernet.send(packet)
+                references[i].send(packet)
+                if not damage:
+                    expected[1-i].append(packet)
+            for tick in range(size//240 + 3):
+                next(clock)
+                for i, port in enumerate(ports):
+                    wire = port.ethernet.take(260)
+                    self.assertEqual(wire, ptm_tc.to_bearer(references[i].take(260)))
+                    if damage and tick == 0:
+                        wire = wire[:19] + bytes([wire[19] ^ 1]) + wire[20:]
+                    ports[1-i].ethernet.rx.extend(wire)
+            errors += int(damage)
+            for i, port in enumerate(ports):
+                self.assertEqual(port.ethernet.delivered, expected[i])
+                self.assertEqual(port.ethernet.rejected, errors)
+
+    def check_sync(self, peer, history, xenos):
+        # Occupy P:c000 so any attempt to install the extension fails.
+        with patch.object(peer, "image", peer.image + "\nc000 1\n"), native.clocked(peer, history) as endpoint:
+            _, host, receive = endpoint
+            idle = "0f" + "00"*64
+            for start in range(0, 52000, 100):
+                batch = []
+                for n in range(start+1, start+101):
+                    data = idle*2 if n == 12001 else "-"
+                    batch.append(f"{250*n} - - 0 {data}\n")
+                host.sendall("".join(batch).encode())
+                for _ in batch:
+                    receive()
+                if start+100 == 12000:
+                    self.assertEqual(native.rtl_status(endpoint),
+                                     (12000, 0, int(not xenos), 3, 0, int(xenos)))
+                if start+100 == 48000:
+                    self.assertEqual(native.rtl_status(endpoint)[:5],
+                                     (48000, 1, int(not xenos), 0, 9))
+            self.assertEqual(native.rtl_status(endpoint), (52000, 1, 0, 0, 10, int(xenos)))
+
     def test_firmware_showtime(self):
         for image in (AWARD, XENOS):
             with self.subTest(image=image.name):
                 central = Central(RUNNER, image.read_bytes())
                 remote = native.Remote(RUNNER, AWARD.read_bytes())
                 native.handshake(central, remote)
-                histories = native.discover(central, remote, showtime=True)
+                with patch.object(ptm_tc, "Transmitter", side_effect=AssertionError("host PTM TX")), \
+                        patch.object(ptm_tc, "Receiver", side_effect=AssertionError("host PTM RX")):
+                    native.discover(central, remote, showtime=True, mode="extension", clock_symbols=32, ptm_only=True)
+                    # Keep Ethernet flowing past the HDLC probes and across
+                    # multiple PMS-TC superframes with no host PTM codec.
+                    histories = native.discover(central, remote, showtime=True, clock_symbols=1024)
+                native.discover(central, remote, showtime=True, clock_symbols=520, ptm_only=True, mode="board")
+                self.check_sync(central, histories[0], image == XENOS)
+                if image == AWARD:
+                    self.check_sync(remote, histories[1], False)
+                profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+                with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+                    ports = native.PacketPort(), native.PacketPort()
+                    clock = native.symbol_clock((ot, rt), profile, ports)
+                    # Both timers roll through the 257-symbol superframe.
+                    checkpoints = {1: (255, 252), 253: (3, 1), 257: (1, 3),
+                                   261: (52, 54), 514: (1, 3)}
+                    for n in range(1, 515):
+                        elapsed, counts, timers = next(clock)
+                        self.assertEqual(elapsed, 250 * n)
+                        self.assertEqual(timers[0], timers[1])
+                        if n in checkpoints:
+                            self.assertEqual(timers[0], checkpoints[n])
+                    self.assertTrue(all(c > 100_000 for c in counts))
+                    # Isolate the two guest HDLC engines from the DMT path.
+                    # Force escaping and ring wraps in both directions.
+                    for damage in (True, False):
+                        packets = [bytes([i, 0x7d, 0x7e]) + bytes(range(256)) for i in (5, 9)]
+                        wire = [bytearray(), bytearray()]
+                        for port, packet in zip(ports, packets):
+                            port.send(packet)
+                        for _ in range(32):
+                            next(clock)
+                            for i, port in enumerate(ports):
+                                chunk = bytearray(port.wire)
+                                if damage and not wire[i] and chunk:
+                                    chunk[4] ^= 1
+                                wire[i].extend(chunk)
+                                ports[1-i].push(chunk)
+                        for i, port in enumerate(ports):
+                            reference = frame(b"\xff\x03" + packets[i])[1:]
+                            if damage:
+                                self.assertNotEqual(wire[i], reference)
+                                self.assertEqual(port.delivered, [])
+                            else:
+                                self.assertEqual(wire[i], reference)
+                                self.assertEqual(port.delivered, [packets[1-i]])
+                    self.check_ptm(clock, ports)
+                    for port in ports:
+                        port.ethernet.rx[:] = bytes(130)
+                    next(clock)
+                    for endpoint in (ot, rt):
+                        self.assertEqual(native.rtl_status(endpoint)[1], 0)
+                    for port in ports:
+                        port.ethernet.rx.extend(port.ethernet.take(130))
+                    next(clock)
+                    for endpoint in (ot, rt):
+                        self.assertEqual(native.rtl_status(endpoint)[1], 1)
+                with native.clocked(central, histories[0], mode="board") as ot, \
+                        native.clocked(remote, histories[1], mode="board") as rt:
+                    ports = native.PacketPort(mode="board"), native.PacketPort(mode="board")
+                    self.check_ptm(native.symbol_clock((ot, rt), profile, ports), ports)
+                    for port in ports:
+                        self.assertEqual(port.ethernet.checksums, 12)
+                        self.assertEqual(port.ethernet.decoder.packets, [])
+                with native.clocked(central, histories[0], mode="extension") as ot, \
+                        native.clocked(remote, histories[1], mode="extension") as rt:
+                    ports = native.PacketPort(mode="extension"), native.PacketPort(mode="extension")
+                    self.check_ptm(native.symbol_clock((ot, rt), profile, ports), ports)
+                # A skipped first deadline or a vector replaced by NOPs
+                # must fail even though SHOWTIME entry itself succeeded.
+                for peer, frames, vector, failure in (
+                        (central, histories[0], None, 56),
+                        (central, histories[0], 0x36, 57),
+                        (remote, histories[1], 0x18, 58)):
+                    image_data = peer.image
+                    if vector:
+                        image_data += f"\n{vector:x} 0\n{vector+1:x} 0\n"
+                    with patch.object(peer, "image", image_data), self.assertRaisesRegex(
+                            RuntimeError, f"exit {failure}$"):
+                        with native.clocked(peer, frames) as (_, host, receive):
+                            host.sendall(b"250\n" if vector else b"500\n")
+                            receive()
                 for endpoint, frames in zip((central, remote), histories):
                     self.assertEqual(frames[-1], "3333300000333330")
                     # Suppress the far-end SYNCHRO sequence. Neither DSP
@@ -35,6 +169,107 @@ class NativeSelection(unittest.TestCase):
                     with self.assertRaisesRegex(RuntimeError, "DSP exit 21"):
                         native.replay(endpoint, "--discovery=" +
                                       ",".join(frames[:-2] + [pmd.hex(), frames[-1]]) + ",")
+
+                    # NOP the timer store in the replay image only. The two
+                    # central images use a two-word absolute store, RT uses
+                    # a one-word store after checking its last R-PMD segment.
+                    if endpoint is remote:
+                        endpoint.image += "bc33 0\n"
+                        failure = 33
+                    else:
+                        store = 0x5625 if image == AWARD else 0x5805
+                        endpoint.image += f"{store:x} 0\n{store+1:x} 0\n"
+                        failure = 50
+                    with self.assertRaisesRegex(RuntimeError, f"DSP exit {failure}\\n"):
+                        native.replay(endpoint, "--discovery=" + ",".join(frames) + ",")
+
+    def test_award_firmware_stages_type1_bit_swap(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        _, history = native.discover(central, remote, showtime=True,
+                                     clock_symbols=32, ptm_only=True)
+        with native.clocked(remote, history) as (_, host, receive):
+            def query(command):
+                host.sendall(command + b"\n")
+                label, *words = receive().split()
+                self.assertEqual(label, command.decode())
+                return words
+
+            def txmap():
+                return [int(word, 16) for word in query(b"TXMAP")]
+
+            host.sendall(b"OLR\n")
+            self.assertEqual(receive().split(), ["OLR", "READY"])
+            before = txmap()
+            # The Award RT fixture's first two upstream tones are 870/871.
+            self.assertEqual(before[:2], [0xe200, 0xe200])
+            request = olr.request_type1([(870, 0x200, 13), (871, 0x200, 15)])
+            valid = eoc_frame(request, priority="high")
+            bad = bytearray(valid)
+            bad[7] ^= 1  # corrupt the body without updating its FCS
+            self.assertEqual(query(b"EOC"), ["0", "-"])
+            for symbol in range(1, 33):
+                wire = bad.hex() if symbol == 6 else valid.hex() if symbol == 12 else "-"
+                host.sendall(f"{symbol*250} {wire} - 0 -\n".encode())
+                self.assertEqual(receive().split()[:2], ["CLOCK", str(symbol*250)])
+                if symbol <= 12:
+                    self.assertEqual(txmap(), before)
+                if symbol == 11:
+                    self.assertEqual(query(b"EOC"), ["0", "-"])
+                if symbol == 12:
+                    self.assertEqual(query(b"EOC"), ["1", (b"\0\0" + request).hex()])
+            after = txmap()
+            # No host table write. Guest preparation moved exactly one bit;
+            # this RAM readback does not prove Syncflag or on-wire activation.
+            self.assertEqual(after, [0xd200, 0xf200] + before[2:])
+
+    def test_award_firmware_bit_swap_over_sample_line(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32, ptm_only=True)
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        request = olr.request_type1([(870, 0x200, 13), (871, 0x200, 15)])
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            swap = native.FirmwareTxSwap(rt, request, profile)
+            paths = (native.payload(down, ot[0], range(33, 161), None, *ports),
+                     native.payload(up, rt[0], range(870, 998), None, *reversed(ports), swap=swap))
+            before, across, after = [native.ethernet_frame(1518, 1, seq) for seq in range(3)]
+            for n in range(1, 1300):
+                if n == 10:
+                    ports[1].ethernet.send(before)
+                if swap.syncflag is not None and n == swap.syncflag + 7:
+                    ports[1].ethernet.send(across)
+                if swap.rx_switch is not None and n == swap.rx_switch + 16:
+                    ports[1].ethernet.send(after)
+                next(clock)
+                if n == 40:
+                    self.assertEqual(ports[0].ethernet.delivered, [before])
+                    ports[0].wire += eoc_frame(request, priority="high")
+                for path in paths:
+                    next(path)
+                if swap.tx_switch is None:
+                    self.assertLess(len(ports[0].ethernet.delivered), 2)
+                if len(ports[0].ethernet.delivered) == 3:
+                    break
+            rt[1].sendall(b"EOC\n")
+            self.assertEqual(rt[2]().split()[-1], (b"\0\0" + request).hex())
+            # The opt-in DMA clock also retires an outstanding RT training
+            # callback. It delays the fixture's first upstream Sync to tick 1009.
+            self.assertEqual(swap.syncflag, 1009)
+            self.assertEqual(swap.tx_switch, swap.syncflag + 1 + olr.SWITCH_SYMBOL)
+            self.assertEqual(swap.rx_switch, swap.tx_switch)
+            self.assertEqual(swap._tx_table, swap._rx_table)
+            self.assertEqual(ports[0].ethernet.delivered, [before, across, after])
+            self.assertEqual(ports[0].ethernet.rejected, 0)
 
     def test_two_dsp_discovery(self):
         for image in (AWARD, XENOS):

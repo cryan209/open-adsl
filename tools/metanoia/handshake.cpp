@@ -1,15 +1,335 @@
 #include "dsp56kEmu/dsp.h"
 #include "dsp56kEmu/peripherals.h"
+#include "dsp56kEmu/externalbusdevice.h"
+#include "overhead.h"
+#include "ptm.h"
 #include <cstdio>
+#include <cstring>
 #include <set>
 #include <string>
 #include <vector>
 using namespace dsp56k;
+#ifdef META_PTM_RTL
+#include "rtl.h"
+class BoardIo : public PeripheralsNop {
+public:
+    RtlPort* port=nullptr;
+    unsigned samples=0;
+    void write(TWord addr,TWord value) override {
+        if (port && (addr==0xffff94 || addr==0xffffa3)) port->configure(false,addr,value);
+    }
+    TWord read(TWord addr,Instruction) override {
+        if (port && addr==0xffff90) {
+            ++samples;
+            return port->locked() ? 1u<<13 : 0;
+        }
+        return 0;
+    }
+};
+static BoardIo board;
+class LineIo : public PeripheralsNop {
+    TWord rxControl=0, coefficientAddress=0, coefficientWord=0;
+    TWord modulationCommand=0, modulationAddress=0, modulationControl=0;
+    std::array<std::array<TWord,2>,0x8000> coefficients{};
+    std::array<TWord,0x3000> modulation{};
+    std::array<bool,0x3000> uploaded{};
+public:
+    TWord read(TWord addr,Instruction) override {
+        if (addr==0xfffff9) return coefficientService ? 0x800000 : 0;
+        if (addr==0xfffffc) return coefficients[coefficientAddress][coefficientWord++&1];
+        if (addr==0xffffeb) return modulationControl;
+        return addr==0xffffe7 ? rxControl : 0;
+    }
+    void write(TWord addr,TWord value) override {
+        if (addr==0xfffffd) {
+            coefficientAddress=value&0x7fff;
+            coefficientWord=0;
+        }
+        if (addr==0xfffffc) coefficients[coefficientAddress][coefficientWord++&1]=value;
+        if (addr==0xffffed) modulationAddress=value&0xffff;
+        if (addr==0xffffec && modulationAddress<modulation.size()) {
+            modulation[modulationAddress]=value;
+            uploaded[modulationAddress++]=true;
+        }
+        if (addr==0xffffeb) modulationControl=value;
+        if (addr==0xfffa0a) modulationCommand=value;
+        if (!board.port) return;
+        if (addr==0xffffe7) {
+            rxControl=value;
+            board.port->configure(true,addr,value);
+        }
+        if (addr==0xfffff6 && value==0x40000) board.port->service();
+    }
+    bool coefficientService=false;
+    void reportTx(unsigned count) const {
+        const unsigned selected=modulationControl&0x100 ? 0x2400 : 0x1800;
+        printf("PHYTX %x %x",modulationCommand,selected);
+        for (unsigned i=0;i<count && selected+i<modulation.size();++i) {
+            if (uploaded[selected+i]) printf(" %x",modulation[selected+i]);
+            else printf(" -");
+        }
+        puts("");
+    }
+};
+static LineIo lineIo;
+#endif
+
+// Retain path registers for the DSP read/modify/write sequence.
+class LineBus final : public IExternalBusDevice {
+public:
+    TWord read(TWord) override { return 0; }
+    TWord regs[512]={};
+    TWord read(EMemArea area,TWord a) override {
+#ifdef META_PTM_RTL
+        if (area==MemArea_Y && a==0xfffffc) return lineIo.read(a,Instruction{});
+#endif
+        return area==MemArea_Y && a>=0xfffb00 && a<0xfffd00 ? regs[a-0xfffb00] : 0;
+    }
+    void write(TWord,TWord) override {}
+    void write(EMemArea area,TWord a,TWord v) override {
+#ifdef META_PTM_RTL
+        if (area==MemArea_Y && (a==0xfffffc || a==0xfffffd || a==0xffffec || a==0xfffa0a))
+            lineIo.write(a,v);
+#endif
+        if (area==MemArea_Y && a>=0xfffb00 && a<0xfffd00) {
+            regs[a-0xfffb00]=v;
+#ifdef META_PTM_RTL
+            if (board.port && (a&255)<=8) board.port->configure(true,a,v);
+#endif
+        }
+    }
+};
+
+// Board request at an idle boundary. Execute the package's own long JSR
+// and reflected CRC update, preserving the interrupted scheduler context.
+static bool boardFcs(DSP& cpu, unsigned call, const std::string& hex) {
+    auto& mem = cpu.memory();
+    unsigned entry = mem.get(MemArea_P,call+1);
+    if (hex.size()>3036 || hex.size()%2 ||
+        hex.find_first_not_of("0123456789abcdef")!=std::string::npos ||
+        mem.get(MemArea_P,call)!=0x0bf080 || entry>=0xffe0 ||
+        mem.get(MemArea_P,entry)!=0x200043 || mem.get(MemArea_P,entry+2)!=0x8408)
+        return false;
+    auto saved = cpu.regs();
+    cpu.regs().a.var = uint64_t(0xffff)<<32;
+    for (size_t i=0; i<hex.size(); i+=2) {
+        cpu.regs().x.var = std::stoul(hex.substr(i,2),nullptr,16);
+        cpu.setPC(call);
+        cpu.execInterpreter();
+        for (unsigned j=0; j<20; ++j) {
+            unsigned pc = cpu.getPC().toWord();
+            if (pc<entry || pc>=entry+22) return false;
+            cpu.execInterpreter();
+        }
+        if (cpu.getPC().toWord()!=call+2 || cpu.regs().sp.var) return false;
+    }
+    unsigned fcs = (cpu.regs().a.var>>32 & 0xffff)^0xffff;
+    cpu.regs() = saved;
+    printf("FCS %04x\n",fcs);
+    fflush(stdout);
+    return true;
+}
+
+// A single persistent DSP. The parent releases both endpoints at the
+// same 17a symbol boundary. Only idle spins between interrupts are elided.
+template<class Port=Ptm>
+static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& link, Port* ptm, unsigned crcCall=0,
+                       unsigned status=0, unsigned timerDispatch=0, unsigned priorityInit=0,
+                       unsigned transmitTones=0, bool awardOt=false) {
+    auto& mem = cpu.memory();
+    constexpr unsigned idle = 0x0a; // JMP to self in all three vector tables
+    constexpr unsigned tx = 0x36, rx = 0x18, dma = 0x1a, esai = 0x78;
+    cpu.setPC(idle);
+    cpu.regs().sr.var &= ~0x300; // unmask interrupts
+    cpu.setInterruptLevel(tx,2);
+    cpu.setInterruptLevel(rx,2);
+    cpu.setInterruptLevel(dma,2);
+    cpu.setInterruptLevel(esai,2);
+    // Channel zero is the only active slot in the external DMA scheduler.
+    mem.set(MemArea_Y,0x3ee0,mem.get(MemArea_Y,0x3ee0)|0x10);
+    if (status) cpu.setInterruptLevel(0x28,2);
+    unsigned long long now = 0, deadline;
+    bool olrClock = false;
+    auto interrupt = [&](unsigned vector, unsigned dispatch) {
+        const auto resume=cpu.getPC().toWord();
+        const auto sp=cpu.regs().sp.var, frame=cpu.regs().r[7].var;
+        if (!cpu.injectInterrupt(vector)) return false;
+        unsigned hits = 0;
+        // Watchdog for a wedged peripheral or a guest that fails to RTI.
+        for (unsigned i=0; i<100000; ++i) {
+            unsigned pc = cpu.getPC().toWord();
+            const bool restored=cpu.regs().sp.var==sp && cpu.regs().r[7].var==frame;
+            if (!cpu.hasPendingInterrupts() && (pc==resume || (olrClock && hits && restored)))
+                return hits==1 && restored;
+            if (!pc || pc>=0x20000) break;
+            if (pc==dispatch) ++hits;
+            if (link.skipZeroRepeat(pc) && !cpu.regs().r[2].var) {
+                cpu.setPC(pc+2);
+                continue;
+            }
+            link.observe(pc);
+            cpu.execInterpreter();
+        }
+        return false;
+    };
+    if (getchar()!='!' || getchar()!='\n') return 55;
+    puts(status ? "READY RTL" : ptm ? "READY EXTENSION" : "READY BOARD");
+    fflush(stdout);
+    const auto start = cpu.getInstructionCounter();
+    char line[7600];
+    while (fgets(line,sizeof(line),stdin)) {
+        if (!now && strcmp(line,"OLR\n")==0) {
+#ifdef META_PTM_RTL
+            if (!priorityInit) return 75;
+            // Execute the guest's two idle-EOC priority instructions.
+            cpu.setPC(priorityInit);
+            cpu.execInterpreter();
+            cpu.execInterpreter();
+            if (cpu.getPC().toWord()!=priorityInit+3) return 75;
+            cpu.setPC(idle);
+            // Register-indirect parallel moves reach the coefficient port
+            // through the memory bus rather than the short I/O decoder.
+            auto config=cpu.getJit().getConfig();
+            config.externalBusEnd=0xfffffe;
+            cpu.getJit().setConfig(config);
+            olrClock=true;
+            puts("OLR READY");
+            fflush(stdout);
+            continue;
+#else
+            return 75;
+#endif
+        }
+#ifdef META_PTM_RTL
+        if (strcmp(line,"OLRDEBUG\n")==0) {
+            printf("OLRDEBUG");
+            for (unsigned a : {0x31,0x32,0x3f5a,0x3f5b,0x3f5c,0x3f68,0x3f69,0x3f6a,0x3f64,0x3f7a,0x6c85,0x6c89,0x6d46,0x3a67})
+                printf(" %x",mem.get(MemArea_X,a));
+            for (unsigned a : {0x16,0x17,0x20,0x22,0x23}) printf(" %x",mem.get(MemArea_Y,a));
+            puts(""); fflush(stdout);
+            continue;
+        }
+        if (olrClock && awardOt && strncmp(line,"PLAN ",5)==0) {
+            unsigned k0,g0,b0,k1,g1,b1;
+            if (sscanf(line+5,"%u %u %u %u %u %u",&k0,&g0,&b0,&k1,&g1,&b1)!=6 ||
+                k0>=k1 || k1>=4096 || g0>=4096 || g1>=4096 || b0>=16 || b1>=16 ||
+                (mem.get(MemArea_Y,0x20)&4) || (mem.get(MemArea_X,0x31)&4)) return 76;
+            // Publish a completed two-tone result at the guest planner's
+            // hand-off to EOC scheduling; do not prebuild an EOC message.
+            mem.set(MemArea_X,0x1100,k0);
+            mem.set(MemArea_X,0x1101,g0<<4|b0);
+            mem.set(MemArea_X,0x1102,k1);
+            mem.set(MemArea_X,0x1103,g1<<4|b1);
+            mem.set(MemArea_X,0x3a67,2);
+            mem.set(MemArea_X,0x4157,4);
+            mem.set(MemArea_X,0x3f69,0);
+            mem.set(MemArea_Y,0x20,mem.get(MemArea_Y,0x20)|4);
+            puts("PLAN READY");
+            fflush(stdout);
+            continue;
+        }
+        if (olrClock && strcmp(line,"PHYTX\n")==0) {
+            lineIo.reportTx(transmitTones);
+            fflush(stdout);
+            continue;
+        }
+#endif
+        if (strcmp(line,"EOC\n")==0 || strcmp(line,"TXMAP\n")==0) {
+            if (line[0]=='E') link.reportEoc();
+            else link.reportTxMap();
+            fflush(stdout);
+            continue;
+        }
+        if (!ptm && strncmp(line,"FCS ",4)==0) {
+            if (!now || !boardFcs(cpu,crcCall,std::string(line+4,strcspn(line+4,"\n")))) return 67;
+            continue;
+        }
+#ifdef META_PTM_RTL
+        if (status && strcmp(line,"STATUS\n")==0) {
+            printf("STATUS %u %u %u %u %u %u\n",board.samples,board.port->locked(),
+                   mem.get(MemArea_X,status),mem.get(MemArea_X,0x1548),mem.get(MemArea_X,0x1549),
+                   mem.get(MemArea_X,0x1555));
+            fflush(stdout);
+            continue;
+        }
+#endif
+        char input[128]={};
+        char packet[3038]={};
+        char bearer[1042]={}, ethernet[3038]={};
+        unsigned demand=0;
+        int fields=sscanf(line,"%llu %127s %3037s %u %1041s %3037s",
+                          &deadline,input,packet,&demand,bearer,ethernet);
+        if (fields!=1 && fields!=5 && fields!=6) return 60;
+        if (!deadline) break;
+
+        if (!link.prepare(input,packet[0]=='-' ? "" : packet)) return 61;
+        if (!ptm && (demand || fields==6 || (fields==5 && std::string(bearer)!="-"))) return 65;
+        if (ptm && !ptm->post(demand,bearer[0]=='-' ? "" : bearer,ethernet)) return 65;
+        if (deadline!=now+250) return 56;
+        // The TX latch was drained by the line. Queue RX channel zero.
+        mem.set(MemArea_Y,0x18,mem.get(MemArea_Y,0x18)&0x7fffff);
+        if (timerDispatch && !interrupt(0x28,timerDispatch)) return 70;
+        if (!interrupt(tx,txTick)) return 57;
+#ifdef META_PTM_RTL
+        if (link.coefficientTick()) {
+            lineIo.coefficientService=true;
+            // The first instruction is a JSR executed within interrupt
+            // entry; dispatch observation starts at its return address.
+            const bool done=interrupt(esai,mem.get(MemArea_P,esai+1)+1);
+            lineIo.coefficientService=false;
+            if (!done || (mem.get(MemArea_Y,0x18)&0x8000)) {
+                std::fprintf(stderr,"ESAI coefficient service: done=%d pc=%x y:18=%x\n",
+                    done,cpu.getPC().toWord(),mem.get(MemArea_Y,0x18));
+                return 75;
+            }
+        }
+#endif
+        mem.set(MemArea_Y,0x3ee9,1);
+        if (!interrupt(rx,rxTick) || mem.get(MemArea_Y,0x3ee9)) return 58;
+        // The guest RX tail posts its own DMA1 completion callback. Clock
+        // that vector rather than calling the EOC parser from the host.
+        if (olrClock) {
+            unsigned callback=mem.get(MemArea_Y,0x17);
+            if (callback && (!interrupt(dma,callback) || mem.get(MemArea_Y,0x17))) return 73;
+            if (!link.runOlrWork(cpu,idle)) return 74;
+        }
+        // OLR updates the training flags; the persistent SHOWTIME mode
+        // and both line-lock checks must still hold.
+        const auto showtimeFlags=link.handledOlr() ? 0x40000 : 0x44000;
+        if ((mem.get(MemArea_X,0x6c6c)&10)!=10 ||
+            (mem.get(MemArea_X,0x6c35)&0x300)!=0x300 ||
+            (mem.get(MemArea_X,0x14)&showtimeFlags)!=showtimeFlags ||
+            mem.get(MemArea_Y,0x1e2c)!=6) {
+            std::fprintf(stderr,"SHOWTIME state: %x %x %x %x pc=%x\n",mem.get(MemArea_X,0x6c6c),
+                mem.get(MemArea_X,0x6c35),mem.get(MemArea_X,0x14),mem.get(MemArea_Y,0x1e2c),cpu.getPC().toWord());
+            return 59;
+        }
+        now = deadline;
+        std::string out;
+        if (!link.drain(out)) return 62;
+        printf("CLOCK %llu %llu %u %u %s %s",now,
+               static_cast<unsigned long long>(cpu.getInstructionCounter()-start),
+               mem.get(MemArea_X,0x1f),mem.get(MemArea_X,0x20),out.empty() ? "-" : out.c_str(),
+               link.received.empty() ? "-" : link.received.c_str());
+        if (ptm) {
+            if (!ptm->report()) return 66;
+        } else {
+            puts(" - - 0");
+        }
+        fflush(stdout);
+    }
+    return 0;
+}
 
 int main(int argc, char** argv) {
     static DefaultMemoryValidator validator;
     static Memory mem(validator, 0x20000, 0x20000, 0x20000);
+#ifdef META_PTM_RTL
+    auto& x=board;
+    auto& y=lineIo;
+#else
     static PeripheralsNop x, y;
+#endif
     static DSP cpu(mem, &x, &y);
     const EMemArea spaces[] = {MemArea_P, MemArea_X, MemArea_Y};
     std::set<unsigned> program;
@@ -39,6 +359,16 @@ int main(int argc, char** argv) {
     for (const auto& wire : inputs)
         if (wire.empty() || !validHex(wire,4096)) return 6;
     if (discovery) --argc;
+    bool extension = discovery && argc>3 && std::string(argv[argc-1])=="--clock-extension";
+    bool rtl = discovery && argc>3 && std::string(argv[argc-1])=="--clock-rtl";
+#ifndef META_PTM_RTL
+    if (rtl) {
+        fprintf(stderr,"Rebuild metaHandshake with -DMETA_VERILATOR_ROOT for RTL PTM\n");
+        return 68;
+    }
+#endif
+    bool streaming = rtl || extension || (discovery && argc>3 && std::string(argv[argc-1])=="--clock");
+    if (streaming) --argc;
     if (argc < 3 || argc > 12) return 1;
     auto entry = std::stoul(argv[1], nullptr, 16);
     auto event = std::stoul(argv[2], nullptr, 16);
@@ -55,6 +385,21 @@ int main(int argc, char** argv) {
     const unsigned rx = remote ? 0x8a26 : xenos ? 0x823b : 0x81ae;
     const unsigned parse = remote ? 0x8ce7 : xenos ? 0x84e0 : 0x8460;
     int decision = -1;
+    static LineBus bus;
+    if (streaming) {
+#ifdef META_PTM_RTL
+        if (rtl) {
+            static RtlPort port;
+            board.port=&port;
+        }
+#endif
+        auto config = cpu.getJit().getConfig();
+        config.externalBusBegin = 0xff0000;
+        config.externalBusEnd = XIO_Reserved_High_First;
+        cpu.getJit().setConfig(config);
+        cpu.setExternalBusDevice(&bus);
+    }
+
     auto runTo = [&](unsigned start, unsigned end) {
         cpu.setPC(start);
         for (unsigned i = 0; i < 250000; ++i) {
@@ -228,6 +573,48 @@ int main(int argc, char** argv) {
                 };
                 const Job* jobs = remote ? awardRT : xenos ? planet : award;
                 mem.set(MemArea_X, 0x1567, 0);
+                const unsigned clock = remote ? 0x39f : xenos ? 0x341 : 0x39d;
+                const unsigned rxTick = remote ? 0x38f : xenos ? 0x331 : 0x38d;
+                const unsigned txTick = remote ? 0x4173 : xenos ? 0x464f : 0x444e;
+                const unsigned retire = remote ? 0x5c3 : xenos ? 0x562 : 0x5c1;
+                auto tick = [&]() {
+                    return mem.get(MemArea_X,0x20)==1 && runTo(clock,clock+7);
+                };
+                // Service the posted background task, then its RX completion
+                // callback. The line model stands in for the hardware setup
+                // task (bit 8), so only its guest retirement code runs.
+                auto complete = [&](unsigned bit) {
+                    if (mem.get(MemArea_X,0x1d)!=(1u<<bit)) return false;
+                    unsigned task = mem.get(MemArea_X,0x2d);
+                    if (!runTo(bit==8 ? retire : task,retire+12)) return false;
+                    return runTo(rxTick+2,rxTick+4) && tick();
+                };
+                auto beginPmd = [&]() {
+                    // Earlier jobs ran individually. Retire their pending TX
+                    // and use the firmware's training entry and table walker
+                    // to consume those slots without repeating their handlers.
+                    const unsigned start = remote ? 0x3f58 : xenos ? 0x3b7f : 0x3b66;
+                    const unsigned dispatch = xenos ? 0x2db : 0x337;
+                    const unsigned expectPmd = remote ? 0xbbf5 : xenos ? 0x58b0 : 0x56d5;
+                    const unsigned txDone = remote ? 0x3c1 : xenos ? 0x363 : 0x3bf;
+                    mem.set(MemArea_X,0x1f,0);
+                    if (!runTo(start,start+7) || !runTo(txDone,txDone+1) ||
+                        !runTo(retire,retire+12)) return false;
+                    for (unsigned n=0; n<128; ++n) {
+                        if (!runTo(dispatch,dispatch+9)) return false;
+                        unsigned cursor = mem.get(MemArea_X,0x2a);
+                        if (cursor<2 || cursor>=0x20000) return false;
+                        if (mem.get(MemArea_P,cursor-2)!=expectPmd) continue;
+                        // Resume the indirect jump, arm RQ, and enter its
+                        // valid-frame branch after the guest HDLC/FCS check.
+                        if (!runTo(dispatch+9,remote ? 0xbbf8 : xenos ? 0x58b5 : 0x56dd) ||
+                            !tick() || !runTo(remote ? 0xb992 : xenos ? 0xb45e : 0xb378,
+                                              remote ? 0xba7b : xenos ? 0xb543 : 0xb461))
+                            return false;
+                        return complete(11);
+                    }
+                    return false;
+                };
                 auto sendJob = [&](const Job& job) {
                     if (!runTo(job.tx, job.tx+4)) return false;
                     unsigned task = mem.get(MemArea_Y, 0x16);
@@ -269,12 +656,25 @@ int main(int argc, char** argv) {
                     if (inputs.size()<=next) return 0;
                     if (int error = receive(inputs[next++])) return error;
                     if (!header(i<2 ? i+1 : i==2 ? 1 : i-2, job.code)) return 27;
-                    mem.set(MemArea_X, 0x1578, 1);
-                    mem.set(MemArea_X, 0x1579, 1);
-                    mem.set(MemArea_X, 0x157b, 0);
-                    if (!runTo(remote ? 0xba98 : xenos ? 0xb560 : 0xb47e,
-                               remote ? 0xbaf2 : xenos ? 0xb5ba : 0xb4d8)) return 28;
-                    if (job.rx && !runTo(job.rx, job.stop)) return 29;
+                    if (i==6) {
+                        if (!beginPmd() || mem.get(MemArea_X,0x2d)!=job.rx ||
+                            !complete(22)) return 47;
+                        if (remote) {
+                            // RT installs a 1024-symbol accumulation callback.
+                            for (int k=0;k<=1024 && !mem.get(MemArea_X,0x20);++k)
+                                if (!runTo(rxTick,rxTick+4)) return 48;
+                            if (!tick()) return 49;
+                        }
+                        if (!complete(11) || !complete(8)) return 50;
+                        if (remote && (!runTo(txTick,txTick+8) || !tick() || !tick())) return 51;
+                    } else {
+                        mem.set(MemArea_X, 0x1578, 1);
+                        mem.set(MemArea_X, 0x1579, 1);
+                        mem.set(MemArea_X, 0x157b, 0);
+                        if (!runTo(remote ? 0xba98 : xenos ? 0xb560 : 0xb47e,
+                                   remote ? 0xbaf2 : xenos ? 0xb5ba : 0xb4d8)) return 28;
+                        if (job.rx && !runTo(job.rx, job.stop)) return 29;
+                    }
                     unsigned length = mem.get(MemArea_X,0x157e);
                     unsigned used = mem.get(MemArea_X,0x157f);
                     printf("RXJOB %02x %x %x %x\n",job.code,mem.get(MemArea_X,0x10),length,used);
@@ -288,7 +688,13 @@ int main(int argc, char** argv) {
                             printf(" %06x", mem.get(MemArea_X, first+k));
                         puts("");
                     }
-                    if (!firstSender && !sendJob(job)) return 31;
+                    if (i==6 && remote) {
+                        // The final R-PMD segment releases the RT receive timer.
+                        unsigned task = mem.get(MemArea_Y,0x16);
+                        if (task!=0x5127 || !runTo(task,job.end) || !runTo(rxTick+2,rxTick+4) ||
+                            !runTo(txTick,txTick+8) || mem.get(MemArea_Y,0x16)!=0xbc1e || !runTo(0xbc1e,0xbc26) ||
+                            !emit(job.name,task) || !runTo(0xbc2a,0xbc35)) return 52;
+                    } else if (!firstSender && !sendJob(job)) return 31;
                     if (i==1 && !remote && !ack(false)) return 41;
                     if (i==2 && remote && !ack(true)) return 42;
                     if (inputs.size()==next && !advance) return 0;
@@ -308,18 +714,7 @@ int main(int argc, char** argv) {
                 for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,gains+k));
                 for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,order+k));
                 puts("");
-                // Resume at the post-PMD receive scheduler. The OT table
-                // starts SYNCHRO 6. The RT detector schedules its reply only
-                // after the first part of O-P-SYNCHRO 6 matches.
-                unsigned clock = remote ? 0x39f : xenos ? 0x341 : 0x39d;
-                unsigned rxTick = remote ? 0x38f : xenos ? 0x331 : 0x38d;
-                mem.set(MemArea_X, 0x2d, remote ? 0x694d : xenos ? 0x6585 : 0x643b);
-                mem.set(MemArea_X, 0x2a, remote ? 0x4c77 : xenos ? 0x4835 : 0x4632);
-                mem.set(MemArea_X, 0x20, 1);
-                mem.set(MemArea_X, 0x1f, 0);
-                if (!runTo(clock,clock+7)) return 33;
-                if (!remote && !runTo(clock,clock+7)) return 33;
-                unsigned txTick = remote ? 0x4173 : xenos ? 0x464f : 0x444e;
+                if (!tick()) return 33;
                 auto syncTx = [&]() {
                     if (remote) {
                         if (mem.get(MemArea_X,0x28)!=0x4b41) return false;
@@ -352,6 +747,64 @@ int main(int argc, char** argv) {
                 printf("STATE %x %x %x %x %x %x %x\n",mem.get(MemArea_X,0x6c6c),
                        mem.get(MemArea_X,0x6c35),mem.get(MemArea_X,0x14),mem.get(MemArea_Y,0x1e2c),
                        mem.get(MemArea_X,0x20),mem.get(MemArea_X,0x21),mem.get(MemArea_X,0x22));
+                if (streaming) {
+                    // Scheduled training bypassed boot. Run the guest stack,
+                    // message callback and periodic maintenance initializers.
+                    unsigned message = remote ? 0x68b9 : xenos ? 0x6508 : 0x63b9;
+                    unsigned maintenance = remote ? 0x68f6 : xenos ? 0x653a : 0x63ee;
+                    unsigned priorityInit=message+(xenos ? 1 : 4);
+                    if (!runTo(0x14a,0x14c) ||
+                        !runTo(message,priorityInit) ||
+                        !runTo(maintenance,maintenance+19)) return 54;
+                    // Single line, no other registered board services.
+                    mem.set(MemArea_X,xenos ? 0x3bd1 : 0x3bc4,1);
+                    for (unsigned addr : {0x24,0x25,0x27})
+                        if ((addr!=0x24 || !extension) && !mem.get(MemArea_X,addr))
+                            mem.set(MemArea_X,addr,remote ? 0x3c5 : xenos ? 0x367 : 0x3c3);
+                    unsigned rings = remote ? 0x31df : xenos ? 0x31a5 : 0x3182;
+                    unsigned source = remote ? 0x68c8 : xenos ? 0x6514 : 0x63c8;
+                    if (!runTo(rings,rings+21) || !runTo(source,source+6)) return 63;
+                    Overhead link(mem,remote,xenos,gains,count);
+#ifdef META_PTM_RTL
+                    if (rtl) {
+                        // The loading model supplies raw RX fields. Select the RX
+                        // path in R4 and reuse the guest framing arithmetic.
+                        // Run both complete packers and line initializers.
+                        unsigned txReady=remote ? 0x1b69 : xenos ? 0x1be1 : 0x1bb9;
+                        unsigned rxReady=remote ? 0x1bc0 : xenos ? 0x1c31 : 0x1c09;
+                        auto pack=remote ? 0x1b0e : xenos ? 0x1b7f : 0x1b57;
+                        unsigned selectRx=remote ? 0x16c0 : xenos ? 0x1731 : 0x1709;
+                        unsigned derive=remote ? 0x21ca : xenos ? 0x2216 : 0x21ee;
+                        if (!runTo(selectRx,selectRx+2) || !runTo(derive,derive+30) ||
+                            !runTo(pack,pack+28) || !runTo(pack+29,pack+51)) return 71;
+                        unsigned txSetup=remote ? 0x1b42 : xenos ? 0x1bb3 : 0x1b8b;
+                        unsigned rxSetup=remote ? 0x1b6c : xenos ? 0x1be4 : 0x1bbc;
+                        if (!runTo(txSetup,txReady+2) || !runTo(rxSetup,rxReady+2)) return 69;
+                        // Use the packaged initial 4000-symbol interval for reload.
+                        unsigned timer=xenos ? 0x7f48 : 0x7f3f;
+                        mem.set(MemArea_X,timer+0x23,mem.get(MemArea_X,timer));
+                        if (!mem.get(MemArea_X,0x23))
+                            mem.set(MemArea_X,0x23,remote ? 0x3c5 : xenos ? 0x367 : 0x3c3);
+                        if (!board.port->ready()) return 72;
+                        board.port->describe();
+                        unsigned base=mem.get(MemArea_X,0x6c0b)&0xffff;
+                        // Monitor the JSR following the register-save call in vector 28.
+                        return symbolClock(cpu,txTick,rxTick,link,board.port,0,
+                                           base+(remote ? 28 : 0)+13,xenos ? 0x28b : 0x2a9,priorityInit,count,
+                                           !remote && !xenos);
+                    }
+#endif
+                    if (!extension) {
+                        unsigned call = remote ? 0x6f8b : xenos ? 0x6bc6 : 0x6ab5;
+                        return symbolClock(cpu,txTick,rxTick,link,static_cast<Ptm*>(nullptr),call);
+                    }
+                    // Reserve the unused board callback and unmapped program
+                    // space for the PTM extension. Leave package words intact.
+                    if (program.lower_bound(Ptm::entry)!=program.end()) return 64;
+                    Ptm ptm(mem);
+                    if (!ptm.install(remote,xenos)) return 64;
+                    return symbolClock(cpu,txTick,rxTick,link,&ptm);
+                }
             }
             return 0;
         }

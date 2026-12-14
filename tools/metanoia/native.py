@@ -1,8 +1,11 @@
 """Two firmware endpoints on the Python G.hs and VDSL2 sample paths."""
 import argparse
+from contextlib import contextmanager
 import math
 from pathlib import Path
+import socket
 import subprocess
+import zlib
 
 import dmt
 import g9961
@@ -11,7 +14,9 @@ from ghs_pcm import BLOCK, Pair, Receiver, Transmitter
 from ghs_startup import Startup
 import ghs_vdsl2 as hs
 import phy
+import ptm_tc
 import vdsl2_init as v
+import vdsl2_olr as olr
 import vdsl2_soc as soc
 from .decode import decode
 from .vdsl2 import Central
@@ -47,6 +52,204 @@ def replay(endpoint, *options):
     if result.returncode:
         raise RuntimeError(f"DSP exit {result.returncode}\n{result.stdout}{result.stderr}")
     return result.stdout
+
+
+@contextmanager
+def clocked(peer, frames, *, mode="rtl"):
+    """Keep one interpreter alive from the final replay through every IRQ."""
+    flag = {"board": "--clock", "extension": "--clock-extension", "rtl": "--clock-rtl"}[mode]
+    command = peer.command + peer.history + [flag, "--discovery=" + ",".join(frames) + ","]
+    host, guest = socket.socketpair()
+    with host, guest, subprocess.Popen(command, stdin=guest, stdout=guest) as process:
+        guest.close()
+        host.settimeout(15)
+        try:
+            host.sendall((peer.image + "\n!\n").encode())
+            with host.makefile("r") as reader:
+                def receive():
+                    row = reader.readline()
+                    if not row:
+                        raise RuntimeError(f"DSP {peer.command[1]} exit {process.wait(timeout=2)}")
+                    return row
+
+                ready = f"READY {mode.upper()}\n"
+                rows = []
+                for row in iter(receive, ready):
+                    if row.startswith("READY"):
+                        raise RuntimeError(f"unexpected runner mode {row.strip()}")
+                    rows.append(row)
+                output = "".join(rows)
+                state(output, peer)
+                yield output, host, receive
+                host.sendall(b"0\n")
+                if process.wait(timeout=2):
+                    raise RuntimeError(f"DSP exit {process.returncode}")
+        finally:
+            if process.poll() is None:
+                process.kill()
+
+
+def rtl_status(endpoint):
+    """Register samples, RTL lock, MIB alarm, bad/good seconds and X:1555."""
+    _, host, receive = endpoint
+    host.sendall(b"STATUS\n")
+    tag, *values = receive().split()
+    if tag != "STATUS" or len(values) != 6:
+        raise RuntimeError("missing PTM status")
+    return tuple(map(int, values))
+
+
+def ethernet_frame(size, side, sequence=0):
+    """Distinct Ethernet II test frames including the MAC FCS."""
+    if not 64 <= size <= 1518:
+        raise ValueError("expected a 64 to 1518 byte Ethernet frame")
+    mac = (bytes.fromhex("020000000001"), bytes.fromhex("020000000002"))
+    header = mac[1-side] + mac[side] + b"\x88\xb5"
+    body = header + sequence.to_bytes(8, "big") + bytes((i*37 + 53*side + size) % 256 for i in range(size-26))
+    return body + zlib.crc32(body).to_bytes(4, "little")
+
+
+class EthernetPort:
+    """Ethernet and bearer queues for one endpoint. Bearer octets stay in line order."""
+
+    def __init__(self):
+        self.frame = b""
+        self.tx = bytearray()
+        self.rx = bytearray()
+        self.delivered = []
+        self.rejected = 0
+        self.enabled = False
+
+    def send(self, frame):
+        if self.frame or not 64 <= len(frame) <= 1518:
+            raise ValueError("expected one 64 to 1518 byte Ethernet frame")
+        self.frame = bytes(frame)
+        self.enabled = True
+
+    def take(self, n):
+        if len(self.tx) < n:
+            raise RuntimeError("PTM transmit underrun")
+        data = bytes(self.tx[:n])
+        del self.tx[:n]
+        return data
+
+    def command(self):
+        # The negotiated bearer consumes at most 239 octets per symbol.
+        # Only complete 65-byte words cross the DSP DMA interface.
+        demand = min(4, max(0, (260 - len(self.tx) + 64)//65)) if self.enabled else 0
+        n = min(8, len(self.rx)//65)*65
+        data = self.rx[:n]
+        del self.rx[:n]
+        command = f"{demand} {data.hex() or '-'} {self.frame.hex() if demand else ''}"
+        if demand:
+            self.frame = b""
+        return command
+
+    def result(self, bearer, frame, rejected):
+        if bearer != "-":
+            self.tx.extend(bytes.fromhex(bearer))
+        if frame != "-":
+            self.delivered.append(bytes.fromhex(frame))
+        self.rejected = int(rejected)
+
+
+class BoardEthernetPort(EthernetPort):
+    """Host PTM peripheral serviced after both symbol interrupts complete."""
+
+    def __init__(self):
+        super().__init__()
+        self.checksums = 0
+        self.encoder = ptm_tc.Transmitter(checksum=self.checksum)
+        self.decoder = ptm_tc.Receiver(self.delivered.append, checksum=self.checksum,
+                                       retain_packets=False)
+
+    def checksum(self, packet):
+        self.host.sendall(f"FCS {packet.hex()}\n".encode())
+        tag, value = self.receive().split()
+        if tag != "FCS":
+            raise RuntimeError("missing firmware FCS")
+        self.checksums += 1
+        return int(value, 16)
+
+    def command(self):
+        # The IRQ request carries only overhead traffic.
+        return "0 -"
+
+    def result(self, bearer, frame, rejected):
+        if (bearer, frame, rejected) != ("-", "-", "0"):
+            raise RuntimeError("unexpected DSP PTM activity in board mode")
+        if self.frame:
+            self.encoder.send(self.frame)
+            self.frame = b""
+        if self.enabled and len(self.tx) < 260:
+            self.tx.extend(ptm_tc.to_bearer(self.encoder.take(260 - len(self.tx))))
+        self.decoder.push(ptm_tc.from_bearer(self.rx))
+        self.rx.clear()
+        report = self.decoder.report
+        self.rejected = report.crc_errors + report.coding_violations + report.sync_losses
+
+
+class PacketPort:
+    """Host packets and raw overhead octets on one live DSP."""
+
+    def __init__(self, *, mode="rtl"):
+        self.ethernet = BoardEthernetPort() if mode == "board" else EthernetPort()
+        self.packet = b""
+        self.incoming = bytearray()
+        self.wire = b""
+        self.delivered = []
+
+    def send(self, packet):
+        if self.packet or not 2 <= len(packet) <= 1518:
+            raise ValueError("expected one packet of 2 to 1518 bytes")
+        self.packet = bytes(packet)
+
+    def push(self, octets):
+        """Raw PMS-TC message slots, before HDLC decoding."""
+        self.incoming.extend(octets)
+
+    def command(self, elapsed):
+        command = (f"{elapsed} {self.incoming.hex() or '-'} {self.packet.hex() or '-'} "
+                   f"{self.ethernet.command()}\n")
+        self.incoming.clear()
+        self.packet = b""
+        return command.encode()
+
+    def result(self, wire, packet):
+        self.wire = b"" if wire == "-" else bytes.fromhex(wire)
+        if packet != "-":
+            self.delivered.append(bytes.fromhex(packet))
+
+
+def symbol_clock(pair, profile, ports=None):
+    """Release both DSPs together and wait for all interrupt returns before advancing."""
+    if profile.symbol_rate != 4000:
+        raise ValueError("native clock requires 17a timing")
+    period = round(1_000_000 / profile.symbol_rate)
+    elapsed = 0
+    previous = [0, 0]
+    if ports is None:
+        ports = PacketPort(), PacketPort()
+    for port, (_, host, receive) in zip(ports, pair):
+        if isinstance(port.ethernet, BoardEthernetPort):
+            port.ethernet.host, port.ethernet.receive = host, receive
+    while True:
+        elapsed += period
+        for i, (_, host, _) in enumerate(pair):
+            host.sendall(ports[i].command(elapsed))
+        results = []
+        timers = []
+        for i, (_, _, receive) in enumerate(pair):
+            name, stamp, instructions, tx, rx, wire, packet, bearer, frame, errors = receive().split()
+            results.append((bearer, frame, errors))
+            ports[i].result(wire, packet)
+            if name != "CLOCK" or int(stamp) != elapsed or int(instructions) <= previous[i]:
+                raise RuntimeError(f"DSP {i} lost symbol timing at {elapsed} us")
+            previous[i] = int(instructions)
+            timers.append((int(tx), int(rx)))
+        for port, result in zip(ports, results):
+            port.ethernet.result(*result)
+        yield elapsed, tuple(previous), tuple(timers)
 
 
 def handshake(o, r):
@@ -157,7 +360,7 @@ def measure(line, wire, code, margin):
     return received, min(usable), max(usable), snr
 
 
-def discover(o, r, *, showtime=False):
+def discover(o, r, *, showtime=False, clock_symbols=4000, ptm_only=False, mode="rtl"):
     p = phy.g993_2("17a", "998ADE17", us0=False)
     loop = g9961.Loop("500 m", [("section", 26, 500)])
     down = v.StreamLine("down", loop, 0, -140, 19, p)
@@ -204,7 +407,7 @@ def discover(o, r, *, showtime=False):
     if showtime:
         return train(o, r, down, up, (wire, reply, request, response),
                      tuple(range(low_down, high_down+1)), tuple(range(low_up, high_up+1)),
-                     pilot, ds_snr, us_snr)
+                     pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode)
     return wire, reply, request, response
 
 
@@ -244,7 +447,90 @@ def synchronize(line, decisions, tones):
     return recovered
 
 
-def payload(line, output, tones, choice, packet):
+class FirmwareTxSwap:
+    """One bit-only Type 1 request, with separate firmware TX and model RX state."""
+
+    def __init__(self, endpoint, request, profile):
+        message = olr.parse(request)
+        if message is None or message[0] != "request1" or message[2] != olr.LAST_SEGMENT:
+            raise ValueError("expected an unsegmented Type 1 request")
+        _, self.changes, _ = message
+        self.endpoint, self.profile = endpoint, profile
+        _, host, receive = endpoint
+        host.sendall(b"OLR\n")
+        if receive().split() != ["OLR", "READY"]:
+            raise RuntimeError("runner did not enable the OLR clock")
+        # G.993.2 initializes SHOWTIME Sync frames to the all-ones polarity.
+        self.frame = 3
+        self.bank = self.syncflag = self.tx_switch = self.rx_switch = None
+        self._tx_words = self._tx_table = self._rx_table = None
+
+    def tx(self, index, tones, initial):
+        _, host, receive = self.endpoint
+        host.sendall(b"PHYTX\n")
+        tag, command, bank, *words = receive().split()
+        if tag != "PHYTX" or len(words) != len(tones):
+            raise RuntimeError("missing guest PHY command or table")
+        if self.bank is None:
+            self.bank = bank
+        if bank == self.bank:
+            table = initial  # The initial bank is represented by the negotiated PMD.
+        else:
+            if self.tx_switch is None:
+                self.tx_switch = index
+            # The guest PHY table stores the bit count in the high nibble and
+            # the physical tone number in the next twelve bits. The separate
+            # gain coefficients are unchanged in this bit-only test.
+            if words != self._tx_words:
+                if "-" in words:
+                    raise RuntimeError("guest switched before completing PHY table upload")
+                values = [int(word, 16) for word in words]
+                pairs = [(word >> 20, (word >> 8) & 0xfff) for word in values]
+                if [k for _, k in pairs] != list(tones):
+                    raise RuntimeError("unexpected tones in guest PHY table")
+                gains = [(bits, initial[k-1].gain) for bits, k in pairs]
+                self._tx_table = v.table_from(v.msg.OPmd(bits_gains=gains), tones, self.profile)
+                self._tx_words = words
+            table = self._tx_table
+        command = int(command, 16)
+        frame = (command >> 4) & 0xff if (command & 0xf) in (0xe, 0xf) else None
+        if frame not in (None, 0, 3):
+            raise RuntimeError("unexpected guest Sync symbol command")
+        return table, frame
+
+    def observe_sync(self, line, index, table, tones, frame):
+        p = line.profile
+        expected = v.sync_points(table, tones, p.size//2)
+        start = line.end
+        line.symbol(v.sync_points(table, tones, p.size//2, frame))
+        bins = dmt.spectrum(line.window(start+p.prefix, p.size))
+        reference = {k: z*line.scale*line.gain[k] for k, z in expected.items()}
+        score = sum((bins[k]*z.conjugate()).real for k, z in reference.items())
+        norm = sum(abs(z)**2 for z in reference.values())
+        if abs(score) < 0.5*norm:
+            raise RuntimeError("ambiguous guest Sync symbol")
+        received = 3 if score > 0 else 0
+        if received != self.frame:
+            if self.syncflag is not None:
+                raise RuntimeError("unexpected second Syncflag")
+            self.syncflag = index
+        self.frame = received
+
+    def rx(self, index, tones, initial):
+        # The first data symbol after Sync has count zero.
+        if self.syncflag is None or index <= self.syncflag + olr.SWITCH_SYMBOL:
+            return initial
+        if self.rx_switch is None:
+            self.rx_switch = index
+            if any(k not in tones or initial[k-1].gain != g for k, g, _ in self.changes):
+                raise ValueError("only a bit-only change on loaded tones is supported")
+            self._rx_table = olr.apply(initial, self.changes, tones, (), tones, False)
+            if self._rx_table is None:
+                raise ValueError("invalid Type 1 change")
+        return self._rx_table
+
+
+def payload(line, output, tones, choice, source, destination, *, swap=None):
     """Drive the sample model from the transmitting DSP's decoded peer RAM."""
     b0, b1, t, g, f, m, length, rs, block, depth = (int(x, 16) for x in field(output, "PATH"))
     nfec = m * (-(-g // t) + b0 + b1) + rs
@@ -254,27 +540,55 @@ def payload(line, output, tones, choice, packet):
     order = tuple(k for w in words[len(tones):] for k in (w & 4095, w >> 12))
     p = line.profile
     table = v.table_from(v.msg.OPmd(bits_gains=pairs), tones, p)
-    if path != choice.path or order != choice.order or table != choice.table:
+    if choice is not None and (path != choice.path or order != choice.order or table != choice.table):
         raise ValueError("peer RAM did not reproduce receiver loading")
-    packets = []
-    tx = v.ptm_tc.Transmitter()
-    tx.send(packet)
-    rx = v.ptm_tc.Receiver(packets.append)
-    framer = v.vdsl2_pmstc.Transmitter(path, p, {0: lambda n: v.ptm_tc.to_bearer(tx.take(n))})
-    deframer = v.vdsl2_pmstc.Receiver(choice.path, p, {0: lambda b: rx.push(v.ptm_tc.from_bearer(b))})
+    framer = v.vdsl2_pmstc.Transmitter(path, p, {0: source.ethernet.take})
+    deframer = v.vdsl2_pmstc.Receiver(path, p, {0: destination.ethernet.rx.extend})
+    # Bypass Python HDLC entirely. Only the opposite guest can accept a frame.
+    deframer.eoc = destination
     prbs = v.ShowtimePrbs()
-    for _ in range(32):
-        points = v.gdmt_data.map_bits(framer.symbol(), table, order)
-        points.update(v.fill_points(prbs, table, order, set(choice.pilots)))
-        start = line.end
-        line.symbol(points)
-        bins = dmt.spectrum(line.window(start + p.prefix, p.size))
-        z = {k: bins[k] / (line.scale * line.gain[k]) for k in tones}
-        line.discard(line.end)
-        deframer.symbol(v.gdmt_data.unmap_bits(z, choice.table, choice.order))
-    if packets != [packet] or deframer.report.uncorrectable:
-        raise ValueError(f"SHOWTIME packet failed {deframer.report}")
-    return length
+    pilots = set(choice.pilots) if choice is not None else set()
+    tx_table = rx_table = table
+
+    def transmitter(rows):
+        return v.gdmt_data.QamWindowTransmitter(p, rows, line.gain, line.scale, order)
+
+    def receiver(rows):
+        return v.gdmt_data.QamWindowReceiver(p.size, rows,
+                                            {k: line.scale * line.gain[k] for k in tones},
+                                            order, divide=True)
+
+    encode, decode = transmitter(table), receiver(table)
+    index = 0
+    while True:
+        framer.overhead.messages.extend(source.wire)
+        index += 1
+        if swap is None:
+            frame = 3 if index % (v.SUPERFRAME+1) == 0 else None
+        else:
+            new_tx, frame = swap.tx(index, tones, table)
+            new_rx = swap.rx(index, tones, table)
+            if new_tx != tx_table:
+                tx_table, encode = new_tx, transmitter(new_tx)
+            if new_rx != rx_table:
+                rx_table, decode = new_rx, receiver(new_rx)
+        if frame is not None:
+            if swap is None:
+                line.symbol(v.sync_points(tx_table, tones, p.size//2, frame))
+            else:
+                swap.observe_sync(line, index, tx_table, tones, frame)
+            line.discard(line.end)
+        else:
+            value = framer.symbol()
+            filler = v.fill_points(prbs, tx_table, order, pilots)
+            start = line.end
+            line.prefixed(encode(value, filler))
+            value = decode(line.window(start + p.prefix, p.size))
+            line.discard(line.end)
+            deframer.symbol(value)
+        if deframer.report.uncorrectable or deframer.report.crc_errors or deframer.report.sync_errors:
+            raise ValueError(f"SHOWTIME packet failed {deframer.report}")
+        yield
 
 
 def state(output, peer):
@@ -286,10 +600,23 @@ def state(output, peer):
     return tick, symbol
 
 
-def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr):
+def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode):
     for peer in (o, r):
-        write(peer, 0x3287, len(us))
-        write(peer, 0x3295, len(ds))
+        # The external loading model supplies a single contiguous profiled
+        # band in each direction. Supply both tone-index maps as well as B&G
+        # RAM, so the guest can translate physical OLR tone identifiers.
+        write(peer, 0x3279, us[0], us[-1])
+        write(peer, 0x3283, len(us))
+        write(peer, 0x3287, len(us), 1)
+        write(peer, 0x3289, ds[0], ds[-1])
+        write(peer, 0x3291, len(ds))
+        write(peer, 0x3295, len(ds), 1)
+        transmit = us if peer is r else ds
+        band = 0x7f42 if peer is r else 0x7f5b if peer.command[1] == "850a" else 0x7f52
+        write(peer, band, transmit[0], transmit[-1])
+        count = band + (10 if peer is r else 8)
+        write(peer, count, len(transmit))
+        write(peer, band + (14 if peer is r else 12), len(transmit), 1)
         write(peer, 0x183b, 0x2000)
         write(peer, 0x283c, 0x2900)
     write(o, 0x3a0a, 5 << 7)
@@ -333,13 +660,108 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr):
             raise ValueError("loading RAM mismatch")
         symbols, = field(output, "SYNC")
         history[1-i].append(synchronize(lines[i], symbols, (ds, us)[i]) + "0")
-    final = [run(i) for i in range(2)]
-    handlers = [state(out, peer) for out, peer in zip(final, peers)]
-    for i, output in enumerate(final):
-        length = payload(lines[i], output, (ds, us)[i], loads[i][0], bytes(range(i*64, (i+1)*64)))
-        tick, symbol = handlers[i]
-        print(f"{'OR'[i]}-SHOWTIME DSP callbacks {tick:04x}/{symbol:04x}, "
-              f"{length} bits/symbol, 64-byte model packet verified")
+    codec = {"extension": "DSP extension", "board": "host framing with DSP CRC",
+             "rtl": "simulated SystemVerilog peripheral"}[mode]
+    print(f"PTM codec = {codec}", flush=True)
+    with clocked(o, history[0], mode=mode) as ot, clocked(r, history[1], mode=mode) as rt:
+        pair = ot, rt
+        if mode == "rtl":
+            for i, endpoint in enumerate(pair):
+                tx, rx = (loads[j][0].path for j in (i, 1-i))
+                # The two path packers emit B0+B1, R and T in the third word.
+                def fec(path):
+                    return sum(path.b) | path.r << 12 | path.t << 17
+                registers = tuple(int(v, 16) for v in field(endpoint[0], "RTL"))
+                if registers != (tx.l, rx.l, fec(tx), fec(rx)):
+                    raise RuntimeError(f"DSP {i} programmed inconsistent RTL path {registers}")
+        ports = PacketPort(mode=mode), PacketPort(mode=mode)
+        clock = symbol_clock(pair, down.profile, ports)
+        paths = [payload(lines[i], endpoint[0], (ds, us)[i], loads[i][0],
+                         ports[i], ports[1-i])
+                 for i, endpoint in enumerate(pair)]
+        count = 0
+        # Keep short clock probes useful with the negotiated overhead rate.
+        budget = clock_symbols or 4000
+        sizes = ((64, 257, 1518) if budget >= 1024 else (64, 257) if budget >= 256
+                 else (64,) if budget >= 64 else (16,))
+        overhead = [[], []]
+        # One outstanding frame per transmitter. Keep only unacknowledged
+        # bytes so an unlimited run has constant Ethernet queue space.
+        pending = [None, None]
+        sent_at = [0, 0]
+        received = [0, 0]
+        octets = [0, 0]
+        frame_sizes = (64, 257, 1518)
+        for port in ports:
+            port.ethernet.enabled = True
+
+        def advance():
+            nonlocal count
+            if clock_symbols and count >= clock_symbols:
+                raise RuntimeError(f"packet timeout at symbol {count}")
+            for i, port in enumerate(ports):
+                dest = 1-i
+                index = received[dest]
+                if pending[dest] is not None:
+                    if count - sent_at[dest] >= 32:
+                        raise RuntimeError(f"Ethernet timeout at endpoint {dest}, sequence {index}")
+                    continue
+                # Reserve bounded drain time at the end of a finite run.
+                if index >= len(frame_sizes) and clock_symbols and clock_symbols-count < 16:
+                    continue
+                frame = ethernet_frame(frame_sizes[index % len(frame_sizes)], i, index)
+                port.ethernet.send(frame)
+                pending[dest] = frame
+                sent_at[dest] = count
+            timing = next(clock)
+            for path in paths:
+                next(path)
+            count += 1
+            for i, port in enumerate(ports):
+                eth = port.ethernet
+                if eth.rejected or (eth.delivered and eth.delivered != [pending[i]]):
+                    raise RuntimeError(f"unexpected PTM delivery at endpoint {i}, symbol {count}")
+                if eth.delivered:
+                    octets[i] += len(eth.delivered.pop())
+                    received[i] += 1
+                    pending[i] = None
+                if port.delivered != overhead[i][:len(port.delivered)]:
+                    raise RuntimeError(f"unexpected overhead packet at endpoint {i}")
+            if count == clock_symbols or count % 4000 == 0:
+                elapsed, instructions, timers = timing
+                print(f"{count} symbols, {elapsed} us, OT/RT instructions {instructions}, "
+                      f"TX/RX timers {timers}, OT/RT Ethernet RX {received} frames, "
+                      f"{octets} bytes", flush=True)
+
+        if not ptm_only:
+            for size in sizes:
+                for i, port in enumerate(ports):
+                    packet = bytes((31*k + i*11) % 256 for k in range(size))
+                    port.send(packet)
+                    overhead[1-i].append(packet)
+                start = count
+                while any(port.delivered != overhead[i] for i, port in enumerate(ports)):
+                    if count-start > 2*size+128:
+                        raise RuntimeError(f"native {size}-byte packet timeout at symbol {count}")
+                    advance()
+                print(f"Native HDLC {size} bytes each way verified at symbol {count}", flush=True)
+        while count < 32:
+            advance()
+        for i, endpoint in enumerate(pair):
+            if received[i] < len(frame_sizes):
+                raise RuntimeError(f"incomplete Ethernet delivery at endpoint {i}")
+            if mode == "rtl" and rtl_status(endpoint)[:2] != (count, 1):
+                raise RuntimeError(f"missing DSP PTM samples or RTL sync at endpoint {i}")
+            tick, symbol = state(endpoint[0], peers[i])
+            print(f"{'OR'[i]}-SHOWTIME DSP callbacks {tick:04x}/{symbol:04x}, "
+                  f"{loads[i][0].path.l} bits/symbol, {codec} PTM received 64/257/1518-byte Ethernet frames")
+        while not clock_symbols or count < clock_symbols:
+            advance()
+        for i, endpoint in enumerate(pair):
+            if pending[i] is not None or received[i] < clock_symbols//32:
+                raise RuntimeError(f"incomplete continuous transport at endpoint {i}")
+            if mode == "rtl" and rtl_status(endpoint)[:2] != (count, 1):
+                raise RuntimeError(f"lost RTL sync at endpoint {i}")
     return history
 
 
@@ -348,11 +770,27 @@ def main():
     parser.add_argument("runner", type=Path)
     parser.add_argument("award", type=Path)
     parser.add_argument("--central", type=Path)
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--ptm-extension", dest="mode", action="store_const", const="extension",
+                       help="install the experimental DSP codec")
+    modes.add_argument("--ptm-host", dest="mode", action="store_const", const="board",
+                       help="use host framing with DSP CRC instead of the default RTL peripheral")
+    parser.set_defaults(mode="rtl")
+    parser.add_argument("--ptm-only", action="store_true",
+                        help="verify Ethernet over bearer 0 without sending HDLC test frames")
+    parser.add_argument("--symbols", type=int, default=4000,
+                        help="SHOWTIME symbols (minimum 32, 0 runs until interrupted)")
     args = parser.parse_args()
+    if args.symbols and args.symbols < 32:
+        parser.error("--symbols requires 0 or at least 32")
     o = Central(args.runner, (args.central or args.award).read_bytes())
     r = Remote(args.runner, args.award.read_bytes())
     print(f"Native 17a G.hs GALF at {handshake(o, r):.0f} ms")
-    discover(o, r, showtime=True)
+    try:
+        discover(o, r, showtime=True, clock_symbols=args.symbols, ptm_only=args.ptm_only,
+                 mode=args.mode)
+    except KeyboardInterrupt:
+        print("Stopped the symbol clock.")
 
 
 if __name__ == "__main__":
