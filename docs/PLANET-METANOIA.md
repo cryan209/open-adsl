@@ -249,6 +249,25 @@ bit 23, not a patch that forces the branch. The full enabled sequence and
 the stops with progressively fewer probes are checked by
 `python3 -m unittest test_metanoia_boot`.
 
+### Conditional ready-event probe
+
+`--probe-y-ready` is an opt-in hypothesis about the command transport.
+After the observed write of command 13 hex, a rising edge of bit 1 in
+`Y:ffffcf` queues a single completion eight outer dispatches later.
+No PC match is used to generate the event, and the original branch still
+polls the status. The eight-dispatch delay is synthetic, not hardware
+timing. A negative control substitutes BSET #0 for BSET #1; both
+roles stay in the original wait and no completion is queued.
+
+Once released, both guests issue 320 writes to the data port
+`Y:ffffcc`, followed by value 2 to `Y:fff900` and then `Y:fff904`.
+Those two writes are admitted in that order for tracing only. The
+setup routine returns. Both roles next stop on a nonzero write
+`Y:fffc02 = 008a0a`: Award OT at dispatch 5388/P:0018e7,
+Award RT at 5708/P:00189e. The same address was zeroed earlier.
+This does not identify the physical controller, validate the transferred
+data in hardware, or establish that the scheduler can start.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit

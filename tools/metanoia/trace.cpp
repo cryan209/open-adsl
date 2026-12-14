@@ -17,7 +17,7 @@ public:
     DSP* cpu = nullptr;
     unsigned step = 0;
     bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false;
     unsigned fffdCount = 0, fffdUploadCount = 0;
     bool countSampleUsed = false;
     unsigned yBlocks = 0;
@@ -76,6 +76,18 @@ public:
                    step, cpu->getCurrentInstructionPC());
             return;
         }
+        if (area == MemArea_Y && readyReported && value == 2
+            && ((yFollowWrites == 0 && addr == 0xfff900)
+                || (yFollowWrites == 1 && addr == 0xfff904))) {
+            if (!yFollowWrites)
+                printf("Y-STREAM-DONE words=%u first=%06x last=%06x\n",
+                       yReadyWords, yReadyFirst, yReadyLast);
+            ++yFollowWrites;
+            ++accesses;
+            printf("Y-FOLLOW step=%u pc=%06x W Y:%06x = 000002 (no side effects)\n",
+                   step, cpu->getCurrentInstructionPC(), addr);
+            return;
+        }
         auto reg = find(area, addr, 'W', value);
         if (!reg) return;
         if (!reg->written || reg->value != value) log('W', addr, value);
@@ -83,7 +95,37 @@ public:
         reg->written = true;
     }
 
+    bool readyPending() const {
+        return readyAt != 0 && step < readyAt && lastReadyRead == step;
+    }
+
+    TWord readOnChipY(TWord addr) {
+        if (!probeYReady) return 0;
+        if (addr == 0xffffcf) return yControl;
+        if (addr != 0xffffce || !readyAt || readyReported) return 0;
+        lastReadyRead = step;
+        if (step < readyAt) return 0;
+        if (!readyReported) {
+            readyReported = true;
+            printf("Y-READY step=%u pc=%06x R Y:ffffce = 800000 (synthetic completion)\n",
+                   step, cpu->getCurrentInstructionPC());
+        }
+        return 0x800000;
+    }
+
     void traceOnChipY(TWord addr, TWord value) {
+        if (probeYReady && readyReported && !yFollowWrites && addr == 0xffffcc) {
+            if (yReadyWords++ == 0) yReadyFirst = value;
+            yReadyLast = value;
+        }
+        if (probeYReady && addr == 0xffffcf) {
+            if (y904Written && !readyAt && !(yControl & 2) && (value & 2)) {
+                readyAt = step + 8;
+                printf("Y-START step=%u pc=%06x W Y:ffffcf = %06x (completion at step %u)\n",
+                       step, cpu->getCurrentInstructionPC(), value, readyAt);
+            }
+            yControl = value;
+        }
         if (fff8Ops && addr == 0xfffffd) {
             finishYPort();
             yPortActive = true;
@@ -139,7 +181,10 @@ private:
     TWord fff828 = 0;
     struct Latch { TWord value = 0; bool read = false, written = false; };
     Latch latches[2], xControl[0x80];
-    bool y904Written = false;
+    bool y904Written = false, readyReported = false;
+    TWord yControl = 0;
+    unsigned readyAt = 0, lastReadyRead = 0, yFollowWrites = 0, yReadyWords = 0;
+    TWord yReadyFirst = 0, yReadyLast = 0;
     static constexpr unsigned transferSize = 24, packedSize = 5, fffdSize = 15, fff8Size = 62;
     static constexpr unsigned fff0ClearSize = 0x700;
     unsigned transferWords = 0, packedWords = 0, fffdWrites = 0, fffdControls = 0;
@@ -346,6 +391,10 @@ public:
     BootBus* bus = nullptr;
 
 private:
+    TWord read(TWord addr, Instruction) override {
+        return bus ? bus->readOnChipY(addr) : 0;
+    }
+
     void write(TWord addr, TWord value) override {
         if (bus) bus->traceOnChipY(addr, value);
     }
@@ -355,7 +404,7 @@ int main(int argc, char** argv) {
     unsigned steps = 126;
     unsigned yBlocks = 0;
     bool probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
     if (argc >= 4) {
         if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
@@ -377,6 +426,7 @@ int main(int argc, char** argv) {
         else if (!probeFff0Memory && strcmp(argv[i], "--probe-fff0-memory") == 0) probeFff0Memory = true;
         else if (!probeXControl && strcmp(argv[i], "--probe-x-control") == 0) probeXControl = true;
         else if (!probeYCommand && strcmp(argv[i], "--probe-y-command") == 0) probeYCommand = true;
+        else if (!probeYReady && strcmp(argv[i], "--probe-y-ready") == 0) probeYReady = true;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -389,7 +439,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -401,7 +451,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: metaTrace [--boot STEPS [--probe-y-zero[=both]] [PROBES]] < image.map\n"
                         "       STEPS must be in 127..1000000; probes require =both\n"
                         "       --probe-transfer [--probe-packed [--probe-fffd [--probe-fffd-count=1..16]]]\n"
-                        "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear [--probe-fff0-memory [--probe-x-control [--probe-y-command]]]]]\n"
+                        "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear [--probe-fff0-memory [--probe-x-control [--probe-y-command [--probe-y-ready]]]]]]\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -432,6 +482,7 @@ int main(int argc, char** argv) {
         bus.probeFff0Memory = probeFff0Memory;
         bus.probeXControl = probeXControl;
         bus.probeYCommand = probeYCommand;
+        bus.probeYReady = probeYReady;
         bus.fffdCount = fffdCount;
         bus.fffdUploadCount = fffdUploadCount;
         bus.cpu = &cpu;
@@ -472,7 +523,7 @@ int main(int argc, char** argv) {
             printf("STOP step=%u pc=%06x polling X:ffffbb bit 4 (stub reads zero)\n", i, pc);
             return 8;
         }
-        if (next == pc) {
+        if (next == pc && !bus.readyPending()) {
             printf("STOP step=%u pc=%06x self-loop\n", i, pc);
             return 4;
         }

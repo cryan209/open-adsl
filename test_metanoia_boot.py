@@ -22,7 +22,7 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM-DONE ', 'Y-FOLLOW '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -193,6 +193,31 @@ class BootTraceTests(unittest.TestCase):
                 events = self.check_both_blocks(memory, *flags, '--probe-x-control',
                                                 '--probe-y-command', status=4)
                 self.assertIn(f'STOP step={ystep+4} pc={pollpc:06x} self-loop', events)
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_completion_requires_start_bit(self):
+        flags = (*self.fff8_flags, '--probe-fff0-clear', '--probe-fff0-memory',
+                 '--probe-x-control', '--probe-y-command', '--probe-y-ready')
+        for role, start, poll, stop_step, stop_pc in (
+            ('ot', 0x3203, 0x3206, 5388, 0x18e7),
+            ('rt', 0x3260, 0x3263, 5708, 0x189e),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags)
+                starts = [e for e in events if e.startswith('Y-START ')]
+                ready = [e for e in events if e.startswith('Y-READY ')]
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(len(ready), 1)
+                self.assertEqual(int(ready[0].split()[1][5:]) - int(starts[0].split()[1][5:]), 8)
+                self.assertIn(f'pc={poll:06x} R Y:ffffce = 800000', ready[0])
+                self.assertIn('Y-STREAM-DONE words=320 first=000000 last=000000', events)
+                self.assertIn(f'STOP step={stop_step} pc={stop_pc:06x} unsupported external W Y:fffc02 = 008a0a', events)
+                self.assertEqual(memory[start], 0x0a8f61)  # BSET #1,Y:ffffcf
+                memory[start] = 0x0a8f60  # BSET #0: no start transition.
+                events = self.check_both_blocks(memory, *flags, status=4)
+                self.assertFalse(any(e.startswith(('Y-START ', 'Y-READY ')) for e in events))
+                self.assertTrue(events[-1].endswith(f'pc={poll:06x} self-loop'))
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):
