@@ -1,6 +1,7 @@
 #include "dsp56kEmu/dsp.h"
 #include "dsp56kEmu/externalbusdevice.h"
 #include "dsp56kEmu/peripherals.h"
+#include <array>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -16,7 +17,7 @@ public:
     DSP* cpu = nullptr;
     unsigned step = 0;
     bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false;
     unsigned fffdCount = 0, fffdUploadCount = 0;
     bool countSampleUsed = false;
     unsigned yBlocks = 0;
@@ -47,6 +48,7 @@ public:
             }
         }
         TWord value = 0;
+        if (area == MemArea_Y && accessFff0(addr, 'R', value)) return value;
         if (area == MemArea_Y && takeFff8(addr, 'R', value)) return value;
         auto reg = find(area, addr, 'R');
         if (!reg) return 0;
@@ -65,7 +67,15 @@ public:
         }
         if (area == MemArea_Y && (takeTransferWord(addr, value) || takePackedWord(addr, value)
                                   || takeFffdWrite(addr, value) || takeFff8(addr, 'W', value)
-                                  || takeFff0Clear(addr, value))) return;
+                                  || takeFff0Clear(addr, value) || accessFff0(addr, 'W', value))) return;
+        if (area == MemArea_Y && addr == 0xfff904 && value == 0x13
+            && probeYCommand && xControl[0x7f].written && !y904Written) {
+            y904Written = true;
+            ++accesses;
+            printf("Y-COMMAND step=%u pc=%06x W Y:fff904 = 000013 (no side effects)\n",
+                   step, cpu->getCurrentInstructionPC());
+            return;
+        }
         auto reg = find(area, addr, 'W', value);
         if (!reg) return;
         if (!reg->written || reg->value != value) log('W', addr, value);
@@ -128,10 +138,27 @@ private:
     unsigned fff8Ops = 0, fff0Cleared = 0;
     TWord fff828 = 0;
     struct Latch { TWord value = 0; bool read = false, written = false; };
-    Latch latches[2];
+    Latch latches[2], xControl[0x80];
+    bool y904Written = false;
     static constexpr unsigned transferSize = 24, packedSize = 5, fffdSize = 15, fff8Size = 62;
     static constexpr unsigned fff0ClearSize = 0x700;
     unsigned transferWords = 0, packedWords = 0, fffdWrites = 0, fffdControls = 0;
+
+    // The firmware explicitly clears this window before using it. Model only
+    // that observed extent, and only after the full ordered clear. Storage
+    // is a hypothesis; anything outside the window still stops the trace.
+    std::array<TWord, fff0ClearSize> fff0Memory{};
+    bool accessFff0(TWord addr, char op, TWord& value) {
+        if (!probeFff0Memory || fff0Cleared != fff0ClearSize
+            || addr < 0xfff000 || addr >= 0xfff000 + fff0ClearSize) return false;
+        auto& cell = fff0Memory[addr - 0xfff000];
+        if (op == 'W') cell = value;
+        else value = cell;
+        ++accesses;
+        printf("FFF0-MEM step=%u pc=%06x %c Y:%06x = %06x\n",
+               step, cpu->getCurrentInstructionPC(), op, addr, value);
+        return true;
+    }
 
     bool takeFff0Clear(TWord addr, TWord value) {
         if (!probeFff0Clear || fff8Ops != fff8Size || fff0Cleared >= fff0ClearSize
@@ -233,6 +260,11 @@ private:
         ++accesses;
         if (area == MemArea_X && addr >= 0xfff70c && addr <= 0xfff70d)
             return &latches[addr - 0xfff70c];
+        // Guest initialization writes in this X-space window are separate
+        // from Y-space configuration. Do not supply any reads or ready bits.
+        if (area == MemArea_X && addr >= 0xfff800 && addr < 0xfff880
+            && probeXControl && fff0Cleared == fff0ClearSize && op == 'W')
+            return &xControl[addr - 0xfff800];
         printf("STOP step=%u pc=%06x unsupported external %c %c:%06x",
                step, cpu->getCurrentInstructionPC(), op, area == MemArea_X ? 'X' : 'Y', addr);
         if (op == 'W') printf(" = %06x", value);
@@ -323,7 +355,7 @@ int main(int argc, char** argv) {
     unsigned steps = 126;
     unsigned yBlocks = 0;
     bool probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
     if (argc >= 4) {
         if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
@@ -342,6 +374,9 @@ int main(int argc, char** argv) {
         else if (!probeFffd && strcmp(argv[i], "--probe-fffd") == 0) probeFffd = true;
         else if (!probeFff8 && strcmp(argv[i], "--probe-fff8") == 0) probeFff8 = true;
         else if (!probeFff0Clear && strcmp(argv[i], "--probe-fff0-clear") == 0) probeFff0Clear = true;
+        else if (!probeFff0Memory && strcmp(argv[i], "--probe-fff0-memory") == 0) probeFff0Memory = true;
+        else if (!probeXControl && strcmp(argv[i], "--probe-x-control") == 0) probeXControl = true;
+        else if (!probeYCommand && strcmp(argv[i], "--probe-y-command") == 0) probeYCommand = true;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -354,7 +389,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -366,7 +401,7 @@ int main(int argc, char** argv) {
         fprintf(stderr, "usage: metaTrace [--boot STEPS [--probe-y-zero[=both]] [PROBES]] < image.map\n"
                         "       STEPS must be in 127..1000000; probes require =both\n"
                         "       --probe-transfer [--probe-packed [--probe-fffd [--probe-fffd-count=1..16]]]\n"
-                        "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear]]\n"
+                        "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear [--probe-fff0-memory [--probe-x-control [--probe-y-command]]]]]\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -394,6 +429,9 @@ int main(int argc, char** argv) {
         bus.probeFffd = probeFffd;
         bus.probeFff8 = probeFff8;
         bus.probeFff0Clear = probeFff0Clear;
+        bus.probeFff0Memory = probeFff0Memory;
+        bus.probeXControl = probeXControl;
+        bus.probeYCommand = probeYCommand;
         bus.fffdCount = fffdCount;
         bus.fffdUploadCount = fffdUploadCount;
         bus.cpu = &cpu;

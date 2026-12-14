@@ -219,6 +219,36 @@ stop reports the actual accessing PC even inside those loops. On-chip
 peripherals still have Nop behavior. Complete boot and line training have
 not been established.
 
+### Award cold-boot peripheral frontier
+
+The opt-in `--probe-fff0-memory` treats the already-cleared Y window
+(`fff000–fff6ff`) as provisional read/write storage. It is disabled until
+the guest has performed the complete ordered zero pass. Both Award roles
+write the same six nonzero words: `200000` at `fff620`, `fff660`,
+`fff520`, and `fff5a0`; `200100` at `fff6a0` and `fff480`.
+No readback was observed in this boot segment, so this is not proof that
+the physical region is RAM.
+
+With `--probe-x-control`, the next initialization writes in
+`X:fff800–fff87f` are recorded separately from the Y address space. No
+reads or completion flags are supplied. The guest then writes `000013`
+to `Y:fff904`. A final diagnostic flag, `--probe-y-command`, lets that
+one observed write through with no side effect. Both images set bit 1 in
+`Y:ffffcf` after the write, then wait for bit 23 (`0x800000`) in
+`Y:ffffce`. The wait is reproducible and is not skipped.
+
+| Image | First X configuration write | Y command | Poll PC / dispatch |
+| --- | --- | --- | --- |
+| Award OT | 4999 / P:001593 | 5131 / P:003201 | P:003206 / 5135 |
+| Award RT | 5319 / P:00154a | 5451 / P:00325e | P:003263 / 5455 |
+
+The earlier count/status probes are still synthetic; these traces do not
+show a model-only cold boot, an idle scheduler, or DSL training. The next
+target is the command/start/status interface and the event that supplies
+bit 23, not a patch that forces the branch. The full enabled sequence and
+the stops with progressively fewer probes are checked by
+`python3 -m unittest test_metanoia_boot`.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit

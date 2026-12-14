@@ -22,7 +22,7 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -171,6 +171,28 @@ class BootTraceTests(unittest.TestCase):
         events = self.check_both_blocks(memory, *self.fff8_flags, '--probe-fff0-clear')
         self.assertEqual(events[-2], 'STOP step=4941 pc=00815d unsupported external W Y:fff000 = 010000')
         self.assertFalse(any(line.startswith('FFF0-CLEAR ') for line in events))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_reaches_board_ready_poll_from_reset(self):
+        flags = (*self.fff8_flags, '--probe-fff0-clear', '--probe-fff0-memory')
+        for role, xstep, xpc, ystep, ypc, pollpc in (
+            ('ot', 4999, 0x1593, 5131, 0x3201, 0x3206),
+            ('rt', 5319, 0x154a, 5451, 0x325e, 0x3263),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags)
+                self.assertIn(f'STOP step={xstep} pc={xpc:06x} unsupported external W X:fff800 = 000001', events)
+                stores = [e.split(' W ')[1] for e in events if e.startswith('FFF0-MEM ')]
+                self.assertEqual(stores, [
+                    'Y:fff620 = 200000', 'Y:fff660 = 200000', 'Y:fff6a0 = 200100',
+                    'Y:fff480 = 200100', 'Y:fff520 = 200000', 'Y:fff5a0 = 200000',
+                ])
+                events = self.check_both_blocks(memory, *flags, '--probe-x-control')
+                self.assertIn(f'STOP step={ystep} pc={ypc:06x} unsupported external W Y:fff904 = 000013', events)
+                events = self.check_both_blocks(memory, *flags, '--probe-x-control',
+                                                '--probe-y-command', status=4)
+                self.assertIn(f'STOP step={ystep+4} pc={pollpc:06x} self-loop', events)
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):
