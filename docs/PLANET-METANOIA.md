@@ -471,9 +471,9 @@ Run the short native controls with
 and the runner, and otherwise skip. The decoder tests
 `python3 -m unittest test_ghs_vdsl2` require no external binaries.
 
-## Two native endpoints through O-UPDATE and R-UPDATE
+## Two native endpoints through firmware SHOWTIME entry
 
-Rebuild the metaHandshake target with UPDATE support. Use Award for
+Rebuild the metaHandshake target with the current handshake.cpp. Use Award for
 the remote in both runs because the Xenos package lacks an RT image.
 
 ```sh
@@ -544,6 +544,57 @@ mask, blackout count and the returned electrical length in guest RAM.
 The 500 m run produced 20 framed bytes downstream and 16 upstream.
 The corruption test covers all four frames in each image pairing.
 
-This exercises one unsegmented RQ transaction per direction. The harness
-stops after the central DSP parses R-UPDATE. RQ retransmission, O-PRM,
-R-PRM, subsequent training and SHOWTIME remain outside this native run.
+Calling native.discover(o, r) stops after R-UPDATE. The CLI continues
+with showtime=True. Both use unsegmented RQ frames without retries.
+
+### Training and channel analysis
+
+The CLI limits MEDLEY to the first 128 usable contiguous tones in each
+direction (33–160 down and 870–997 up on this loop). This keeps the PMD
+tables within a single RQ segment. It retains the 17a transform size
+and prefix. The host uses discovery errors for a per-tone SNR estimate,
+a 9 dB margin, uncoded loading and interleaver depth 1. It supplies
+measurement and framing results in receiver RAM, including the local
+path at X:3461. The remote reserves the downstream pilot.
+
+The two images execute their own message builders for O-PRM, R-PRM,
+O-ACK, R-TA-UPDATE, O-TA-UPDATE, R-ACK, O-MSG 1, R-MSG 2, O-TPS,
+R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. The host schedules jobs and
+resets RQ indices at phase boundaries. Every frame crosses the Python
+sample model. Firmware checks FCS. The harness dispatches payload
+parsers and checks single-byte acknowledgements against the decoded
+header and length. The central PMS parser leaves one trailing erasure
+octet unread. The host verifies the peer path, bit/gain words and
+tone ordering in the receiving image before accepting the run.
+
+### Evidence for SHOWTIME
+
+The harness resumes the firmware RX state table at the post-PMD
+boundary. It initializes X:2a to the table address below and clocks
+the image's own dispatch instructions. The central TX jobs generate
+the 5/5/5 SYNCHRO 6 pattern. Python carries those decisions over DMT
+and supplies the recovered hard decisions at the output of the DSP
+slicer. The RT detector arms the response sequence. The DSPs set the
+completion bit, advance their own timers and install the data handlers.
+The runner clocks the installed handlers once. It checks both directions
+in X:6c6c, mode bits in X:6c35 and X:14, Y:1e2c = 6, X:20 = fd and
+both callback addresses. All addresses in this table are hexadecimal.
+
+| Image | RX table | X:21 | X:22 |
+| --- | --- | --- | --- |
+| Award OT | 4632 | 5658 | 73ce |
+| Xenos OT | 4835 | 5838 | 748b |
+| Award RT | 4c77 | 5dc7 | 78ef |
+
+Run `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_firmware_showtime`
+for the two image pairs and negative controls. A damaged PMD fails
+the guest FCS check. Replacing the synchronization decisions with
+zeros prevents the receive transition.
+
+This is a scheduled firmware replay. It omits autonomous boot,
+continuous hardware interrupt timing, the full training waveforms
+and dedicated channel estimation hardware. The packet check uses
+the Python PMS-TC, PTM and DMT models with the actual peer parameters
+read from guest RAM. It sends a 64-byte packet in each direction
+over the same simulated loop. It does not demonstrate a firmware-only
+packet path, a physical modem link or full-band throughput.

@@ -21,7 +21,7 @@ int main(int argc, char** argv) {
     }
     const std::string option = argc > 3 ? argv[argc-1] : "";
     const bool discovery = option == "--discovery" || option.rfind("--discovery=", 0) == 0;
-    const std::string frames = option.size() > 12 ? option.substr(12) : "";
+    const std::string frames = discovery && option.size() > 12 ? option.substr(12) : "";
     std::vector<std::string> inputs;
     for (size_t pos=0; pos<frames.size();) {
         auto end = frames.find(',', pos);
@@ -308,33 +308,47 @@ int main(int argc, char** argv) {
                 for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,gains+k));
                 for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,order+k));
                 puts("");
-                // Clock the final 5/5/4/1 TX sequence and the first data job.
+                // Resume at the post-PMD receive scheduler. The OT table
+                // starts SYNCHRO 6. The RT detector schedules its reply only
+                // after the first part of O-P-SYNCHRO 6 matches.
+                unsigned clock = remote ? 0x39f : xenos ? 0x341 : 0x39d;
+                unsigned rxTick = remote ? 0x38f : xenos ? 0x331 : 0x38d;
+                mem.set(MemArea_X, 0x2d, remote ? 0x694d : xenos ? 0x6585 : 0x643b);
+                mem.set(MemArea_X, 0x2a, remote ? 0x4c77 : xenos ? 0x4835 : 0x4632);
+                mem.set(MemArea_X, 0x20, 1);
+                mem.set(MemArea_X, 0x1f, 0);
+                if (!runTo(clock,clock+7)) return 33;
+                if (!remote && !runTo(clock,clock+7)) return 33;
                 unsigned txTick = remote ? 0x4173 : xenos ? 0x464f : 0x444e;
-                mem.set(MemArea_X, 0x28, remote ? 0x4b43 : xenos ? 0x4747 : 0x4546);
-                mem.set(MemArea_X, 0x1f, 1);
-                printf("SYNC ");
-                for (int k=0; k<16; ++k) {
-                    if (!runTo(txTick, txTick+10)) return 36;
-                    if (k<15) printf("%x",(mem.get(MemArea_X,1)>>4)&3);
-                }
-                puts("");
-                if (inputs.size() == next) return 0;
+                auto syncTx = [&]() {
+                    if (remote) {
+                        if (mem.get(MemArea_X,0x28)!=0x4b41) return false;
+                        for (int k=0;k<32;++k)
+                            if (!runTo(txTick,txTick+10)) return false;
+                    }
+                    printf("SYNC ");
+                    for (int k=0; k<16; ++k) {
+                        if (!runTo(txTick, txTick+10)) return false;
+                        if (k<15) printf("%x",(mem.get(MemArea_X,1)>>4)&3);
+                    }
+                    puts("");
+                    return true;
+                };
+                if (!remote && !syncTx()) return 36;
+                if (inputs.size()==next) return 0;
                 const auto& sync = inputs[next];
                 if (sync.size()!=16 || sync.find_first_not_of("03")!=std::string::npos) return 37;
-                unsigned dispatch = xenos ? 0x2db : 0x337;
-                mem.set(MemArea_X, 0x2d, remote ? 0x694d : xenos ? 0x6585 : 0x643b);
-                mem.set(MemArea_X, 0x2a, remote ? 0x4c77 : xenos ? 0x4837 : 0x4634);
-                if (!runTo(dispatch, remote ? 0x76d6 : xenos ? 0x72a2 : 0x71dc)) return 33;
-                unsigned rxTick = remote ? 0x38f : xenos ? 0x331 : 0x38d;
+                if (mem.get(MemArea_X,0x10)&8) return 45;
                 for (int k=0; k<15; ++k) {
                     decision = sync[k]=='3' ? 0xffff : 0;
                     if (!runTo(rxTick,rxTick+2)) return 38;
-                    if (mem.get(MemArea_X,0x10)&8) break;
                 }
                 decision = -1;
                 if (!(mem.get(MemArea_X,0x10)&8)) return 39;
                 if (!runTo(rxTick+2,rxTick+4) || mem.get(MemArea_X,0x20)!=1) return 34;
-                if (!runTo(dispatch,remote ? 0x5dc6 : xenos ? 0x5834 : 0x5654)) return 35;
+                if (remote && !syncTx()) return 36;
+                if (!runTo(clock,clock+7)) return 35;
+                if (!runTo(rxTick,rxTick+4)) return 46;
                 printf("STATE %x %x %x %x %x %x %x\n",mem.get(MemArea_X,0x6c6c),
                        mem.get(MemArea_X,0x6c35),mem.get(MemArea_X,0x14),mem.get(MemArea_Y,0x1e2c),
                        mem.get(MemArea_X,0x20),mem.get(MemArea_X,0x21),mem.get(MemArea_X,0x22));

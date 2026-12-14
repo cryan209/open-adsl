@@ -323,8 +323,8 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr):
             (0, "OPMS", 7, 3), (1, "RPMS", 0x87, 3),
             (0, "OPMD", 8, 4), (1, "RPMD", 0x88, 4)]:
         send(side, label, code, index)
-    outputs = [run(i) for i in range(2)]
-    for i, output in enumerate(outputs):
+    for i in range(2):
+        output = run(i)
         choice, path, table = loads[i]
         actual = tuple(int(x, 16) for x in field(output, "PATH"))
         if actual != path:

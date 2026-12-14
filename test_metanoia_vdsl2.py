@@ -16,6 +16,26 @@ XENOS = ROOT / 'public-archives/planet-xenos-v1416c4-firmware_package.b'
 @unittest.skipUnless(all(p.is_file() for p in (RUNNER, AWARD, XENOS)),
                      'local Metanoia images and metaHandshake required')
 class NativeSelection(unittest.TestCase):
+    def test_firmware_showtime(self):
+        for image in (AWARD, XENOS):
+            with self.subTest(image=image.name):
+                central = Central(RUNNER, image.read_bytes())
+                remote = native.Remote(RUNNER, AWARD.read_bytes())
+                native.handshake(central, remote)
+                histories = native.discover(central, remote, showtime=True)
+                for endpoint, frames in zip((central, remote), histories):
+                    self.assertEqual(frames[-1], "3333300000333330")
+                    # Suppress the far-end SYNCHRO sequence. Neither DSP
+                    # should advance into its data handlers.
+                    with self.assertRaisesRegex(RuntimeError, "DSP exit 39"):
+                        native.replay(endpoint, "--discovery=" +
+                                      ",".join(frames[:-1] + ["0" * 16]) + ",")
+                    pmd = bytearray.fromhex(frames[-2])
+                    pmd[5] ^= 1
+                    with self.assertRaisesRegex(RuntimeError, "DSP exit 21"):
+                        native.replay(endpoint, "--discovery=" +
+                                      ",".join(frames[:-2] + [pmd.hex(), frames[-1]]) + ",")
+
     def test_two_dsp_discovery(self):
         for image in (AWARD, XENOS):
             with self.subTest(image=image.name):
