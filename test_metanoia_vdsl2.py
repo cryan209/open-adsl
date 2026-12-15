@@ -271,6 +271,16 @@ class NativeSelection(unittest.TestCase):
             # The allocator's counts now exist for the Sync detector builder.
             self.assertEqual(native.peek(ot, "X", 0x7f50), [128])
             self.assertEqual(native.peek(ot, "X", 0x351c), [sum(1 for b in bits if b)])
+            # The allocation task also runs the detector table builder
+            # (P:7891): five tones, threshold 5, and the two polarity
+            # patterns are staged at X:406d but not yet committed to X:4060.
+            self.assertEqual(native.peek(ot, "X", 0x406d, 8),
+                             [5, 5, 0xfffeaa, 0x155, 0x155, 0xfffeaa, 0x155, 0xfffeaa])
+            self.assertEqual(native.peek(ot, "X", 0x4060), [0])
+            # The firmware schedules its own Sync slots in X:a bit 1; nothing
+            # yet latches X:a into the Y:a word its interrupt handlers read.
+            self.assertEqual(native.peek(ot, "Y", 0xa), [0])
+            self.assertNotEqual(native.peek(ot, "X", 0xa), [0])
 
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()

@@ -762,9 +762,50 @@ settles at 1,724) or a scale error in the inferred format could explain
 this. A measured estimator output from real hardware would settle it.
 
 The allocation also sets X:7f50 = 128 and X:351c = 117, two of the Sync
-detector's missing inputs. Y:d00 stays zero in this run. The detector
-also needs the tone map in line memory (the P:3426 and P:33fe uploads),
-received Sync-symbol FFT samples, and the Y:a Sync flag.
+detector's missing inputs. P:25fd then runs the detector table builder
+P:7891. It stages five tones, threshold 5 and the polarity patterns FFFEAA
+and 155 at X:406d onwards. Nothing commits them to X:4060: the commit
+(P:7964, P:7993) belongs to the SHOWTIME entry at P:7541, which the replay
+skips. Y:d00 stays zero in this run.
+
+### Sync slots, Y:a and the remaining detector inputs
+
+Findings from static reading and clocked probes (addresses hexadecimal):
+
+- **Y:a is the latched copy of X:a.** The firmware sets request bits in
+  X:a (and likewise X:8). Its interrupt handlers act on the matching Y:a
+  (Y:8) bits and then clear both, for example P:3a11–3a12. No code or DMA
+  setup copies X:a into Y:a, so the line engine is taken to latch it at a
+  symbol boundary. The runner does not model that latch. In the replayed
+  state X:a is D00 and Y:a is 0.
+- **The firmware schedules its own Sync symbols.** The SHOWTIME state
+  table at P:4636 counts FD data symbols and then calls P:566f, which
+  installs P:7763 as the symbol callback. P:7763 sets X:a bits 1 and 9,
+  the symbol-type words X:5/X:6, and the superframe counter X:3b87; P:778a
+  restores the data-symbol settings. Both Award images raise X:a bit 1 at
+  harness ticks 254, 511, 768 and 1025 in the bit-swap fixture.
+- **The bench does not render Sync at those slots.** On the upstream path
+  the RT's PHY command is 0xb on every symbol. The only Sync command (0xf,
+  frame 0) is the Syncflag at tick 1009, which is 16 symbols before the
+  RT's own slot at 1025. The fixture's bank switch is likewise at 1019.
+  Shifting both by 16 would put the Syncflag on the firmware slot and the
+  switch at slot + 10, as G.993.2 requires. That would hold if TX commands
+  are issued 16 symbols ahead of the line, but nothing here confirms that
+  latency. Without the bit-swap model the upstream bench inserts Sync at
+  multiples of 257, three symbols after the firmware slots.
+- **The tone map comes from boot line init.** P:3246–3251 fills Y:900 with
+  an identity map (i<<8) and uploads it to line memory 0x120000 through job
+  P:3426. P:3253–325c uploads Y:100 to 0x120c00 through P:33fe and clears
+  Y:a bit 8. The runner enters after boot, so both banks are empty. Readers
+  disagree on the polarity of bit 8. P:330c treats bit 8 clear as bank
+  0x120000, and the detector reads X:408b. P:7964 and P:797c treat it as
+  0x120c00 and write X:4090. So the coefficient fetch seems to prepare the
+  bank used after the next toggle (P:5ddf–5de0).
+
+Still needed before P:3675 can run on a received Syncflag: the X:a→Y:a
+latch, Sync symbols on the line at the transmitter's slots, the tone map
+and committed detector tables, and FFT samples plus FEQ coefficients in
+line memory.
 
 ### Native packet transport in SHOWTIME
 
