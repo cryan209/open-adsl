@@ -213,3 +213,34 @@ one program pair, not extra independent examples for decoding the ISA.
 python -m tools.nokia.fft_compare "$ROM" /path/to/KQD6P2.eni /path/to/ZZZLP2.eni --replay-kqd6
 DSL_CPE_FIXTURES=/path/to/local python -m unittest -v test_nokia_fft_compare
 ```
+
+### Native G.994.1 messages against the bench ATU-C (2230 slot 1)
+
+`tools/nokia/ghs.py` runs the image's own handshake message layer. The
+classes were mapped from the ITeX object by matching call sequences and vtable
+slots, anchored on `HsNSif::initCompose` (the only user of `ALCB`). The probe
+builds `HsCapabilities` and `HsMessage` with the image's constructors. It
+supplies the configuration words their getters read (DMT and Lite allowed,
+revision, `txNsif`), a heap and a segment pool. It then trades octets, without
+framing or FCS, with `ghs_negotiation.Negotiation` as the ATU-C:
+
+| From | Octets | Meaning |
+| --- | --- | --- |
+| Nokia | `03 01 00×8 80 80 84 89 d2 ca` | CLR: G.992.1 A (R-ACK2, ATM), G.992.2 |
+| Bench | `02 01 00×8 80 80 84 81 d3` | CL: G.992.1 A (R-ACK1/2, ATM) |
+| Nokia | `10 01` | ACK(1) |
+| Nokia | `00 01 80 80 80 81 d2` | MS: G.992.1 A, R-ACK2, ATM (its own `determineCommonMode`) |
+| Bench | `10 01` | ACK(1) |
+
+The Nokia side selects only what both ends offer. An STM-only CL gives an
+empty MS, and it never selects clear EOC. With `txNsif` set, it sets
+identification NPar(1) bit 7 and appends an NS block: T.35 country `0f 00`
+(Belgium), provider `ALCB`, and 8 vendor octets. Our parser accepts every
+message. Addresses are only valid for the 2230 slot 1 image (hash checked).
+`LINE_CHECK` (0xc628) is answered by the host. Timers, HDLC, tones and
+segmentation beyond one 64-octet segment are not exercised.
+
+```sh
+python -m tools.nokia.ghs "$ROM" [--nsif]
+NOKIA_ROM_DIR=/path/to/mrouter python -m unittest -v test_nokia_ghs
+```

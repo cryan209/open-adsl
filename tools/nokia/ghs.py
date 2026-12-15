@@ -1,0 +1,236 @@
+"""Run the Nokia ATU-R's own G.994.1 message layer against the bench ATU-C.
+
+The 2230 slot 1 SACHEM image (DynaMiTe) carries the same handshake classes as
+the named ITeX Linux object: HsCapabilities, HsMessage and its identification,
+standard and non-standard information fields. This probe constructs those
+objects with the image's own constructors, lets HsCapabilities read a
+synthetic modem configuration through the image's getters, and then composes
+and decomposes messages with the image's code. The host supplies only heap
+allocation, a segment pool and the configuration words below. No line, timer,
+transmitter or HDLC framing is involved: messages are passed as the octets
+between the flags, without FCS.
+"""
+from __future__ import annotations
+from argparse import ArgumentParser
+from dataclasses import dataclass, field
+from hashlib import sha256
+from pathlib import Path
+from struct import pack, unpack
+
+from .sachem import modem_images
+from .zimg import unpack_zimg
+
+LATE_SLOT1 = "3c3bbdebef7335a79aa725ac1cda510711fc2ba42bfe83d21e187cf5f4469dbc"
+
+# Thumb entry points in the 2230 slot 1 image, named after the ITeX symbols
+# whose call sequences and vtable slots they match.
+NEW = 0x68DC                   # operator new
+DELETE = 0x6900                # __builtin_delete
+LOG = 0x61DC                   # printf-style trace
+LINE_CHECK = 0xC628            # reads the interrupt dispatcher; answered by the host
+GET_SEGMENT = 0x2372C          # HsSegmentPool::getSegment
+RELEASE_SEGMENT = 0x2379C      # HsSegmentPool::releaseSegment
+CAPABILITIES = 0x1E0FC         # HsCapabilities::HsCapabilities(ModemSubsystemItf *)
+INITIALIZE_CAPABILITIES = 0x1E190  # ... ::initialize -> retrieveModemCapabilities
+MESSAGE = 0x21324              # HsMessage::HsMessage(ModemSubsystemItf *, HsSegmentPool *)
+INITIALIZE_MESSAGE = 0x213B8   # HsMessage::initialize
+COMPOSE = 0x213DC              # HsMessage::compose(HsMsgType, bool *, bool *)
+DECOMPOSE = 0x21564            # HsMessage::decompose(HsSegment *, HsMsgType *, bool *, bool *)
+
+# HsTypes::HsMsgType, from ITeX HsTypes::getStrMessage.
+MESSAGE_TYPES = ("CL", "CLR", "MR", "MS", "ACK1", "ACK2", "NAK_EF", "NAK_NR",
+                 "NAK_NS", "REQ_MS", "REQ_MR", "REQ_CLR", "NAK_NU")
+
+RETURN = 0x5F000
+HEAP = 0x110000
+STACK = 0x2F0000
+
+
+@dataclass
+class Configuration:
+    """Words the image's own getters read while building local capabilities."""
+
+    dmt: bool = True           # CapabilityManager +0x218 bit 1 (isDmtModeAllowed)
+    lite: bool = True          # CapabilityManager +0x218 bit 3 (isLiteModeAllowed)
+    revision: int = 1          # OperationalData +0x14, ATU-R G.994.1 revision
+    tx_nsif: bool = False      # HsConfigSettings +8 (getTxNsif)
+    line_check: int = 0        # return value supplied for LINE_CHECK
+
+
+@dataclass
+class NativeHandshake:
+    image: bytes
+    config: Configuration = field(default_factory=Configuration)
+    log: list[str] = field(default_factory=list)
+
+    def __post_init__(self):
+        if sha256(self.image).hexdigest() != LATE_SLOT1:
+            raise ValueError("expected the 2230 slot 1 SACHEM image")
+        from unicorn import Uc, UC_ARCH_ARM, UC_MODE_THUMB, UC_HOOK_CODE, UC_HOOK_MEM_UNMAPPED
+        from unicorn import arm_const as arm
+        self.arm = arm
+        self.cpu = cpu = Uc(UC_ARCH_ARM, UC_MODE_THUMB)
+        cpu.mem_map(0, 0x60000)
+        cpu.mem_write(0, self.image)
+        cpu.mem_map(0x100000, 0x200000)
+        self.heap = HEAP
+        for address in (NEW, DELETE, LOG, LINE_CHECK, GET_SEGMENT, RELEASE_SEGMENT):
+            cpu.hook_add(UC_HOOK_CODE, self._service, begin=address, end=address)
+        cpu.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
+        self._build()
+
+    # Host services -------------------------------------------------------
+    def _alloc(self, size):
+        address, self.heap = self.heap, (self.heap + size + 15) & ~15
+        return address
+
+    def _w32(self, address, value):
+        self.cpu.mem_write(address, pack("<I", value))
+
+    def _r32(self, address):
+        return unpack("<I", self.cpu.mem_read(address, 4))[0]
+
+    def _return(self, value=None):
+        arm = self.arm
+        if value is not None:
+            self.cpu.reg_write(arm.UC_ARM_REG_R0, value)
+        self.cpu.reg_write(arm.UC_ARM_REG_PC, self.cpu.reg_read(arm.UC_ARM_REG_LR))
+
+    def _service(self, cpu, address, size, user):
+        r0 = cpu.reg_read(self.arm.UC_ARM_REG_R0)
+        if address == NEW:
+            self._return(self._alloc(r0))
+        elif address == LOG:
+            text = bytes(cpu.mem_read(r0, 128)).split(b"\0")[0]
+            self.log.append(text.decode("latin-1").strip())
+            self._return()
+        elif address == LINE_CHECK:
+            self._return(self.config.line_check)
+        elif address == GET_SEGMENT:
+            segment, data = self._alloc(16), self._alloc(0x100)
+            self._w32(segment + 4, data)
+            self._return(segment)
+        else:  # DELETE, RELEASE_SEGMENT
+            self._return()
+
+    def _unmapped(self, cpu, access, address, size, value, user):
+        raise RuntimeError(f"unmapped access {address:#x} at {cpu.reg_read(self.arm.UC_ARM_REG_PC):#x}")
+
+    def _call(self, entry, *args, stack=()):
+        arm, cpu = self.arm, self.cpu
+        sp = STACK - 4 * len(stack)
+        for k, value in enumerate(stack):
+            self._w32(sp + 4 * k, value)
+        for register, value in zip((arm.UC_ARM_REG_R0, arm.UC_ARM_REG_R1,
+                                    arm.UC_ARM_REG_R2, arm.UC_ARM_REG_R3), args):
+            cpu.reg_write(register, value)
+        cpu.reg_write(arm.UC_ARM_REG_SP, sp)
+        cpu.reg_write(arm.UC_ARM_REG_LR, RETURN | 1)
+        cpu.emu_start(entry | 1, RETURN, count=2_000_000)
+        if cpu.reg_read(arm.UC_ARM_REG_PC) != RETURN:
+            raise RuntimeError(f"call {entry:#x} did not return")
+        return cpu.reg_read(arm.UC_ARM_REG_R0)
+
+    # Object graph -------------------------------------------------------
+    def _build(self):
+        c, alloc, w32 = self.config, self._alloc, self._w32
+        itf = alloc(0x200)                  # ModemSubsystemItf
+        modem = alloc(0x400)                # [itf+8]; CapabilityManager at +8
+        operational = alloc(0x100)          # [itf+0x88]: OperationalData
+        handler = alloc(0x40)               # [itf+0xa4]: HsTransactionHandler
+        owner = alloc(0x400)                # HsConfigSettings at ***(handler+0xc) + 0x30c
+        a, b = alloc(16), alloc(16)
+        w32(b, owner); w32(a, b); w32(handler + 0xC, a)
+        w32(itf + 8, modem); w32(itf + 0x88, operational); w32(itf + 0xA4, handler)
+        # HsParameterFormat::initCompose takes the capabilities at **itf + 0x20.
+        holder, cell = alloc(0x400), alloc(16)
+        w32(cell, holder); w32(itf, cell)
+        self.cpu.mem_write(modem + 8 + 0x218, pack("<H", c.dmt << 1 | c.lite << 3))
+        self.cpu.mem_write(operational + 0x14, bytes([c.revision]))
+        self.cpu.mem_write(owner + 0x30C + 8, bytes([c.tx_nsif]))
+        self.capabilities = self._call(CAPABILITIES, holder + 0x20, itf)
+        self._call(INITIALIZE_CAPABILITIES, self.capabilities)
+        self.message = self._call(MESSAGE, 0, itf, alloc(0x40))
+        self._call(INITIALIZE_MESSAGE, self.message)
+        self.flags = alloc(8)
+
+    # Messages -------------------------------------------------------------
+    def compose(self, kind: str) -> bytes:
+        segment = self._call(COMPOSE, self.message, MESSAGE_TYPES.index(kind),
+                             self.flags, self.flags + 4)
+        if not segment:
+            raise RuntimeError(f"no {kind} segment")
+        data = self._r32(segment + 4)
+        length = self.cpu.mem_read(data, 1)[0]
+        return bytes(self.cpu.mem_read(data + 1, length))
+
+    def decompose(self, message: bytes) -> tuple[str, int]:
+        """Return (message type, HsReceiveState) for one complete segment."""
+        if len(message) > 0x40:
+            raise ValueError("one segment carries at most 64 octets")
+        segment, data, kind = self._alloc(16), self._alloc(0x100), self._alloc(4)
+        self._w32(segment + 4, data)
+        self.cpu.mem_write(data, bytes([len(message)]) + message)
+        state = self._call(DECOMPOSE, self.message, segment, kind, self.flags,
+                           stack=(self.flags + 4,))
+        return MESSAGE_TYPES[self._r32(kind)], state
+
+    def capability_states(self, kind: int) -> dict[int, tuple[int, int]]:
+        """HsCapabilities table `kind` (0 local, 1 remote, 2 common): set entries."""
+        states = {}
+        for ident in range(0x18):
+            entry = self.capabilities + 0xA0 + kind * 0xC0 + ident * 8
+            pair = tuple(self.cpu.mem_read(entry + 4, 2))
+            if any(pair):
+                states[ident] = pair
+        return states
+
+
+def late_slot1(rom: bytes) -> bytes:
+    return modem_images(unpack_zimg(rom).payload)[0].data
+
+
+def transaction(image: bytes, capabilities=None, *, config: Configuration | None = None):
+    """Nokia ATU-R against the bench ATU-C. Returns the (sender, octets) trace."""
+    import ghs_negotiation as g
+
+    nokia = NativeHandshake(image, config or Configuration())
+    bench = g.Negotiation("c", g.DEFAULT_CAPABILITIES if capabilities is None else capabilities)
+    bench.start(0)
+    trace = []
+
+    def to_bench(kind):
+        octets = nokia.compose(kind)
+        trace.append(("nokia", octets))
+        return bench.receive(len(trace), octets)
+
+    def to_nokia(replies, expected):
+        for octets in replies:
+            trace.append(("bench", octets))
+            kind, state = nokia.decompose(octets)
+            if kind != expected:
+                raise RuntimeError(f"Nokia decoded {kind}, expected {expected}")
+
+    to_nokia(to_bench("CLR"), "CL")
+    if to_bench("ACK1"):
+        raise RuntimeError("bench answered the capability ACK")
+    to_nokia(to_bench("MS"), "ACK1")
+    return trace, bench, nokia
+
+
+def main():
+    parser = ArgumentParser(description=__doc__.splitlines()[0])
+    parser.add_argument("rom", type=Path, help="Gx1x2230 ZIMG (R02-R04)")
+    parser.add_argument("--nsif", action="store_true", help="enable HsConfigSettings txNsif")
+    args = parser.parse_args()
+    trace, bench, nokia = transaction(late_slot1(args.rom.read_bytes()),
+                                      config=Configuration(tx_nsif=args.nsif))
+    for sender, octets in trace:
+        print(f"{sender:5} {octets.hex(' ')}")
+    print(f"bench state={bench.state} annex={bench.annex} selection={bench.selection!r}")
+    for line in nokia.log:
+        print("log", line)
+
+
+if __name__ == "__main__":
+    main()
