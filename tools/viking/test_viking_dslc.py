@@ -5,7 +5,7 @@ import os
 import unittest
 import zlib
 
-from viking_dslc import DSLC_MARKER, extract
+from viking_dslc import DSLC_MARKER, extract, is_dslc
 
 
 def fixture():
@@ -33,6 +33,20 @@ class VikingTests(unittest.TestCase):
                     patch[:1612]+b'\0'+patch[1613:]):
             with self.subTest(size=len(bad)),self.assertRaises(ValueError):
                 extract(bad)
+
+    def test_xtra_504g_table_shape(self):
+        entries = [0x207a0000 + 2 * i for i in range(69)]
+        entries[34] = 0x207b185d
+        self.assertTrue(is_dslc(pack('>69I', *entries) + DSLC_MARKER))
+        entries[8] |= 1
+        self.assertFalse(is_dslc(pack('>69I', *entries) + DSLC_MARKER))
+
+    @unittest.skipUnless(os.environ.get('VIKING_504G_XTRA'), 'no 504G Xtra image')
+    def test_xtra_504g_archive(self):
+        offset, packed, data = extract(Path(os.environ['VIKING_504G_XTRA']).read_bytes())
+        self.assertEqual((offset, packed, len(data)), (0x45190, 72728, 163376))
+        self.assertEqual(sha256(data).hexdigest(),
+                         '0be88440181fde5171a7a368f6deb04925bf3a13a130369fc444d18526a507c4')
 
     @unittest.skipUnless(os.environ.get('VIKING_FIXTURES'),'no local firmware fixtures')
     def test_actual_archives(self):

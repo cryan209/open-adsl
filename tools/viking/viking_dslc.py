@@ -1,4 +1,4 @@
-"""Extract a DSL-302G Viking DSLC section from a local flash update, offline."""
+"""Extract a D-Link Viking DSLC section from a local flash update, offline."""
 import argparse
 from hashlib import sha256
 from pathlib import Path
@@ -57,11 +57,21 @@ def inflate_at(image, offset, end):
 
 def is_dslc(payload):
     """Fingerprint observed DSLC layout, not a standalone DSP ISA assertion."""
-    if payload[0x110:0x118] != DSLC_MARKER:
-        return False
-    table=unpack_from('>68I',payload)
-    return all(word == 0 or (0x207a0000 <= word < 0x20800000 and not word&1)
-               for word in table) and sum(bool(word) for word in table)>60
+    for words in (68, 69):
+        marker = words * 4
+        if payload[marker:marker + len(DSLC_MARKER)] != DSLC_MARKER:
+            continue
+        table = unpack_from(f'>{words}I', payload)
+        if sum(bool(word) for word in table) <= 60:
+            continue
+        # The 504G Xtra layout adds one slot and has one observed odd
+        # value at slot 34. Treat it as a fingerprint, not an instruction.
+        if all(word == 0 or
+               (0x207a0000 <= word < 0x20800000 and
+                (not word & 1 or (words == 69 and i == 34 and word == 0x207b185d)))
+               for i, word in enumerate(table)):
+            return True
+    return False
 
 def extract(image):
     if image[:4] in (b'LOAD',b'FACT'):
