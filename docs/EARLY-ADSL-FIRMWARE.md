@@ -6,7 +6,9 @@ in the Git-ignored `specs/pdfs/dsl-cpe/local/` tree.
 
 - [TI AR7 / D-Link DSL-502T](../tools/ar7/README.md): vendor PHY
   extracted; native C62x guest reaches the foreground loop in a board probe.
-  Host activation is queued but not consumed.
+  A synthetic INT4 snapshot reaches the native mailbox consumer and
+  overlay page 1 request, but no DMA completion or line sync.
+  [Xtra and NZ archive findings](../tools/ar7/XTRA-502T.md).
 - [Analog Devices Eagle / ADI930](../tools/eagle/README.md): original
   DSP executes to the first programmable flag-control write.
 - [Alcatel SpeedTouch USB / 330](../tools/speedtouch/README.md): both

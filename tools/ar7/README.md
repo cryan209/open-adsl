@@ -23,8 +23,9 @@ For independent instruction decoding, use GNU binutils configured with
 - AU router image SHA-256: `ce41320ba61554b4d28df09b1bf89a64df88c95b229cf1e5971192b650f941bb`.
 - Extracted DSL DSP SHA-256: `dcc3678457d202b37cd983a56d8dd617ecc63aadac26bfcc93747004a3c84d64`.
 - The [NZ V3 installer][nz] is also archived locally. Its embedded ZIP
-  yields the router image, but its older LZMA SquashFS was not extracted
-  with 7-Zip. The current DSP trace is **AU V1**, not NZ V3.
+  yields the router image. The [legacy SquashFS extractor](XTRA-502T.md)
+  now recovers the generic NZ V3 DSP from it. The activation trace here
+  is still **AU V1**, not NZ V3 or Xtra.
 
 ## Reproduced checkpoints
 
@@ -70,11 +71,47 @@ control offset `0x18`. The DSP image resolves these to `0x800108cc`,
 `0x800106a8`, and `0x80010628`. The host writes a four-byte message then
 updates the producer byte; the old MIPS function does not directly raise
 an interrupt. The optional probe queues `HOST_ACTREQ` once with that
-ordering. The command stays queued, producer/consumer `1/0`; no DSP
-reply or waveform is produced. The foreground repeatedly scans a lookup
-table against zero at `0x800035cc`. Next: determine which native hardware
-event or board service advances the DSP and consumes the host command,
-rather than forcing the index or the firmware state.
+ordering. Without a hardware event the command stays queued, producer/consumer
+`1/0`, and the foreground repeatedly scans a lookup table against zero
+at `0x800035cc`.
+
+### Native interrupt and overlay frontier
+
+```sh
+python3 -m tools.ar7.activation ar0700xx.bin --quiet-snapshot
+python3 -m tools.ar7.activation ar0700xx.bin --quiet-snapshot --no-request
+python3 -m tools.ar7.activation ar0700xx.bin --irq 5
+```
+
+The probe presents a **synthetic** maskable core interrupt at a clean
+boundary and enters the image's actual vector. INT5 and INT6 return
+without reading the queued command. Plain INT4 reaches the native
+handler at `0xfac8`, stops at its first unsupported board read of
+`0x02010400`, and leaves the command unread. With the explicit quiet
+snapshot (nine register values plus one unbacked RAM counter), INT4
+runs through the actual mailbox consumer. The firmware advances the
+consumer index from 0 to 1 and sets its internal state word at
+`0x80007ffc` to 1. It emits `00 00 00 00` (idle),
+`0c 01 00 00` (overlay start, page 1), and `13 00 00 00` (no ATM
+TC sync). With no host command there is no overlay-start message or
+activation DMA.
+
+At guest PC `0x18948`, the three DMA writes specify source
+`0x14fe8000`, DSP destination `0x0001b000`, and control
+`0x80205000`. The source equals overlay page 1 in the original TIDSL
+table, whose 18,464 bytes independently decode as C62x at that
+destination. The control word's low part is `0x5000`, not the archive
+size `0x4820`; do not assume transfer geometry or padding. The trace
+does not perform the DMA, post a completion, supply receive samples, or
+finish the INT4 handler (next unmodeled instruction is NRP access at
+`0x10848` within the packet at `0x10840`). There is **no verified DSL
+training or Showtime**. Next: reconstruct the DMA window and completion
+from the native firmware and host setup before testing line startup.
+
+CPU interrupt-entry and return semantics were checked against the
+[TI C62x CPU guide](https://www.ti.com/lit/ug/spru731a/spru731a.pdf).
+This identifies an emulator path to native mailbox service, not a
+measured validation of the real board's interrupt routing.
 
 [au]: https://files.dlink.com.au/DSL-502T/REV_A/Firmware/v1.00B05.AU/DSL-502T_V1.00B05.AU.bin
 [nz]: https://files.dlink.com.au/DSL-502T_NZ/REV_A/Firmware/Firmware_3.00B02.NZ.20060710_EXE/DSL-502T_V3.00B02.NZ.20060710.exe

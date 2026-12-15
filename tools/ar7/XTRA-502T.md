@@ -1,0 +1,62 @@
+# D-Link DSL-502T Telecom/Xtra firmware and comparison fixtures
+
+The [vendor Xtra archive][xtra] identifies a distinct DSL-502T_TX Rev A.
+Its only firmware-directory item is a PDF that refers updates to Xtra.
+A [2007 owner report][early] identifies gateway firmware
+`V3.00B01T01.TX.20060517`. A second [2008 owner report][later] lists
+`V3.00B01T01.TX.20070418` with Annex A DSP `7.03.01.00` and an ADSL2+
+connection. [Another report][revc] identifies a Rev C unit with Xtra
+firmware. The reports do not identify shipping hardware for every
+firmware version or establish any matching binary.
+
+The exact [Telecom support URL][old] was recovered from the [2009
+thread that links to it][thread], but that URL and its newer RightNow
+path produced no Internet Archive Availability/CDX captures. Exact
+build-name searches and vendor archive checks returned documentation,
+not the ISP binary. No exact 502T Xtra download is verified. This is
+separate from the **DSL-302G** Xtra Viking firmware already archived.
+A writable flash dump is not needed to continue researching the generic
+AR7 DSPs.
+
+## Generic AR7 extracts verified
+
+| Image | Bytes | TIDSL sections | DSL DSP SHA-256 |
+|---|---:|---:|---|
+| [NZ Gen I rev A, 2006-07-10][nz1] | 361,898 | 174 | `1587329eb132e13506877dea3716fafae182a3a10d45a957e32a48dc054a3e15` |
+| [AU Gen II rev C, 2007-03-06][au0] | 356,930 | 199 | `7b5b420c15b7875c417bf44d588f1d76371afa0fe2376da64d5f127c87ed5b2e` |
+| [AU Gen II rev C, 2008-12-11][au] | 385,738 | 215 | `6d9aac313ed507edfd1b1bf3f673f6e6c45f49177cf61260f0605846af77cfec` |
+| [NZ Gen II rev C, 2008-12-04][nz] | 385,738 | 215 | `6d9aac313ed507edfd1b1bf3f673f6e6c45f49177cf61260f0605846af77cfec` |
+
+The last two **DSP files are byte-identical**, not necessarily the
+router images. This does not establish DSP equality with Xtra. These
+packages were unpacked offline without running the Windows programs:
+the Gen I package includes an embedded ZIP; Gen II packages expose
+InstallShield CAB files through 7-Zip and can then be unpacked with
+unshield (keep `data1.cab`, `data1.hdr`, and `data2.cab` together).
+
+The generic Gen I SquashFS starts at `0x81000`; each Gen II image
+starts at `0x91000`. All use little-endian SquashFS 1.0 with raw LZMA
+streams: each compressed block begins with its four-byte decoded size
+followed by the five-byte LZMA properties. The member extractor does
+not mount the image or write any other members.
+
+```sh
+python3 -m tools.ar7.squashfs_v1 /path/to/DLinkNZ_DSL-502T_singleimage_kernel_fs_V3.00B02.NZ.20060710 \
+  --output /tmp/nz-v3-dsp.bin
+python3 -m unittest -v tools.ar7.test_squashfs_v1
+```
+
+The optional `AR7_SQFS_FIXTURES` environment variable enables the test
+against local unpacked router images. See the test for expected paths.
+No firmware is bundled.
+
+[xtra]: https://files.dlink.com.au/DSL-502T_TX/REV_A/Firmware/
+[early]: https://www.geekzone.co.nz/forums.asp?forumid=64&topicid=18034
+[later]: https://www.geekzone.co.nz/forums.asp?forumid=39&topicid=21336
+[revc]: https://www.geekzone.co.nz/forums.asp?forumid=39&topicid=24286
+[old]: http://telecom.custhelp.com/cgi-bin/telecom.cfg/php/enduser/std_adp.php?p_faqid=1361
+[thread]: https://www.gpforums.co.nz/big-time-ping-today-t363227-s50.html
+[nz1]: https://files.dlink.com.au/DSL-502T_NZ/REV_A/Firmware/Firmware_3.00B02.NZ.20060710_EXE/DSL-502T_V3.00B02.NZ.20060710.exe
+[au0]: https://files.dlink.com.au/DSL-502T-GenII/REV_C/Firmware/Firmware_V3.02B01T01.AU.20070306_EXE/DSL-502T_GenII_V3.02B01T01.AU.20070306.exe
+[au]: https://files.dlink.com.au/DSL-502T-GenII/REV_C/Firmware/Firmware_V3.02B01T01.AU.20081211_EXE/Firmware_V3.02B01T01.AU.20081211_EXE.zip
+[nz]: https://files.dlink.com.au/DSL-502T-GenII_NZ/REV_C/Firmware/Firmware_V3.02B01T01.NZ.20081204_EXE/Firmware_V3.02B01T01.NZ.20081204_EXE.zip

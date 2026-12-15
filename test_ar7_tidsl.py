@@ -3,6 +3,7 @@ from pathlib import Path
 import struct
 import unittest
 
+from tools.ar7.activation import overlay_requests, run
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.reset import CPU
 from tools.ar7.tidsl import parse
@@ -133,6 +134,37 @@ class ResetTests(unittest.TestCase):
                     startup.step()
                 self.assertEqual(tuple(startup.guest_byte(box.control + i) for i in (0, 4, 8, 12)),
                                  (1, 0, 0, 0))
+
+
+    @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
+    def test_int4_board_snapshot_services_activation_and_requests_real_overlay(self):
+        image = parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes())
+        cpu, positions, replies, stop = run(image, quiet=True)
+        self.assertEqual(positions, (1, 1, 0, 3))
+        self.assertEqual(replies, (bytes(4), b"\x0c\x01\0\0", b"\x13\0\0\0"))
+        self.assertEqual(cpu.guest_byte(0x80007ffc), 1)
+        [(pc, source, destination, control, section)] = overlay_requests(cpu)
+        self.assertEqual((pc, source, destination, control), (0x18948, 0x14FE8000, 0x1B000, 0x80205000))
+        self.assertEqual((section.page, section.size), (1, 0x4820))
+        from hashlib import sha256
+        self.assertEqual(sha256(image.payload(section)).hexdigest(),
+                         "181e3b9cf0416dba8e3a0bfef8707aac2aeb8cecef58fae40f254e2b7947ecc3")
+        self.assertEqual(cpu.pc, 0x10840)
+        self.assertIn("038c03a2", stop)
+
+        missing, positions, replies, stop = run(image)
+        self.assertEqual((missing.pc, positions, replies), (0xFC28, (1, 0, 0, 0), ()))
+        self.assertIn("02010400", stop)
+        control_cpu, positions, replies, _ = run(image, quiet=True, queued=False)
+        self.assertEqual(positions, (0, 0, 0, 2))
+        self.assertNotIn(b"\x0c\x01\0\0", replies)
+        self.assertEqual(overlay_requests(control_cpu), [])
+        for line in (5, 6):
+            with self.subTest(line=line):
+                other, positions, replies, _ = run(image, irq=line)
+                self.assertEqual((other.pc, other.irq_returns, other.csr & 1), (0xF9B8, 1, 1))
+                self.assertIsNone(other.irp)
+                self.assertEqual((positions, replies), ((1, 0, 0, 0), ()))
 
 
 if __name__ == "__main__":

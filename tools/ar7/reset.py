@@ -15,7 +15,7 @@ MASK = 0xffffffff
 # Observed in the AU V1 guest's startup. These addresses may be *logged*,
 # not read back or given side effects. 0x02000600 is ADSLSS_PRCR in the HAL.
 STARTUP_MMIO = {
-    0x02000600, 0x02000300, 0x02000540, 0x02000544, 0x02000548, 0x02000200, 0x02000204, 0x02000208,
+    0x02000600, 0x020007a0, 0x020007a4, 0x02000300, 0x02000304, 0x02000500, 0x02000504, 0x02000508, 0x02000540, 0x02000544, 0x02000548, 0x02000200, 0x02000204, 0x02000208,
     0x02090010, 0x02090014, 0x02090040, 0x02090240, 0x02090140, 0x02090340,
     0x02020008, 0x0202000c, 0x02020010, 0x02020024,
     0x02020808, 0x02020810, 0x02020814, 0x02020824,
@@ -27,11 +27,11 @@ def signed(value, bits):
 
 
 class CPU:
-    def __init__(self, image: Image, trace_mmio=False, probe_0300=None, probe_308c=None):
+    def __init__(self, image: Image, trace_mmio=False, probe_0300=None, probe_308c=None, irq_status=None, sparse_ram=None):
         self.image = image
         self.reg = [[None] * 16 for _ in range(2)]
         self.pc = self.cycles = 0
-        self.branch = None
+        self.branch = []
         self.loads = []
         self.amr = 0
         self.ram = {}
@@ -42,6 +42,12 @@ class CPU:
         self.csr = 0  # Model GIE/PGIE only, not the revision/status fields.
         self.ier = 0
         self.isr = 0
+        self.irp = None
+        self.irq_return_pending = False
+        self.irq_returns = 0
+        self.active_irq = None
+        self.irq_status = dict(irq_status or {})
+        self.sparse_ram = dict(sparse_ram or {})
         self.probe_0300 = probe_0300
         self.probe_308c = probe_308c
         self.probe_reads = []
@@ -53,7 +59,28 @@ class CPU:
         return self.reg[bank][index]
 
     def guest_byte(self, addr: int):
-        return self.ram_bytes[addr] if addr in self.ram_bytes else self.image.read_resident(addr, 1)[0]
+        if addr in self.ram_bytes:
+            return self.ram_bytes[addr]
+        try:
+            return self.image.read_resident(addr, 1)[0]
+        except ValueError:
+            if addr in self.sparse_ram:
+                return self.sparse_ram[addr]
+            raise
+
+    def accept_probe_irq(self, number):
+        """Present a synthetic core pin event at an idle instruction boundary."""
+        if not 4 <= number <= 15:
+            raise ValueError("only maskable INT4..INT15 can be presented")
+        if self.branch or self.loads or self.irp is not None:
+            raise ValueError("IRQ needs a clean, non-nested instruction boundary")
+        if not self.csr & 1 or not self.ier & (1 << number):
+            raise ValueError(f"INT{number} masked")
+        self.irp = self.pc
+        self.active_irq = number
+        self.csr = (self.csr & ~3) | 2
+        self.pc = number * 32  # AU image uses the table at zero
+        return self.pc
 
     def queue_activation(self, mailbox):
         head, tail = (self.guest_byte(mailbox.control + offset) for offset in (0, 4))
@@ -77,13 +104,13 @@ class CPU:
         while point & ~31 == self.pc & ~31:
             encoded, = unpack("<I", self.image.read_resident(point, 4))
             lane = copy(self)
-            lane.pc, lane.branch = point, None
+            lane.pc, lane.branch = point, []
             lane.reg = [bank[:] for bank in self.reg]
             lane.ram, lane.ram_bytes = self.ram.copy(), self.ram_bytes.copy()
             lane.loads, lane.mmio, lane.probe_reads, lane.trace = [], [], [], []
             lane.word(encoded & ~1)
-            if any(getattr(lane, r) != getattr(self, r) for r in ("amr", "icr", "csr", "ier", "isr")):
-                raise ValueError(f"unsupported parallel control write at {point:08x}")
+            if lane.irq_return_pending != self.irq_return_pending:
+                raise ValueError(f"unsupported parallel interrupt return at {point:08x}")
             packet_cycles = max(packet_cycles, lane.cycles - self.cycles)
             lanes.append((point, encoded, lane))
             point += 4
@@ -94,6 +121,7 @@ class CPU:
 
         regs, mem, byte_writes, loads, mmio, probes, trace = {}, {}, {}, [], [], [], []
         branch = None
+        control = {}
 
         def merge(result, changes):
             if result.keys() & changes.keys():
@@ -104,6 +132,8 @@ class CPU:
             changes = {(b, r): v for b, bank in enumerate(lane.reg) for r, v in enumerate(bank)
                        if self.reg[b][r] != v}
             merge(regs, changes)
+            merge(control, {r: getattr(lane, r) for r in ("amr", "icr", "csr", "ier", "isr", "irp")
+                            if getattr(lane, r) != getattr(self, r)})
             merge(mem, {a: v for a, v in lane.ram.items() if a not in self.ram or self.ram[a] != v})
             merge(byte_writes, {a: v for a, v in lane.ram_bytes.items()
                                if a not in self.ram_bytes or self.ram_bytes[a] != v})
@@ -112,12 +142,14 @@ class CPU:
             probes += lane.probe_reads
             trace.append((pc, encoded, lane.trace[0][2]))
             if lane.branch:
-                if branch is not None or self.branch is not None:
+                if branch is not None:
                     raise ValueError("overlapping branches")
-                branch = lane.branch[0]
+                branch = lane.branch[0][0]
 
         for (bank, reg), value in regs.items():
             self.reg[bank][reg] = value
+        for name, value in control.items():
+            setattr(self, name, value)
         self.ram.update(mem)
         self.ram_bytes.update(byte_writes)
         self.loads.extend(loads)
@@ -147,6 +179,15 @@ class CPU:
             high = bool(w & 0x40)
             update = ((self.read(side, dst) & 0xffff) | (imm << 16)) if high else signed(imm, 16)
             name = "MVKH" if high else "MVK"
+        elif w == 0x001800e2:  # B IRP
+            if self.irp is None or self.branch:
+                raise ValueError("B IRP without a pending interrupt return")
+            target = self.irp
+            self.irq_return_pending = True
+            name = f"B IRP {target:08x}"
+        elif w & 0x7c == 0x50:
+            update = self.read(side, dst) + signed((w >> 7) & 0xffff, 16)
+            name = "ADDK"
         elif w & 0x0f83effe == 0x362:
             target = self.read(side ^ ((w >> 12) & 1), src2)
             name = f"B {target:08x}"
@@ -168,6 +209,9 @@ class CPU:
         elif w & 0xffc == 0x78:
             update = self.read(side, src1) + self.read(side ^ ((w >> 12) & 1), src2)
             name = "ADD"
+        elif w & 0xffc in (0x5a0, 0xd8):
+            update = signed(src1, 5) - self.read(side ^ ((w >> 12) & 1), src2)
+            name = "SUB"
         elif w & 0xffc == 0x5e0 and src1 == src2 and not w & 0x1000:
             update = 0
             name = "SUB"
@@ -181,8 +225,9 @@ class CPU:
         elif w & 0xffc == 0x09f8:
             update = int(self.read(side, src1) > self.read(side ^ ((w >> 12) & 1), src2))
             name = "CMPGTU"
-        elif w & 0xffc == 0x0bd8:
-            update = int(src1 < self.read(side ^ ((w >> 12) & 1), src2))
+        elif w & 0xffc in (0x0bd8, 0x0bf8):
+            lhs = src1 if w & 0xffc == 0x0bd8 else self.read(side, src1)
+            update = int(lhs < self.read(side ^ ((w >> 12) & 1), src2))
             name = "CMPLTU"
         elif w & 0xffc == 0x0f8 and src1 == src2 and not w & 0x1000:
             update = 0
@@ -193,13 +238,22 @@ class CPU:
             lhs, rhs = signed(src1, 5), signed(rhs, 32)
             update = int(lhs == rhs if op == 0x0a58 else lhs < rhs if op == 0x0ad8 else lhs > rhs)
             name = {0x0a58: "CMPEQ", 0x0ad8: "CMPLT", 0x08d8: "CMPGT"}[op]
-        elif w & 0xffc in (0x0058, 0x0f58):
+        elif w & 0xffc in (0x0058, 0x0f58, 0x0f78):
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
-            # ADD .L and AND .L with signed five-bit immediate.
-            update = rhs + signed(src1, 5) if w & 0xffc == 0x58 else rhs & signed(src1, 5)
+            lhs = self.read(side, src1) if w & 0xffc == 0xf78 else signed(src1, 5)
+            update = rhs + lhs if w & 0xffc == 0x58 else rhs & lhs
             name = "ADD" if w & 0xffc == 0x58 else "AND"
-        elif w & 0x7c == 0x40 and (w >> 7) & 63 == 0x3a:
-            update = self.read(side, src2) + 4 * src1
+        elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x30, 0x32):
+            idx = src1 if (w >> 7) & 63 == 0x32 else self.read(side, src1)
+            update = self.read(side, src2) + idx
+            name = "ADDAB"
+        elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x34, 0x36):
+            idx = src1 if (w >> 7) & 63 == 0x36 else self.read(side, src1)
+            update = self.read(side, src2) + 2 * idx
+            name = "ADDAH"
+        elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x38, 0x3a):
+            idx = src1 if (w >> 7) & 63 == 0x3a else self.read(side, src1)
+            update = self.read(side, src2) + 4 * idx
             name = "ADDAW"
         elif w & 0x7c == 0x40 and (w >> 7) & 63 == 0x31 and src1 == src2:
             update = 0
@@ -208,10 +262,24 @@ class CPU:
             lhs = signed(src1, 5) if w & 0xffc == 0x1a0 else self.read(side, src1)
             update = self.read(side ^ ((w >> 12) & 1), src2) + lhs
             name = "ADD"
-        elif w & 0xfc == 0x08 and (w >> 6) & 3 == 0:  # EXTU immediate
+        elif w & 0xffc in (0x0c00, 0x0480, 0x0f80):
+            rhs = self.read(side ^ ((w >> 12) & 1), src2) & 0xffff
+            if w & 0xffc == 0x0c00:
+                product = signed(src1, 5) * signed(rhs, 16)
+                name = "MPY"
+            elif w & 0xffc == 0x0480:
+                product = signed(self.read(side, src1) >> 16, 16) * signed(rhs, 16)
+                name = "MPYHL"
+            else:
+                product = (self.read(side, src1) & 0xffff) * rhs
+                name = "MPYU"
+            self.loads.append((self.cycles + 2, side, dst, product & MASK))
+        elif w & 0xfc in (0x08, 0x48):  # EXTU/EXT immediate
             left, right = (w >> 13) & 31, (w >> 8) & 31
-            update = ((self.read(side, src2) << left) & MASK) >> right
-            name = "EXTU"
+            shifted = (self.read(side, src2) << left) & MASK
+            unsigned = w & 0xfc == 0x08
+            update = (shifted if unsigned else signed(shifted, 32)) >> right
+            name = "EXTU" if unsigned else "EXT"
         elif w & 0xffc == 0x9a0:
             update = self.read(side ^ ((w >> 12) & 1), src2) >> src1
             name = "SHRU"
@@ -219,8 +287,9 @@ class CPU:
             shift = self.read(side, src1) & 63 if w & 0xffc == 0xde0 else src1
             update = signed(self.read(side ^ ((w >> 12) & 1), src2), 32) >> shift
             name = "SHR"
-        elif w & 0xffc == 0xca0:
-            update = self.read(side ^ ((w >> 12) & 1), src2) << src1
+        elif w & 0xffc in (0xca0, 0xce0):
+            shift = self.read(side, src1) & 63 if w & 0xffc == 0xce0 else src1
+            update = self.read(side ^ ((w >> 12) & 1), src2) << shift
             name = "SHL"
         elif w & 0xffc in (0x6a0, 0x6e0):
             lhs = signed(src1, 5) if w & 0xffc == 0x6a0 else self.read(side, src1)
@@ -243,17 +312,23 @@ class CPU:
             else:
                 update = rhs ^ signed(src1, 5)
                 name = "XOR"
-        elif w & 0x003ffffe == 0x000403e2:  # MVC CSR,Bn
-            update = self.csr
-            name = "MVC CSR"
-        elif w & 0x0003effe == 0x3a2 and dst in (0, 1, 2, 3, 4):
-            field = ("amr", "csr", "isr", "icr", "ier")[dst]
+        elif w & 0x003ffffe in (0x000403e2, 0x001803e2):
+            if w & 0x003ffffe == 0x001803e2:
+                if self.irp is None:
+                    raise ValueError("IRP not known")
+                update = self.irp
+                name = "MVC IRP"
+            else:
+                update = self.csr
+                name = "MVC CSR"
+        elif w & 0x0003effe == 0x3a2 and dst in (0, 1, 2, 3, 4, 6):
+            field = ("amr", "csr", "isr", "icr", "ier", None, "irp")[dst]
             value = self.read(1 ^ ((w >> 12) & 1), src2)
             if field == "csr":
                 value &= 3
             setattr(self, field, value)
             name = f"MVC {field.upper()}"
-        elif w & 0x17c in (0x04, 0x14, 0x34, 0x44, 0x64, 0x54, 0x74) or w & 0x7c in (0x6c, 0x7c):
+        elif w & 0x17c in (0x04, 0x14, 0x34, 0x44, 0x64, 0x54, 0x74) or w & 0x7c in (0x0c, 0x1c, 0x3c, 0x4c, 0x5c, 0x6c, 0x7c):
             long = w & 0x0c == 0x0c
             op = (w & 0x7c) & ~8 if long else w & 0x17c
             size = {0x04: 2, 0x14: 1, 0x34: 1, 0x44: 2, 0x54: 2, 0x64: 4, 0x74: 4}[op]
@@ -266,7 +341,7 @@ class CPU:
             mode = 1 if long else (w >> 9) & 15
             if dst >= 16 or (self.amr != 0 and src2 in (4, 5, 6, 7)):
                 raise ValueError("addressing mode not modeled")
-            if mode not in ((0, 1, 5, 10, 11) if store else (0, 1, 5, 9, 11)):
+            if mode not in ((0, 1, 5, 10, 11) if store else (0, 1, 5, 9, 10, 11)):
                 raise ValueError(f"memory mode {mode} not modeled")
             offset = self.read(base_bank, src1) if mode == 5 else src1
             addr = (base + (size * offset * (1 if mode in (1, 5, 9) else -1) if mode not in (10, 11) else 0)) & MASK
@@ -316,14 +391,20 @@ class CPU:
                     value = prior & 255
                     self.probe_reads.append((pc, addr, value))
                     name = f"CONFIG {name}"
+                elif self.active_irq == 4 and addr in self.irq_status:
+                    value = self.irq_status[addr]
+                    if value >= 1 << (size * 8):
+                        raise ValueError(f"IRQ snapshot value exceeds register width at {addr:08x}")
+                    self.probe_reads.append((pc, addr, value))
+                    name = f"IRQ PROBE {name}"
                 elif addr >> 24 not in (0, 0x80):
                     raise ValueError(f"unmodeled read {addr:08x} ({size} bytes)")
                 else:
                     raw = [self.guest_byte(a) for a in range(addr, addr + size)]
                     value = None if None in raw else int.from_bytes(bytes(raw), "little", signed=op == 0x44) & MASK
                 self.loads.append((self.cycles + 5, side, dst, value))
-                if mode in (9, 11):
-                    self.reg[base_bank][src2] = addr if mode == 9 else (addr + size * src1) & MASK
+                if mode in (9, 10, 11):
+                    self.reg[base_bank][src2] = addr if mode == 9 else (addr + (size * src1 if mode == 11 else -size * src1)) & MASK
             name += f" [{addr:08x}]=" + ("unknown" if value is None else f"{value:08x}")
         else:
             raise ValueError(f"unsupported instruction: {w:08x}")
@@ -336,17 +417,21 @@ class CPU:
         self.advance(pc + 4, cycles, target)
 
     def advance(self, new_pc, cycles, target):
-        if self.branch:
-            destination, remaining = self.branch
-            if target is not None or cycles > remaining:
-                raise ValueError("unsupported instruction in branch delay")
-            if cycles == remaining:
-                new_pc = destination
-                self.branch = None
-            else:
-                self.branch = (destination, remaining - cycles)
+        due = [item for item in self.branch if item[1] <= cycles]
+        if len(due) > 1 or due and due[0][1] != cycles:
+            raise ValueError("branch becomes due inside a multi-cycle execute packet")
+        self.branch = [(dest, remaining - cycles) for dest, remaining in self.branch
+                       if remaining > cycles]
+        if due:
+            new_pc = due[0][0]
+            if self.irq_return_pending:
+                self.csr = (self.csr & ~1) | ((self.csr >> 1) & 1)
+                self.irp = None
+                self.active_irq = None
+                self.irq_return_pending = False
+                self.irq_returns += 1
         if target is not None:
-            self.branch = (target, 5)
+            self.branch.append((target, 5))
         self.pc = new_pc
         self.cycles += cycles
         pending = []
@@ -369,25 +454,43 @@ def main():
                    help="hypothetical initial config word at 0x0203008c; read back guest writes to 0x02030088/8c")
     p.add_argument("--host-actreq", action="store_true",
                    help="queue the original host activation command once at the AU foreground loop; no injected interrupt")
+    p.add_argument("--probe-irq", type=int, choices=(4, 5, 6),
+                   help="deliver one synthetic core pin event at the first foreground loop")
+    p.add_argument("--probe-irq-status", action="append", default=[], metavar="ADDRESS=VALUE",
+                   help="hypothetical INT4 register read, not supplied to the foreground")
     args = p.parse_args()
+    try:
+        statuses = dict(tuple(int(x, 0) for x in item.split("=")) for item in args.probe_irq_status)
+        if any(not 0x02000000 <= a < 0x020a0000 or a & 3 or not 0 <= v <= MASK
+               for a, v in statuses.items()):
+            raise ValueError("register must be aligned MMIO and value fit a word")
+        if statuses and (args.probe_irq != 4 or not args.trace_mmio):
+            raise ValueError("IRQ status probes require --trace-mmio and --probe-irq 4")
+    except ValueError as exc:
+        p.error(str(exc))
     for value in (args.probe_0300, args.probe_308c):
         if value is not None and (not args.trace_mmio or not 0 <= value <= MASK):
             p.error("MMIO probes need --trace-mmio and a 32-bit value")
     cpu = CPU(parse(args.image.read_bytes()), trace_mmio=args.trace_mmio,
-              probe_0300=args.probe_0300, probe_308c=args.probe_308c)
+              probe_0300=args.probe_0300, probe_308c=args.probe_308c, irq_status=statuses)
     mailbox = inspect(cpu.image) if args.host_actreq else None
     queued = False
+    irq_vector = None
     stop = "step budget"
     try:
         for _ in range(args.steps):
             if mailbox and not queued and cpu.pc == 0xf9b8 and cpu.csr & 1:
                 cpu.queue_activation(mailbox)
                 queued = True
+            if args.probe_irq is not None and irq_vector is None and cpu.pc == 0xf9b8:
+                irq_vector = cpu.accept_probe_irq(args.probe_irq)
             cpu.step()
     except ValueError as exc:
         stop = str(exc)
     for pc, word, name in cpu.trace:
         print(f"{pc:08x} {word:08x} {name}")
+    if irq_vector is not None:
+        print(f"IRQ INT{args.probe_irq} vector={irq_vector:08x} returns={cpu.irq_returns}")
     if mailbox:
         indices = tuple(cpu.guest_byte(mailbox.control + offset) for offset in (0, 4, 8, 12))
         print(f"MAILBOX control={mailbox.control:08x} queued={queued} indices={indices} IER={cpu.ier:08x}")
