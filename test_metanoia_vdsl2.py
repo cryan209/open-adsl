@@ -247,6 +247,31 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(native.peek(ot, "X", 0x3287), [128])
             self.assertEqual(native.peek(ot, "X", 0x183c, 4), [0xe200, 0xe200, 0xe200, 0xd200])
 
+    def test_award_ot_allocates_upstream_bits(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        # The bench supplies the SNR estimate and framing (L). The OT guest
+        # allocator spreads L over the tones; training checks that the RT
+        # parsed the same table from O-PMD, and SHOWTIME carries Ethernet
+        # over the upstream sample model using it.
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32,
+                                    ptm_only=True, guest_loading=True)
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            table = native.peek(ot, "X", 0x183c, 128)
+            rt[1].sendall(b"TXMAP\n")
+            label, *words = rt[2]().split()
+            self.assertEqual(label, "TXMAP")
+            self.assertEqual([int(w, 16) for w in words[:128]], table)
+            bits = [w >> 12 for w in table]
+            self.assertEqual(sum(bits), 1724)
+            # Not the bench's own loading, which put 13 or 14 bits on every tone.
+            self.assertEqual(sorted(set(bits)), [0, 5, 11, 14, 15])
+            self.assertEqual(bits.count(0), 11)
+            # The allocator's counts now exist for the Sync detector builder.
+            self.assertEqual(native.peek(ot, "X", 0x7f50), [128])
+            self.assertEqual(native.peek(ot, "X", 0x351c), [sum(1 for b in bits if b)])
+
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()
         central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)

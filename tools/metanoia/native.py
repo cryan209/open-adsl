@@ -360,7 +360,8 @@ def measure(line, wire, code, margin):
     return received, min(usable), max(usable), snr
 
 
-def discover(o, r, *, showtime=False, clock_symbols=4000, ptm_only=False, mode="rtl"):
+def discover(o, r, *, showtime=False, clock_symbols=4000, ptm_only=False, mode="rtl",
+             guest_loading=False):
     p = phy.g993_2("17a", "998ADE17", us0=False)
     loop = g9961.Loop("500 m", [("section", 26, 500)])
     down = v.StreamLine("down", loop, 0, -140, 19, p)
@@ -407,12 +408,16 @@ def discover(o, r, *, showtime=False, clock_symbols=4000, ptm_only=False, mode="
     if showtime:
         return train(o, r, down, up, (wire, reply, request, response),
                      tuple(range(low_down, high_down+1)), tuple(range(low_up, high_up+1)),
-                     pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode)
+                     pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode, guest_loading)
     return wire, reply, request, response
 
 
-def loading(endpoint, line, snr, tones, direction, pilots=()):
-    """Emulate the channel estimator and loading accelerator's result RAM."""
+def loading(endpoint, line, snr, tones, direction, pilots=(), *, tables=True):
+    """Emulate the channel estimator and loading accelerator's result RAM.
+
+    With tables=False only the framing RAM is written; the guest allocator
+    then distributes L (X:3490) over the tones itself.
+    """
     choice = v.choose(snr, tones, line.profile, 9, False, 1, direction, pilots)
     path = choice.path
     if path is None:
@@ -421,11 +426,52 @@ def loading(endpoint, line, snr, tones, direction, pilots=()):
               path.l, path.r, path.block, path.d)
     for offset, value in zip((30, 31, 22, 23, 58, 24, 47, 27, 32, 33), fields):
         write(endpoint, 0x3461 + offset, value)
+    if not tables:
+        return choice, fields, None
     gains = [b << 12 | g for b, g in v.msg.tables(choice.table, tones)]
     order = [a | b << 12 for a, b in zip(choice.order[::2], choice.order[1::2])]
     write(endpoint, 0x183c if direction == "up" else 0x2000, *gains)
     write(endpoint, 0x283d if direction == "up" else 0x2900, *order)
     return choice, fields, gains + order
+
+
+def estimate(endpoint, snr, tones):
+    """Emulate the Award OT channel estimator's result RAM for the guest allocator.
+
+    P:25fd reads one SNR word per receive tone from Y:100 and compares it with
+    the bit thresholds at X:3ce6, which rise by 0x10000 per bit (3.01 dB) at
+    high bit counts. So the word is taken to be log2 of the power ratio with
+    16 fractional bits. Also supply the upstream receive band plan at X:7f42
+    that sizes the allocator's loops.
+    """
+    write(endpoint, 0x7f42, tones[0], tones[-1])
+    write(endpoint, 0x7f4c, len(tones))
+    write(endpoint, 0x7f50, len(tones), 1)
+    words = [min(0x7fffff, max(0, round(snr[k] / (10 * math.log10(2)) * 65536))) for k in tones]
+    endpoint.image += ''.join(f'{0x800100+i:x} {w:x}\n' for i, w in enumerate(words))
+
+
+def guest_loading(output, line, tones, host):
+    """The bit table, gains and order the Award OT allocator wrote for host framing."""
+    words = [int(x, 16) for x in field(output, "LOADED")]
+    count, total, rows = words[0], words[1], words[2:]
+    if len(rows) != len(tones) + (len(tones)+1)//2:
+        raise ValueError("guest allocator table has the wrong size")
+    gains, order_words = rows[:len(tones)], rows[len(tones):]
+    pairs = tuple((w >> 12, w & 4095) for w in gains)
+    # X:428b counts loaded tones. X:428c is the running total before the
+    # allocator's final trim, so only the table itself is checked against L.
+    if sum(1 for b, _ in pairs if b) != count:
+        raise ValueError("guest allocator tone count disagrees with its table")
+    choice, fields, _ = host
+    if sum(b for b, _ in pairs) != choice.path.l:
+        raise ValueError(f"guest loaded {sum(b for b, _ in pairs)} bits for L = {choice.path.l}")
+    table = v.table_from(v.msg.OPmd(bits_gains=pairs), tones, line.profile)
+    order = tuple(k for w in order_words for k in (w & 4095, w >> 12))
+    if sorted(order) != list(tones):
+        raise ValueError("guest tone order is not a permutation of the receive tones")
+    guest = v.Choice(table, order, False, choice.path, 0.0, (), choice.margin)
+    return guest, fields, gains + order_words
 
 
 def synchronize(line, decisions, tones):
@@ -636,7 +682,8 @@ def state(output, peer):
     return tick, symbol
 
 
-def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode):
+def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols, ptm_only, mode,
+          guest=False):
     for peer in (o, r):
         # The external loading model supplies a single contiguous profiled
         # band in each direction. Supply both tone-index maps as well as B&G
@@ -660,8 +707,15 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
     write(r, 0x308a, 2, level << 12 | us[0], level << 12 | us[-1])
     write(r, 0x30ab, 1, us[-1] << 12 | us[0])
     write(r, 0x31a8, 1, pilot)
-    loads = (loading(r, down, ds_snr, ds, "down", (pilot,)),
-             loading(o, up, us_snr, us, "up"))
+    if guest:
+        # The bench still chooses upstream framing (L); the Award OT spreads
+        # those bits over the tones itself from the estimate.
+        estimate(o, us_snr, us)
+        host = loading(o, up, us_snr, us, "up", tables=False)
+        loads = [loading(r, down, ds_snr, ds, "down", (pilot,)), None]
+    else:
+        loads = [loading(r, down, ds_snr, ds, "down", (pilot,)),
+                 loading(o, up, us_snr, us, "up")]
     signature, reply, request, response = initial
     history = [[reply.hex(), response.hex()], [signature.hex(), request.hex()]]
     peers = (o, r)
@@ -672,6 +726,8 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
 
     def send(side, label, code, index):
         out = run(side)
+        if guest and label == "OPMS":
+            loads[1] = guest_loading(out, up, us, host)
         wire = bytes.fromhex(field(out, label)[1])
         other = 1 - side
         received = transfer(lines[side], wire, code, index=index, tones=(ds, us)[side])

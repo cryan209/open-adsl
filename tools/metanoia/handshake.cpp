@@ -678,9 +678,36 @@ int main(int argc, char** argv) {
                     return mem.get(MemArea_Y,0x1907)==index &&
                            mem.get(MemArea_Y,0x1908)==0x11 && mem.get(MemArea_Y,0x1909)==code;
                 };
+                // Award OT receive allocation (P:25fd). The MEDLEY job at
+                // P:53ca posts it once the channel estimate is complete; the
+                // replay skips that job, so service the task before O-PMS when
+                // the bench has supplied the estimator's SNR at Y:100 and the
+                // upstream receive band plan at X:7f42.
+                auto allocate = [&]() {
+                    constexpr unsigned scratch = 0x1ff00;
+                    if (program.count(scratch) || program.count(scratch+1)) return false;
+                    mem.set(MemArea_P,scratch,0x0bf080);
+                    mem.set(MemArea_P,scratch+1,0x25fd);
+                    program.insert(scratch);
+                    program.insert(scratch+1);
+                    program.insert(scratch+2);
+                    const bool done = runTo(scratch,scratch+2);
+                    for (unsigned k=0;k<3;++k) program.erase(scratch+k);
+                    if (!done) return false;
+                    const unsigned count = mem.get(MemArea_X,0x3287);
+                    if (mem.get(MemArea_X,0x183a)!=0x183c || !count || count>284 ||
+                        mem.get(MemArea_X,0x7f50)!=count) return false;
+                    printf("LOADED %x %x",mem.get(MemArea_X,0x428b),mem.get(MemArea_X,0x428c));
+                    for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,0x183c+k));
+                    for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,0x283d+k));
+                    puts("");
+                    return true;
+                };
+                const bool guestLoading = !remote && !xenos && mem.get(MemArea_X,0x7f50);
                 size_t next = 1;
                 for (unsigned i=0; i<sizeof(award)/sizeof(Job); ++i) {
                     const auto& job = jobs[i];
+                    if (guestLoading && i==5 && !allocate()) return 53;
                     if ((remote && i==2) || (!remote && i==3)) {
                         if (inputs.size()==next) return 0;
                         if (int error=receive(inputs[next++])) return error;

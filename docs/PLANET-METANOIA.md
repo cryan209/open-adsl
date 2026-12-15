@@ -715,19 +715,56 @@ What the Award OT image does, from static reading (addresses hexadecimal):
   P:7964 maps the tones through line memory at 0x120000 or 0x120c00
   (Y:a bit 8) using the RX job at P:349c, and P:7993 commits.
 
-In the replayed state none of these inputs exist. The OT never ran its
-receive allocator at P:2859. That routine writes Y:d00, the tone map
-source at Y:100 (uploaded by the job at P:33fe), and X:428b, which becomes
-X:351c. Its loops are sized by X:7f50, which is zero in the OT, so calling it
-does nothing. The host supplied X:183c instead. Line memory holds only the
+In the default replay none of these inputs exist. The OT never ran its
+receive allocator (P:25fd, which calls P:2859). The host supplied X:183c
+instead, and X:7f50 and X:351c stay zero. Line memory holds only the
 guest's 0x1081xx register writes from training. The tone map, FEQ and FFT
-regions are empty.
+regions are empty. The test above pins that default.
 
-The next step is to feed host-measured upstream SNR into the OT's own
-allocator so that the guest writes its receive tables and tone map. Then
-the bench can supply received Sync-symbol FFT samples and the Y:a Sync
-flag. Writing the detector tables from the host would bypass the logic
-under test.
+### Award OT upstream bit allocation
+
+`python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_ot_allocates_upstream_bits`
+runs the OT's own receive allocator during training (`discover(...,
+guest_loading=True)`). The division of work:
+
+- The bench still chooses PMS-TC framing with its usual policy and writes
+  it to the framing RAM at X:3461. The allocator's target rate is
+  X:3520 = X:3490 + X:34e7, and X:3490 is the framing L field (X:3461+2f).
+- The bench emulates the channel estimator's result. It writes the upstream
+  receive band plan at X:7f42 (count X:7f4c, totals X:7f50/7f51) and one
+  SNR word per tone at Y:100. It no longer writes X:183c or the tone order.
+- The runner services the allocation task before the OT builds O-PMS. In
+  the firmware the MEDLEY job at P:53ca posts P:25fd once X:10 bit 4 marks
+  the measurement complete; the replay skips that job. The runner calls P:25fd
+  from a scratch JSR and reports the table, the loaded-tone count X:428b
+  and the order X:283d as `LOADED`.
+- P:26e9 binary-searches the margin X:3512 between F60A00 and 13EC00. Each
+  pass reruns P:2859 until the achieved rate X:3524 matches the target.
+
+With the 500 m fixture the guest loads exactly L = 1,724 bits on 117 of
+128 tones: 107 at 15 bits, 5 at 14, 4 at 11 and one at 5. Its gains are
+not unity (0x80 on unloaded tones, 0x174 to 0x20e on loaded ones, 0x200
+being unity), and its tone order interleaves the band with a stride of 12
+(870, 882, 894 and so on).
+The OT's O-PMD carries this table. The RT parses it, its transmit map
+matches X:183c, and Ethernet crosses the upstream sample model using
+those bits and gains. The bench's own policy would have put 13 or 14 bits on
+every tone.
+
+The SNR word format is inferred, not confirmed. The thresholds at X:3ce6
+(copied to X:3cf7 by P:2614) rise by close to 0x10000 per bit at high
+bit counts, as log2(2^b − 1) does, so the bench writes log2 of the SNR power
+ratio with 16 fractional bits. The guest's result is not consistent with
+a single margin over these words. Eleven tones near 61 dB carry no bits,
+and the final X:3512 is slightly negative (FDEB17). Either a final trim
+pass in P:2859 (the running total X:428c reaches 1,740 before the table
+settles at 1,724) or a scale error in the inferred format could explain
+this. A measured estimator output from real hardware would settle it.
+
+The allocation also sets X:7f50 = 128 and X:351c = 117, two of the Sync
+detector's missing inputs. Y:d00 stays zero in this run. The detector
+also needs the tone map in line memory (the P:3426 and P:33fe uploads),
+received Sync-symbol FFT samples, and the Y:a Sync flag.
 
 ### Native packet transport in SHOWTIME
 
