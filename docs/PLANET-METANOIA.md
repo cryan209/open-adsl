@@ -1118,6 +1118,29 @@ traffic, not the RT's window:
 The runner now accepts `OLR PLAN` between symbols as well as before the
 first one, so a test can post a request at any symbol.
 
+#### PMD test parameters over the EOC
+
+The same run logs the OT's PMD Test Parameter traffic over the first 9,000
+symbols:
+
+- **The sweep:** the OT reads the RT's test parameters with Block Reads
+  (G.993.2 11.2.3.11) in 32-group blocks, 0–31 up to 480–511, then
+  group 512. It sent the first at 283 and the last at 8,690, then a Single
+  Read at 8,815.
+- **Unanswered and repeated reads:** the read at 283 arrived while the RT's
+  own OLR request was open and got no reply, so the OT sent the same range
+  again at 1,039. After the OT answers one of the RT's normal-priority
+  commands (`05 01`, and `43 01`, whose reply carries the vendor ID "META"),
+  it sends its outstanding low-priority read again. Thirteen ranges went
+  out twice, giving 30 reads and 17 Block Read ACKs in all.
+- **No measured values:** every ACK is well formed: the Hlog, QLN and SNR
+  measurement times, each followed by one value per group. Every group
+  except group 0 carries the invalid code, 0x3ff for Hlog and 0xff for QLN
+  and SNR. That includes groups 4–20, which hold the loaded downstream
+  tones 33–160. The RT firmware never measures Hlog, QLN or SNR on the
+  bench, because the bench does channel analysis in Python and gives the RT
+  only an SNR estimate.
+
 The test clocks about 42,700 symbols. Two bench changes bring it from 144 s
 to 41 s:
 
