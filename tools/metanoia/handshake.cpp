@@ -194,6 +194,7 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         }
         return false;
     };
+    link.parkTaskSlot();
     if (getchar()!='!' || getchar()!='\n') return 55;
     puts(status ? "READY RTL" : ptm ? "READY EXTENSION" : "READY BOARD");
     fflush(stdout);
@@ -346,7 +347,11 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         }
 #endif
         mem.set(MemArea_Y,0x3ee9,1);
-        if (!interrupt(rx,rxTick) || mem.get(MemArea_Y,0x3ee9)) return 58;
+        if (!interrupt(rx,rxTick) || mem.get(MemArea_Y,0x3ee9)) {
+            std::fprintf(stderr,"RX service: pc=%x sp=%x y:3ee9=%x\n",cpu.getPC().toWord(),
+                         cpu.regs().sp.var,mem.get(MemArea_Y,0x3ee9));
+            return 58;
+        }
         // The guest RX tail posts its own DMA1 completion callback. Clock
         // that vector rather than calling the EOC parser from the host.
         if (olrClock) {
@@ -779,9 +784,6 @@ int main(int argc, char** argv) {
                     for (unsigned k=0;k<7;++k) program.erase(scratch+k);
                     mem.set(MemArea_P,spin,saved[0]);
                     mem.set(MemArea_P,spin+1,saved[1]);
-                    if (!done || !mem.get(MemArea_X,0x4060))
-                        fprintf(stderr,"detector commit: done=%d X:4060=%x X:406d=%x X:17=%x\n",done,
-                                mem.get(MemArea_X,0x4060),mem.get(MemArea_X,0x406d),mem.get(MemArea_X,0x17));
                     return done && mem.get(MemArea_X,0x4060) &&
                         mem.get(MemArea_X,0x4060)==mem.get(MemArea_X,0x406d) &&
                         !(mem.get(MemArea_X,0x17)&0x800);

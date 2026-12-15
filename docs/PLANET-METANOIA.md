@@ -834,6 +834,37 @@ pattern (X:407b = 5, threshold 5). X:14 bits 16 and 17 are set, and X:14
 bit 18 (the expected polarity) is unchanged. X:4095 stays zero. So the
 OT firmware's own detector accepts the bench's G.993.2 Sync symbol.
 
+### Award OT following an upstream bit swap
+
+`test_award_ot_follows_upstream_bit_swap` combines guest loading with the
+OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
+881 (14 bits).
+
+- The RT commands the flipped Sync frame at 1009 and the bench sends it at
+  the RT's slot, 1025. The RT's transmit table changes at 1035, which is
+  Syncflag + 10. The RT lists its PHY table in tone order (the stride-12
+  interleave), so the bench now matches the table by tone, not by
+  position.
+- At tick 1027 the OT detector finds all five tones on the all-zeros
+  pattern. It sets X:14 bit 19 (Syncflag), flips bit 18 (the expected
+  polarity), sets bit 15 and loads the receive switch countdown X:3a59
+  from X:3a58 (10). At tick 1036 the count expires and P:3836 toggles
+  Y:a bits 6 and 7, the receive bank selects. Allowing for the detector's
+  two-tick pipeline (latch, then detect), the new bank applies from line
+  symbol 1035, the bench's switch symbol.
+- The next Sync, at 1282, keeps the zeros polarity. The OT detects it
+  with no second flag, and X:4095 stays zero.
+- After the switch the OT schedules P:ad03 through P:5b7. P:ad03 rebuilds
+  the receive bit table X:183c from the new loading and commits the
+  detector tables. Two runner gaps got in the way. Boot parks the
+  deferred-task slot X:2e on the idle task (P:6401–6403); in the replayed
+  state X:2e was 0, so P:5b7's check sent the OT to its crash handler
+  P:584, which saves a register dump at X:6d53 and restarts the line.
+  The runner now parks X:2e on the idle task as boot does. It also runs
+  the main loop's dispatch (OT P:6268) for any task the guest promotes
+  into X:2d, not only the RT's OLR task. With both in place, X:183c holds
+  881 at 15 bits and 886 at 14 bits, and the task slots return to idle.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets

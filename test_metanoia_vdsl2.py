@@ -325,6 +325,68 @@ class NativeSelection(unittest.TestCase):
                                           (512, 2, [0, 5], 0x70000), (513, 0, [0, 5], 0x70000)])
             self.assertEqual(native.peek(ot, "X", 0x4095), [0])
 
+    def test_award_ot_follows_upstream_bit_swap(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32,
+                                    ptm_only=True, guest_loading=True)
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        us = range(870, 998)
+        # Move one bit from a 15-bit detector tone to a 14-bit tone.
+        changes = [(886, 0x80, 14), (881, 0x203, 15)]
+        request = olr.request_type1(changes)
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            table = native.peek(ot, "X", 0x183c, 128)
+            self.assertEqual([table[k - 870] for k in (886, 881)], [0xf080, 0xe203])
+            native.enable_olr(ot)
+            native.publish_olr_plan(ot, changes)
+            native.publish_feq(ot, up, us)
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            swap = native.FirmwareTxSwap(rt, request, profile, slot_driven=True)
+            paths = (native.payload(down, ot[0], range(33, 161), None, *ports, slots=ot),
+                     native.payload(up, rt[0], us, None, *reversed(ports), swap=swap,
+                                    slots=rt, fft=ot))
+            seen = {}
+            for n in range(1, 1290):
+                next(clock)
+                for path in paths:
+                    next(path)
+                if n in (1026, 1027, 1035, 1036, 1284):
+                    seen[n] = (native.peek(ot, "Y", 0xa)[0] & 0xc0,
+                               native.peek(ot, "X", 0x407a, 2),
+                               native.peek(ot, "X", 0x14)[0] & 0xf8000,
+                               native.peek(ot, "X", 0x3a59)[0])
+            # The RT answers the OT guest's request with a Syncflag at its
+            # slot (1025) and switches at Syncflag + 10 (1035).
+            self.assertEqual(swap.commands, [(1009, 0), (1266, 0)])
+            self.assertEqual(swap.syncflag, 1025)
+            self.assertEqual((swap.tx_switch, swap.rx_switch), (1035, 1035))
+            # The OT's detector sees all five tones flip to the all-zeros
+            # pattern two ticks later. It flags the Syncflag (X:14 bit 19),
+            # flips its expected polarity (bit 18) and starts its receive
+            # switch countdown (X:3a59). On the tick its count expires,
+            # P:3836 toggles Y:a bits 6 and 7, the receive bank selects;
+            # with the same two-tick pipeline that is line symbol 1035.
+            # The next Sync keeps the zeros polarity: no second flag.
+            self.assertEqual(seen, {
+                1026: (0, [0, 5], 0x70000, 0),
+                1027: (0, [5, 0], 0x98000, 9),
+                1035: (0, [5, 0], 0x98000, 1),
+                1036: (0xc0, [5, 0], 0x90000, 0),
+                1284: (0xc0, [5, 0], 0x10000, 0)})
+            self.assertEqual(native.peek(ot, "X", 0x4095), [0])
+            # The post-switch task P:ad03 rebuilt the OT's receive bit table.
+            table = native.peek(ot, "X", 0x183c, 128)
+            self.assertEqual([table[k - 870] for k in (886, 881)], [0xe080, 0xf203])
+            self.assertEqual(native.peek(ot, "X", 0x2d, 2), [0x643b, 0x643b])
+
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()
         central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)

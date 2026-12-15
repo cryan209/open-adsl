@@ -616,10 +616,12 @@ class FirmwareTxSwap:
                 if "-" in words:
                     raise RuntimeError("guest switched before completing PHY table upload")
                 values = [int(word, 16) for word in words]
-                pairs = [(word >> 20, (word >> 8) & 0xfff) for word in values]
-                if [k for _, k in pairs] != list(tones):
+                # The table lists the tones in tone order, which is the
+                # plain tone sequence only for the bench's own loading.
+                loaded = {(word >> 8) & 0xfff: word >> 20 for word in values}
+                if len(loaded) != len(values) or sorted(loaded) != list(tones):
                     raise RuntimeError("unexpected tones in guest PHY table")
-                gains = [(bits, initial[k-1].gain) for bits, k in pairs]
+                gains = [(loaded[k], initial[k-1].gain) for k in tones]
                 self._tx_table = v.table_from(v.msg.OPmd(bits_gains=gains), tones, self.profile)
                 self._tx_words = words
             table = initial if pending else self._tx_table

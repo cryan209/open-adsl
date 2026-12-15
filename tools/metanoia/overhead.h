@@ -109,7 +109,20 @@ public:
     }
     bool handledOlr() const { return olrDispatched; }
 
+    // Boot (Award OT P:6401-6403) parks the deferred-task slot X:2e on the
+    // idle task, as X:2d is. The runner enters after boot; seed it so that
+    // P:5b7 can schedule SHOWTIME work there.
+    void parkTaskSlot() {
+        if (x(0x2d)==idleTask && !x(0x2e)) set(0x2e,idleTask);
+    }
+
     bool runOlrWork(dsp56k::DSP& cpu, unsigned idle) {
+        if (!olrRunning && x(0x2d)!=idleTask && x(0x2d)!=olrTask) {
+            // A task the guest promoted itself, such as the OT's post-switch
+            // table update P:ad03: run the main loop's dispatch for it.
+            cpu.setPC(dispatch);
+            olrRunning=true;
+        }
         if (!olrRunning) {
             if (x(0x2e)!=olrTask || !(mem.get(dsp56k::MemArea_Y,taskFlag)&2)) return true;
             if (x(0x2d)!=idleTask) return false;
