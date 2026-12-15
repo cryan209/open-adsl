@@ -29,6 +29,7 @@ both trace probes use Unicorn 2.1 with PowerPC and ARM support.
 python -m tools.nokia.sachem "$ROM"
 python -m tools.nokia.sachem "$ROM" --trace
 python -m tools.nokia.sachem "$ROM" --trace --accept-startup-writes
+python -m tools.nokia.sachem "$ROM" --trace --accept-startup-writes --control-initial 0xffffffff --selector 0x7a
 python -m tools.nokia.wrapper "$ROM"   # inspected 2230 R04 wrapper only
 NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_zimg test_nokia_sachem
 ```
@@ -56,8 +57,28 @@ NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_zimg te
   and side effects are still unknown; no read value is supplied. ARM926 is an
   instruction execution surrogate, not an identification of the actual core.
 
-Next: identify register `0x80000018` and how the PPC host selects and starts the
-ARM images. The [archived ITeX Linux package](https://web.archive.org/web/20040801190814id_/http://www.nzdsl.co.nz/software/other/Kernel-2.4.16.tar.gz)
+### Beyond the first register (opt-in)
+
+- Treating `0x80000018` as scratch storage, all three payloads clear bit 5,
+  write `0x20` to `0x80000008`, then read a selector byte at `0x0200001c`.
+  With no selector seed the probe stops at that byte; no ID is assumed.
+- An explicit selector seed takes the normal firmware through Thumb `SVC #0x99`.
+  The harness installs the normal ARM supervisor exception state and enters
+  the guest vector at `0x08`; the firmware itself handles call 1 and returns.
+  Afterwards it additionally clears bits 15 and 14 of the scratch control word.
+- Selector `0x7a` writes a command sequence at `0x900000xx` ending with
+  `0x70` at `0x90000008`, then tests status starting at `0x90000018`.
+  Selector `0x7c` follows the other branch, ending its first setup sequence
+  with `0x03` at `0x90000004`, then checks bit 6 at `0x90000014`.
+  The same split held with all-zero and all-one initial control words. Status
+  is not emulated and the actual selector on a Nokia board is unverified.
+- Serial/analog-front-end setup is a working hypothesis, not an identification:
+  the [Alcatel MTK-20141 brief](https://www.insidegadgets.com/wp-content/uploads/2012/05/mtk20154.pdf)
+  documents separate analog-front-end and DMT devices for a related DynaMiTe
+  design, but does not assign these ARM addresses or identify the Nokia silicon.
+
+Next: identify the selector source and the two register sequences before
+providing any peripheral-completion event, and trace the PPC upload. The [archived ITeX Linux package](https://web.archive.org/web/20040801190814id_/http://www.nzdsl.co.nz/software/other/Kernel-2.4.16.tar.gz)
 contains named SACHEM routines that can help with comparison. No ARM/PPC mailbox,
 line handshake, Showtime, or data link has been demonstrated yet. Firmware
 binaries are not tracked in git.

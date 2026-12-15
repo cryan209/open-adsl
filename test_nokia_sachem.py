@@ -5,7 +5,7 @@ from pathlib import Path
 from struct import pack_into
 import unittest
 
-from tools.nokia.sachem import FIRST_VECTOR, SECOND_VECTOR, STARTUP_WRITES, modem_images, trace_arm
+from tools.nokia.sachem import CONTROL, SELECTOR, FIRST_VECTOR, SECOND_VECTOR, STARTUP_WRITES, modem_images, trace_arm
 from tools.nokia.wrapper import run_wrapper
 from tools.nokia.zimg import unpack_zimg
 
@@ -68,6 +68,25 @@ class SachemTests(unittest.TestCase):
                 self.assertEqual((trace[-1].kind, trace[-1].address, trace[-1].width, trace[-1].value),
                                  ("unmodelled read", 0x80000018, 4, None))
                 self.assertEqual(trace[-1].keep_mask, 0xffffffdf)
+
+    @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
+    def test_selector_and_native_svc_route_all_three_images(self):
+        newer = modem_images(unpack_zimg((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()).payload)
+        older = modem_images(unpack_zimg((Path(ROM_DIR) / "1-Gx1x2210.R09").read_bytes()).payload)[0]
+        for item in (*newer, older):
+            control = trace_arm(item, accept_startup_writes=True, control_initial=0xffffffff)
+            self.assertEqual((control[-1].kind, control[-1].address, control[-1].width),
+                             ("unmapped read", SELECTOR, 1))
+            for seed in (0, 0xffffffff):
+                for selector, frontier in ((0x7a, 0x90000018), (0x7c, 0x90000014)):
+                    with self.subTest(offset=item.file_offset, seed=seed, selector=selector):
+                        trace = trace_arm(item, accept_startup_writes=True,
+                                          control_initial=seed, selector=selector)
+                        self.assertEqual([(r.address, r.value) for r in trace if r.kind == "guest SVC"], [(8, 1)])
+                        self.assertEqual([r.value for r in trace if r.kind == "startup write" and r.address == CONTROL],
+                                         [seed & ~0x20, seed & ~0x8020, seed & ~0xc020])
+                        self.assertEqual((trace[-1].kind, trace[-1].address, trace[-1].value),
+                                         ("unmodelled read", frontier, None))
 
     @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
     def test_native_wrapper_decompression(self):
