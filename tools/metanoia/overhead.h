@@ -10,6 +10,9 @@ class Overhead {
     dsp56k::Memory& mem;
     const unsigned source, flags, length, accepted, packShift, gainBase, toneCount;
     const unsigned olrTask, taskFlag, promote, dispatch, idleTask, coefficientCountdown;
+    // X:13 bit that asks the RT's idle task (P:694d -> P:0f10 -> P:0f82) to
+    // refresh the SNR test parameter from the per-tone words at X:5c00.
+    const unsigned refreshFlag;
     const std::array<unsigned,3> olrWait;
     bool olrRunning = false, olrDispatched = false;
     std::string pending, lastFrame;
@@ -29,6 +32,7 @@ public:
           promote(rt ? 0x8353 : xenos ? 0x7ee1 : 0x7e34), dispatch(rt ? 0x6764 : xenos ? 0x63bb : 0x6268),
           idleTask(rt ? 0x694d : xenos ? 0x6585 : 0x643b),
           coefficientCountdown(rt ? 0x3a54 : xenos ? 0x3a62 : 0x3a57),
+          refreshFlag(rt ? 0x400000 : 0),
           olrWait(rt ? std::array<unsigned,3>{0xb16a,0xb1a0,0xb1d1} : xenos ?
               std::array<unsigned,3>{0xae7b,0xaeb1,0xaee2} : std::array<unsigned,3>{0xadd2,0xae08,0xae39}) {}
 
@@ -120,6 +124,12 @@ public:
         if (!olrRunning && x(0x2d)!=idleTask && x(0x2d)!=olrTask) {
             // A task the guest promoted itself, such as the OT's post-switch
             // table update P:ad03: run the main loop's dispatch for it.
+            cpu.setPC(dispatch);
+            olrRunning=true;
+        }
+        if (!olrRunning && x(0x2d)==idleTask && (x(0x13)&refreshFlag)) {
+            // The main loop dispatches the idle task between symbols. The
+            // runner elides it except while it has a refresh to do.
             cpu.setPC(dispatch);
             olrRunning=true;
         }

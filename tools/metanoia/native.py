@@ -449,6 +449,24 @@ def estimate(endpoint, snr, tones, direction="up"):
     write(endpoint, totals, len(tones), 1)
     words = [min(0x7fffff, max(0, round(snr[k] / (10 * math.log10(2)) * 65536))) for k in tones]
     endpoint.image += ''.join(f'{0x800100+i:x} {w:x}\n' for i, w in enumerate(words))
+    endpoint.estimate = dict(zip(tones, words))
+
+
+def reported_snr(estimate, group, size=2):
+    """The Award RT's SNR byte for one measurement group (G.993.2 11.4.1.1.3,
+    -32 dB + byte/2) from the estimate it was given.
+
+    The estimator's tail (P:7874) keeps each word's integer part and four
+    fractional bits of log2 (word >> 12). P:0f82 averages the power over the
+    group's size consecutive band indices, where a word past the band's last
+    tone is 0 (0 dB), and marks a group whose first tone is outside the band
+    invalid (0xff).
+    """
+    tones = range(group * size, group * size + size)
+    if tones[0] not in estimate:
+        return 0xFF
+    power = sum(2 ** ((estimate[k] >> 12) / 16) if k in estimate else 1 for k in tones) / size
+    return 64 + 2 * 10 * math.log10(power)
 
 
 def guest_loading(output, line, tones):

@@ -747,19 +747,25 @@ guest_loading=True)`). The division of work:
 - P:26e9 binary-searches the margin X:3512 between F60A00 and 13EC00. Each
   pass reruns P:2859 until the achieved rate X:3524 matches the target.
 
-With the 500 m fixture the firmware picks B0 = 112, B1 = 0, T = 2, G = 1,
-F = 10, M = 1, R = 16, I = N = 129 and D = 40, so L = 1,265 bits. The
+With the 500 m fixture the firmware picks B0 = 110, B1 = 0, T = 3, G = 1,
+F = 10, M = 1, R = 16, I = N = 127 and D = 60, so L = 1,904 bits. The
 bench's own policy chose L = 1,724 with D = 1. R comes from the
 negotiation: the record gives the same framing whether or not the host
-writes anything there. The guest loads exactly L bits on 117 of 128
-tones: 99 at 11 bits, 16 at 10, one at 15 (tone 886) and one at 1 bit
-(tone 870). G.993.2 defines the 1-bit constellation (10.3.3.2.2.1): the
-4-QAM points labelled 00 and 11. The bench's mapper now supports it.
-Its gains are not unity (0x80 to 0x21c, 0x200 being unity), and its tone
-order interleaves the band with a stride of 12 (870, 882, 894 and so on).
-The OT's O-PMS and O-PMD carry this framing and table. The RT parses
-them, its transmit map matches X:183c, and Ethernet crosses the upstream
-sample model through the 40-deep interleaver. The SHOWTIME traffic loop
+writes anything there. The estimate is about 76 dB on every tone, so the
+guest loads exactly L bits with 124 tones at the 15-bit maximum and 4 at
+11 (tones 870–873). Its gains are not unity (0x17b to 0x29d, 0x200 being
+unity), and its tone order interleaves the band with a stride of 12 (870,
+882, 894 and so on). The OT's O-PMS and O-PMD carry this framing and
+table. The RT parses them, its transmit map matches X:183c, and Ethernet
+crosses the upstream sample model through the 60-deep interleaver.
+
+Earlier runs allocated from a damaged estimate: the replayed training
+messages overwrite Y:100 after the image loads (see "Award RT reporting
+measured SNR" below). From that input the OT chose L = 1,265 (T = 2,
+N = 129, D = 40), with 99 tones at 11 bits, 16 at 10, one at 15 and one
+at 1 bit (tone 870). G.993.2 defines the 1-bit constellation
+(10.3.3.2.2.1): the 4-QAM points labelled 00 and 11. The bench's mapper
+still supports it. The SHOWTIME traffic loop
 allows (D − 1)(I − 1) octets of interleaver delay per path on top of its
 32-symbol window, so these runs clock 256 symbols.
 
@@ -775,11 +781,14 @@ and the final X:3512 is slightly negative (FDEB17). Either a final trim
 pass in P:2859 (the running total X:428c reaches 1,740 before the table
 settles at 1,724) or a scale error in the inferred format could explain
 this. A measured estimator output from real hardware would settle it.
+The RT's SNR report now supports the format: it turns these words into
+G.993.2 SNR values that agree with the bench's dB figures to within one
+code (see "Award RT reporting measured SNR").
 
-The allocation also sets X:7f50 = 128 and X:351c = 117, two of the Sync
-detector's missing inputs. P:25fd then runs the detector table builder
-P:7891. It stages five tones, threshold 5 and the polarity patterns FFFEAA
-and 155 at X:406d onwards. Nothing commits them to X:4060: the commit
+The allocation also sets X:7f50 = 128 and X:351c (the loaded-tone count),
+two of the Sync detector's missing inputs. P:25fd then runs the detector
+table builder P:7891. It stages five tones, threshold 5 and the polarity
+patterns at X:406d onwards. Nothing commits them to X:4060: the commit
 (P:7964, P:7993) belongs to the SHOWTIME entry at P:7541, which the replay
 skips. Y:d00 stays zero in this run.
 
@@ -816,9 +825,9 @@ and how the runner now models them:
   the detector tables are committed. With X:4060 zero, the detector
   accepts any symbol as a Syncflag.
 - **Detector tables.** Allocation runs the builder P:7891. It picks the
-  five tones with the most bits (positions 1, 2, 5, 8 and 10, which are
-  upstream tones 871, 872, 875, 878 and 886) and computes their expected
-  4-QAM bit pairs.
+  five tones with the most bits, the first ones on ties (positions 4–8,
+  which are upstream tones 874–878), and computes their expected 4-QAM
+  bit pairs.
   X:10 bit 2 is the quadrant scrambler flag. It selects the reset-mode
   scrambler (P:9a8, seed 7FF) for those pairs, the scrambled Sync symbol
   type (X:5/X:6 = 66) and Y:ffffcf bit 12. The replay skips the training
@@ -855,7 +864,7 @@ OT firmware's own detector accepts the bench's G.993.2 Sync symbol.
 
 `test_award_ot_follows_upstream_bit_swap` combines guest loading with the
 OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
-881 (10 bits).
+870 (11 bits).
 
 - The RT commands the flipped Sync frame at 1009 and the bench sends it at
   the RT's slot, 1025. The RT's transmit table changes at 1035, which is
@@ -880,7 +889,7 @@ OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
   The runner now parks X:2e on the idle task as boot does. It also runs
   the main loop's dispatch (OT P:6268) for any task the guest promotes
   into X:2d, not only the RT's OLR task. With both in place, X:183c holds
-  881 at 11 bits and 886 at 14 bits, and the task slots return to idle.
+  870 at 12 bits and 886 at 14 bits, and the task slots return to idle.
 
 ### Award OT symbol service and loss-of-signal monitor
 
@@ -1015,8 +1024,8 @@ sends the request and detects the OT's Syncflag with its own detector.
   block (start X:7f52, count X:7f5a, totals X:7f5e) and SNR words into the RT.
   The runner then calls the RT allocator P:2595 between O-PMS and R-PMS. The
   table goes to X:183a = X:183b = 0x183c + the upstream count (0x18bc). The
-  allocator places 114 tones at 15 bits, 2 at 12, 4 at 11 and leaves eight
-  unloaded, for L = 1778. R-PMS carries the guest's table.
+  allocator places 124 tones at 15 bits and 4 at 11 (tones 33–36), for
+  L = 1,904. R-PMS carries the guest's table.
 - Before R-PMS, the runner also runs the RT's detector builder: thresholds
   P:7ec2, mapping P:7e8a (the job P:34f1, waited on at P:7ea0) and commit
   P:7eb9. The RT's tables sit one word above the OT's:
@@ -1026,7 +1035,7 @@ sends the request and detects the OT's Syncflag with its own detector.
   | Count | X:4061 |
   | Threshold | X:4062 |
   | Patterns | X:4063/4064 |
-  | Positions | X:4069 (tones 47–51, positions 14–18) |
+  | Positions | X:4069 (tones 37–41, positions 4–8) |
   | Results | X:407b/407c |
   | Unexpected-flip counter | X:4096 |
 
@@ -1039,7 +1048,7 @@ sends the request and detects the OT's Syncflag with its own detector.
 - The `OLR PLAN` fixture fills the RT planner's hand-off (P:acc4–acec):
   pairs at X:1100, row count X:3a64, Type 1 in X:4166, X:3f6a cleared, then
   Y:20 bit 2. The RT guest serializes and frames the Type 1 request. It
-  moves one bit from detector tone 47 (15 bits) to tone 34 (11 bits).
+  moves one bit from tone 47 (15 bits) to tone 34 (11 bits).
 - The OT stages the change and sends the Syncflag at 511, as in the previous
   section. Two ticks later the RT detector sees all five tones in the zeros
   pattern (X:407b = 5, X:407c = 0). Because its own request is pending, it
@@ -1069,9 +1078,9 @@ transmitter for the other's request.
 | 511 | The OT sends the Syncflag. |
 | 521 | Both endpoints switch the downstream tables. |
 | 775 | The RT starts its post-swap measurement window (Y:21 bit 0). |
-| 1,100 | The OT is asked for an upstream swap (tones 881 and 886). |
-| 1,511 | The OT sends the request. |
-| 1,578 | The RT replies Defer Type 1, reason busy (`01 81 01`). |
+| 1,100 | The OT is asked for an upstream swap (tones 870 and 886). |
+| 1,497 | The OT sends the request. |
+| 1,563 | The RT replies Defer Type 1, reason busy (`01 81 01`). |
 | 42,409 | The window closes. The OT is asked again and sends the request at once. |
 | 42,659 | The RT sends the Syncflag. |
 | 42,669 | Both endpoints switch the upstream tables. |
@@ -1098,21 +1107,22 @@ Two pieces of firmware behaviour decide this schedule:
   with reason busy and counts it in X:3aff. The deferral follows G.993.2: the
   initiator abandons the request and may send it again.
 
-The OT holds the first request from 1,100 to 1,511 because of its own EOC
+The OT holds the first request from 1,100 to 1,497 because of its own EOC
 traffic, not the RT's window:
 
 - **Polling:** the OT polls the RT with PMD Test Parameter Block Reads
-  (`81 05 0000 001f`, subcarrier groups 0–31). It sent one at 1,058.
+  (`81 05 0000 001f`, subcarrier groups 0–31). It sent one at 1,034 and
+  again at 1,062.
 - **Send scheduler:** while a transaction is open (X:31 bit 5), the OT's EOC
   send scheduler (P:90d7) holds a planned request (Y:20 bit 2). The
   scheduler skips its pacing countdown X:3f68 only for that request.
-- **The reply:** the RT queued a valid 136-octet Block Read ACK at 1,202
+- **The reply:** the RT queued a valid 136-octet Block Read ACK at 1,198
   (`81 84`, Hlog time and 32 values, QLN time and 32, SNR time and 32). The
-  upstream message channel carries 16.8 kbit/s, or 0.525 octets per symbol
-  (G = 1, T = 2, M = 1, L = 1,265, N_FEC = 129). That much framed overhead
-  takes about 270 symbols, plus the interleaver delay (D = 40).
+  upstream message channel carries 17.2 kbit/s, or 0.538 octets per symbol
+  (G = 1, T = 3, M = 1, L = 1,904, N_FEC = 127). That much framed overhead
+  takes about 266 symbols, plus the interleaver delay (D = 60).
 - **Release:** the OT received the reply and closed the transaction at
-  1,507, then sent its request at 1,511. The second request, at 42,409, found
+  1,495, then sent its request at 1,497. The second request, at 42,409, found
   no transaction open and went out within two symbols.
 
 The runner now accepts `OLR PLAN` between symbols as well as before the
@@ -1125,21 +1135,19 @@ symbols:
 
 - **The sweep:** the OT reads the RT's test parameters with Block Reads
   (G.993.2 11.2.3.11) in 32-group blocks, 0–31 up to 480–511, then
-  group 512. It sent the first at 283 and the last at 8,690, then a Single
-  Read at 8,815.
+  group 512. It sent the first at 283 and the last at 8,517, then a Single
+  Read at 8,647.
 - **Unanswered and repeated reads:** the read at 283 arrived while the RT's
   own OLR request was open and got no reply, so the OT sent the same range
-  again at 1,039. After the OT answers one of the RT's normal-priority
+  again at 1,034. After the OT answers one of the RT's normal-priority
   commands (`05 01`, and `43 01`, whose reply carries the vendor ID "META"),
-  it sends its outstanding low-priority read again. Thirteen ranges went
-  out twice, giving 30 reads and 17 Block Read ACKs in all.
-- **No measured values:** every ACK is well formed: the Hlog, QLN and SNR
-  measurement times, each followed by one value per group. Every group
-  except group 0 carries the invalid code, 0x3ff for Hlog and 0xff for QLN
-  and SNR. That includes groups 4–20, which hold the loaded downstream
-  tones 33–160. The RT firmware never measures Hlog, QLN or SNR on the
-  bench, because the bench does channel analysis in Python and gives the RT
-  only an SNR estimate.
+  it sends its outstanding low-priority read again, as it did for 0–31 at
+  1,062. Eleven ranges went out more than once, giving 29 reads and 17
+  Block Read ACKs in all.
+- **Measured SNR:** every ACK is well formed: the Hlog, QLN and SNR
+  measurement times, each followed by one value per group. The SNR values
+  are the RT's own measurement from its channel estimate (next section).
+  Hlog and QLN carry the invalid codes, 0x3ff and 0xff, in every group.
 
 The test clocks about 42,700 symbols. Two bench changes bring it from 144 s
 to 41 s:
@@ -1147,8 +1155,69 @@ to 41 s:
 - `dmt.spectrum_at` returns the FFT as a lazy view. The Sync and
   power-meter paths read only a few bins of each 8,192-point spectrum.
 - The native uncoded QAM path now covers 1-bit tones. The OT's upstream
-  allocation loads one, which used to force that receiver onto the Python
-  slicer.
+  allocation loaded one before the runner restored the estimate (next
+  section), which used to force that receiver onto the Python slicer.
+
+### Award RT reporting measured SNR
+
+The RT answers each PMD Test Parameter Block Read from three arrays (the
+ACK builder P:a1cf): Hlog at X:736a, QLN at X:756a and SNR at X:7615, with
+the measurement times X:6f37, X:6f43 and X:6f45. On the bench all three
+used to stay at zero, so every ACK reported invalid groups. The replay
+skips the training steps that fill them. The runner now runs the RT's own
+code for those steps when it allocates the downstream bits:
+
+| Step | Firmware | What it does |
+| --- | --- | --- |
+| Reset | P:82c6 → P:1262 → P:127d | Sets every group to its invalid code (0x3ff, 0xff, 0xff) at line start. |
+| Group sizes | P:53fc–5410, P:5422–5436 (through P:129e, P:12bd) | Computes G and log2 G for each test parameter from the highest tone of each band setup (X:6f36, X:6f40, X:3b96–3bb5). |
+| Per-tone SNR | P:7874–7896 | The tail of the channel estimator. It keeps log2 of each tone's SNR in 1/16 steps (the Y:100 word shifted right by 12) in the low 12 bits of X:5c00 + band index. |
+| Band tables | P:98d0 | Builds the band lists X:402b, X:4038, X:4045 and X:4052 that the ACK builder checks groups against (P:a37e). The SHOWTIME entry calls it from P:7a98. |
+| Refresh | X:13 bit 22 (P:5b5f) | Asks the idle task (P:694d → P:0f10) to compute the SNR array. |
+
+The refresh, P:0f82, sets the SNR time to 1,024 symbols. For each group
+it maps the first tone to its band index (P:6ba0), averages the power of
+the group's words (P:0fa8: antilog P:08b6, sum, log2 P:0897, × 0x302a3,
+which is 3.0103 dB per log2 unit) and packs 0x40 + 2 × dB, the G.993.2
+encoding of −32 dB + byte/2. X:10 bit 13 (set at the end of a hardware
+setup routine, P:1bc1, and already set in SHOWTIME on the bench) selects the estimator's half of X:5c00. The other
+half belongs to the SHOWTIME noise monitor (P:a52d–a551), which does not
+run on the bench. The runner normally skips the RT's idle task. It now
+dispatches it while X:13 bit 22 asks for a refresh.
+
+**The estimate itself was being overwritten.** The bench supplies the
+estimator's result as image words at Y:100. The replayed training
+messages reuse that RAM before the allocators run: they overwrote all 128
+of the OT's upstream words and the first 13 of the RT's downstream words.
+So until now both allocators chose their bits partly or wholly from
+message data. The runner now keeps the Y:100 words from the image and
+writes them back, one per receive band tone (X:7f50 on the OT, X:7f5e on
+the RT), when the replay reaches the estimator's completion. This changed
+both allocations: each direction now loads 124 tones at 15 bits and 4 at
+11, for L = 1,904, and the Sync detectors moved to the first five 15-bit
+tones. The swap tests now move bits onto the 11-bit edge tones.
+
+With these steps the 500 m line reports, in
+`test_award_endpoints_swap_both_directions`:
+
+- **Values:** the downstream SNR runs from about 77 dB at tone 34 to 72 dB
+  at tone 159. The last group, tones 160 and 161, reads 201 (68.5 dB): its
+  second word lies past the band and counts as 0 dB, which halves the
+  average. `native.reported_snr` models this arithmetic from the estimate
+  that `native.estimate` hands the RT. Every reported value agrees with it
+  to within one code.
+- **Group sizes:** the RT measures in two-tone groups (X:3b9d = 2, from
+  the band setup that reaches tone 997). It reports one-tone groups (the
+  other band setup's G = 1, shift X:3bb1 = 1). So reported group g
+  carries measured group g >> 1, and each value appears twice. A reported
+  group is valid only if its tone is in the downstream band (tones 33–160).
+  Tone 33 shares measured group 16 with tone 32, which is outside the band,
+  so reported groups 34–160 carry values.
+- **Other parameters:** Hlog and QLN keep their invalid codes, since the
+  bench has no line measurement for the RT to read.
+- **Stability:** the post-swap measurement window does not touch the
+  array. The values at 42,700 symbols are the ones the idle task
+  computed on the first clocked symbols.
 
 ### Native packet transport in SHOWTIME
 

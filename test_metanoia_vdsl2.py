@@ -7,7 +7,7 @@ from ghs import frame, unframe
 import ghs_vdsl2 as hs
 import ptm_tc
 import vdsl2_olr as olr
-from vdsl2_pmstc import eoc_frame
+from vdsl2_pmstc import EocReceiver, eoc_frame
 from tools.metanoia.vdsl2 import Central
 from tools.metanoia import native
 
@@ -263,18 +263,17 @@ class NativeSelection(unittest.TestCase):
             # bench's own choice for this line was L = 1724 with D = 1.
             self.assertEqual([native.peek(ot, "X", 0x3461 + offset)[0]
                               for offset in (30, 31, 22, 23, 58, 24, 47, 27, 32, 33)],
-                             [112, 0, 2, 1, 10, 1, 1265, 16, 129, 40])
+                             [110, 0, 3, 1, 10, 1, 1904, 16, 127, 60])
             table = native.peek(ot, "X", 0x183c, 128)
             rt[1].sendall(b"TXMAP\n")
             label, *words = rt[2]().split()
             self.assertEqual(label, "TXMAP")
             self.assertEqual([int(w, 16) for w in words[:128]], table)
             bits = [w >> 12 for w in table]
-            self.assertEqual(sum(bits), 1265)
-            # Including one 1-bit tone (G.993.2 10.3.3.2.2.1), tone 870.
-            self.assertEqual(sorted(set(bits)), [0, 1, 10, 11, 15])
-            self.assertEqual([bits.count(b) for b in (0, 1, 10, 11, 15)], [11, 1, 16, 99, 1])
-            self.assertEqual(bits[0], 1)
+            self.assertEqual(sum(bits), 1904)
+            # The estimate is about 76 dB on every tone, so all but the
+            # first four tones (870-873, 11 bits) carry the 15-bit maximum.
+            self.assertEqual(bits, [11] * 4 + [15] * 124)
             # The allocator's counts exist for the Sync detector builder.
             self.assertEqual(native.peek(ot, "X", 0x7f50), [128])
             self.assertEqual(native.peek(ot, "X", 0x351c), [sum(1 for b in bits if b)])
@@ -283,13 +282,13 @@ class NativeSelection(unittest.TestCase):
             # detector tables (P:7891), which the runner commits as the
             # SHOWTIME entry does: five tones, threshold 5, the expected bit
             # pairs for all-ones and all-zeros Sync frames, and the tone
-            # positions (upstream tones 871, 872, 875, 878 and 886).
+            # positions (upstream tones 874-878, the first 15-bit tones).
             self.assertEqual(native.peek(ot, "X", 0x4060, 13),
-                             [5, 5, 0x120, 0xfffedf, 0x120, 0xfffedf, 0x1ef, 0xfffe10,
-                              1, 2, 5, 8, 0x10])
+                             [5, 5, 0x3a8, 0xfffc57, 0x3a8, 0xfffc57, 0xab, 0xffff54,
+                              4, 5, 6, 7, 8])
             # The commit fetched each tone's hardware index from the line
             # engine's tone map (identity, as boot line init writes it).
-            self.assertEqual(native.peek(ot, "X", 0x4090, 5), [1, 2, 5, 8, 16])
+            self.assertEqual(native.peek(ot, "X", 0x4090, 5), [4, 5, 6, 7, 8])
 
     def test_award_ot_detects_upstream_sync_symbols(self):
         image = AWARD.read_bytes()
@@ -343,12 +342,12 @@ class NativeSelection(unittest.TestCase):
         down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
                     for direction, seed in (("down", 19), ("up", 93))]
         us = range(870, 998)
-        # Move one bit from the 15-bit detector tone to a 10-bit tone.
-        changes = [(886, 0x80, 14), (881, 0x211, 11)]
+        # Move one bit from a 15-bit tone to an 11-bit edge tone.
+        changes = [(886, 0x1b4, 14), (870, 0x199, 12)]
         request = olr.request_type1(changes)
         with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
             table = native.peek(ot, "X", 0x183c, 128)
-            self.assertEqual([table[k - 870] for k in (886, 881)], [0xf080, 0xa211])
+            self.assertEqual([table[k - 870] for k in (886, 870)], [0xf1b4, 0xb199])
             native.enable_olr(ot)
             native.publish_olr_plan(ot, changes)
             native.publish_feq(ot, up, us)
@@ -394,7 +393,7 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(native.peek(ot, "X", 0x4095), [0])
             # The post-switch task P:ad03 rebuilt the OT's receive bit table.
             table = native.peek(ot, "X", 0x183c, 128)
-            self.assertEqual([table[k - 870] for k in (886, 881)], [0xe080, 0xb211])
+            self.assertEqual([table[k - 870] for k in (886, 870)], [0xe1b4, 0xc199])
             self.assertEqual(native.peek(ot, "X", 0x2d, 2), [0x643b, 0x643b])
             # The loss-of-signal monitor (P:3989) ran on every symbol from
             # the power meter: three 400-symbol windows, a baseline from the
@@ -541,14 +540,15 @@ class NativeSelection(unittest.TestCase):
         down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
                     for direction, seed in (("down", 19), ("up", 93))]
         ds, us = range(33, 161), range(870, 998)
-        # Move one bit from detector tone 47 (15 bits) to tone 34 (11 bits).
+        # Move one bit from tone 47 (15 bits) to tone 34 (11 bits).
         changes = [(34, 0x80, 12), (47, 0x80, 14)]
         request = olr.request_type1(changes)
         with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
             table = native.peek(rt, "X", 0x18bc, 128)
             self.assertEqual([table[k - 33] for k in (34, 47)], [0xb080, 0xf080])
             self.assertEqual(native.peek(rt, "X", 0x4061, 2), [5, 5])
-            self.assertEqual(native.peek(rt, "X", 0x4069, 5), [14, 15, 16, 17, 18])
+            # Detector tones 37-41, the first 15-bit tones.
+            self.assertEqual(native.peek(rt, "X", 0x4069, 5), [4, 5, 6, 7, 8])
             native.enable_olr(rt)
             native.publish_olr_plan(rt, changes)
             native.publish_feq(rt, down, ds)
@@ -622,7 +622,7 @@ class NativeSelection(unittest.TestCase):
                     for direction, seed in (("down", 19), ("up", 93))]
         ds, us = range(33, 161), range(870, 998)
         downstream = [(34, 0x80, 12), (47, 0x80, 14)]
-        upstream = [(881, 0x211, 11), (886, 0x80, 14)]
+        upstream = [(870, 0x199, 12), (886, 0x1b4, 14)]
         with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
             self.assertEqual(native.peek(ot, "X", 0x4060, 2), [5, 5])
             self.assertEqual(native.peek(rt, "X", 0x4061, 2), [5, 5])
@@ -639,6 +639,8 @@ class NativeSelection(unittest.TestCase):
                      native.payload(up, rt[0], us, None, *reversed(ports), swap=uswap,
                                     slots=rt, fft=ot))
             wire = [bytearray(), bytearray()]
+            eoc = [EocReceiver(), EocReceiver()]
+            reads = []  # (first group, RT ACK) for each answered Block Read.
             busy = []  # (symbol, RT Y:21 bit 0) at each change.
             retry = None
             for n in range(1, 44000):
@@ -656,8 +658,16 @@ class NativeSelection(unittest.TestCase):
                 next(clock)
                 for side, port in zip(wire, ports):
                     side.extend(port.wire)
+                for receiver, port in zip(eoc, ports):
+                    receiver.push(port.wire)
                 for path in paths:
                     next(path)
+                # Pair each RT Block Read ACK with the OT's latest read.
+                while eoc[1].frames:
+                    message = eoc[1].frames.pop(0)[2]
+                    if message[:2] == b"\x81\x84":
+                        read = [m for _, _, m in eoc[0].frames if m[:2] == b"\x81\x05"][-1]
+                        reads.append((int.from_bytes(read[2:4], "big"), message))
                 if uswap.rx_switch is not None and n > uswap.rx_switch + 2:
                     break
             frames = [olr.request_type1(downstream), olr.request_type1(upstream)]
@@ -680,8 +690,34 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual((uswap.syncflag, uswap.tx_switch, uswap.rx_switch),
                              (42659, 42669, 42669))
             utable, dtable = native.peek(ot, "X", 0x183c, 128), native.peek(rt, "X", 0x18bc, 128)
-            self.assertEqual([utable[k - 870] for k in (881, 886)], [0xb211, 0xe080])
+            self.assertEqual([utable[k - 870] for k in (870, 886)], [0xc199, 0xe1b4])
             self.assertEqual([dtable[k - 33] for k in (34, 47)], [0xc080, 0xe080])
+            # The OT sweeps the RT's PMD test parameters (G.993.2 11.2.3.11)
+            # in 32-group Block Reads, 0-31 up to 480-511, then group 512.
+            # The RT measured SNR from its channel estimate in two-tone
+            # groups (X:3b9d) and reports one-tone groups (shift X:3bb1), so
+            # reported group g carries measured group g >> 1 if tone g is in
+            # the downstream band (P:a37e). It measures neither Hlog nor QLN:
+            # those keep their invalid codes.
+            self.assertEqual([start for start, _ in reads], list(range(0, 513, 32)))
+            measured = 0
+            for start, ack in reads:
+                count = 1 if start == 512 else 32
+                self.assertEqual(len(ack), 2 + 3 * 2 + 4 * count)
+                hlog, qln = ack[4:4 + 2 * count], ack[6 + 2 * count:6 + 3 * count]
+                self.assertEqual(set(hlog[1::2]) | set(qln), {0xff})
+                self.assertEqual(ack[6 + 3 * count:8 + 3 * count], b"\x04\x00")  # 1024 symbols
+                for group, value in enumerate(ack[8 + 3 * count:], start):
+                    expected = (native.reported_snr(remote.estimate, group >> 1)
+                                if group in remote.estimate else 0xff)
+                    if expected == 0xff:
+                        self.assertEqual(value, 0xff)
+                    else:
+                        self.assertLessEqual(abs(value - expected), 1, group)
+                        measured += 1
+            # Reported groups 34-160: tone 33 shares measured group 16 with
+            # tone 32, outside the band.
+            self.assertEqual(measured, 127)
             # Each detector saw exactly one flip, and neither firmware logged
             # an error.
             self.assertEqual(native.peek(ot, "X", 0x4095) + native.peek(rt, "X", 0x4096), [0, 0])

@@ -451,9 +451,13 @@ int main(int argc, char** argv) {
     const EMemArea spaces[] = {MemArea_P, MemArea_X, MemArea_Y};
     std::set<unsigned> program;
     unsigned a, v;
+    // The channel estimator's result RAM as the image supplies it: one SNR
+    // word per receive tone from Y:100 (see estimate() in native.py).
+    std::map<unsigned,unsigned> estimatorWords;
     while (scanf("%x%x", &a, &v) == 2) {
         if (a >> 22 >= 3 || (a & 0x3fffff) >= 0x20000 || v > 0xffffff) return 1;
         if (a < 0x20000) program.insert(a);
+        if (a >= 0x800100 && a < 0x800500) estimatorWords[a & 0xfff] = v;
         mem.set(spaces[a >> 22], a & 0x3fffff, v);
     }
     const std::string option = argc > 3 ? argv[argc-1] : "";
@@ -764,8 +768,22 @@ int main(int argc, char** argv) {
                 // when the bench has supplied the estimator's SNR at Y:100 and
                 // the receive band plan (upstream block X:7f42 on the OT,
                 // downstream block X:7f52 on the RT).
+                // The replayed training messages reuse Y:100 after the image
+                // loads (all of the OT's upstream words, the first 13 of the
+                // RT's downstream ones), so supply the estimator's words again
+                // where its job completes, one per receive band tone.
+                auto restoreEstimate = [&]() {
+                    const unsigned tones = mem.get(MemArea_X,remote ? 0x7f5e : 0x7f50);
+                    for (unsigned k=0;k<tones;++k) {
+                        auto word = estimatorWords.find(0x100+k);
+                        if (word == estimatorWords.end()) return false;
+                        mem.set(MemArea_Y,0x100+k,word->second);
+                    }
+                    return true;
+                };
                 auto allocate = [&]() {
                     constexpr unsigned scratch = 0x1ff00;
+                    if (!restoreEstimate()) return false;
                     if (program.count(scratch) || program.count(scratch+1)) return false;
                     // The replay skips the state step P:3ffb that sets X:10
                     // bit 2, the quadrant scrambler (G.993.2 10.5.1, reset
@@ -853,6 +871,39 @@ int main(int argc, char** argv) {
                         mem.get(MemArea_X,tones)==mem.get(MemArea_X,tones+0xd) &&
                         !(mem.get(MemArea_X,0x17)&0x800);
                 };
+                // Call a guest subroutine through a JSR in scratch program
+                // memory and run until it returns.
+                auto callGuest = [&](unsigned routine) {
+                    constexpr unsigned scratch = 0x1ff00;
+                    if (program.count(scratch) || program.count(scratch+1)) return false;
+                    mem.set(MemArea_P,scratch,0x0bf080);
+                    mem.set(MemArea_P,scratch+1,routine);
+                    for (unsigned k=0;k<3;++k) program.insert(scratch+k);
+                    const bool done = runTo(scratch,scratch+2);
+                    for (unsigned k=0;k<3;++k) program.erase(scratch+k);
+                    return done;
+                };
+                // The Award RT's test parameters (G.993.2 11.4.1), which it
+                // reports in PMD Test Parameter Block Read ACKs (P:a1cf:
+                // Hlog X:736a, QLN X:756a, SNR X:7615). The replay skips the
+                // training jobs that prepare them, so run their own code:
+                // - the line start's reset of the three arrays to their
+                //   invalid codes (P:82c6 -> P:1262 -> P:127d);
+                // - the channel estimator's SNR at Y:100 (restoreEstimate);
+                // - the band setup jobs' group sizes (P:53fc-5410 and
+                //   P:5422-5436, through P:129e): G and log2 G per test
+                //   parameter from the highest tone, at X:6f36 and X:3b9e;
+                // - the channel estimator's tail (P:7874-7896), which packs
+                //   its SNR at Y:100 into the per-tone words at X:5c00;
+                // - the channel analysis handler's X:13 bit 22 (P:5b5f).
+                //   The SHOWTIME idle task (P:694d -> P:0f10) then turns the
+                //   estimator's half of X:5c00 (low 12 bits, log2 power in
+                //   1/16 steps, chosen by X:10 bit 13) into the per-group
+                //   SNR at X:7615 (P:0f82).
+                auto prepareTestParameters = [&]() {
+                    return restoreEstimate() && callGuest(0x127d) && runTo(0x53fc,0x5410) &&
+                        runTo(0x5422,0x5436) && runTo(0x7874,0x7896);
+                };
                 const bool guestLoading = !xenos && mem.get(MemArea_X,remote ? 0x7f5e : 0x7f50);
                 size_t next = 1;
                 for (unsigned i=0; i<sizeof(award)/sizeof(Job); ++i) {
@@ -912,8 +963,15 @@ int main(int argc, char** argv) {
                     } else {
                         // The RT allocates after parsing O-PMS, which also
                         // writes the framing record at X:3461.
-                        if (guestLoading && remote && i==5 && (!allocate() || !commitDetector()))
+                        // The SHOWTIME entry then builds the test parameter
+                        // band tables (P:7a98 -> P:98d0).
+                        if (guestLoading && remote && i==5 &&
+                            (!prepareTestParameters() || !allocate() || !commitDetector() ||
+                             !callGuest(0x98d0)))
                             return 53;
+                        // Ask the idle task for the SNR refresh (see above).
+                        if (guestLoading && remote && i==5)
+                            mem.set(MemArea_X,0x13,mem.get(MemArea_X,0x13)|0x400000);
                         if (!firstSender && !sendJob(job)) return 31;
                     }
                     if (i==1 && !remote && !ack(false)) return 41;
