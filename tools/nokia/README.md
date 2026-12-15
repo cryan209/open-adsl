@@ -180,3 +180,36 @@ The [related ST70235A datasheet](https://www.manuallib.com/download/pdf13/ST-ST7
 describes the program-RAM DSP design but does not publish an opcode table.
 A hardware trace or a genuinely different program with identifiable operations
 is still needed to pin down the arithmetic instructions.
+
+### SpeedTouch and ITeX cross-check; program RAM readback
+
+Both SpeedTouch USB firmware revisions from the
+[SpeedTouchConf archive](https://steve-parker.org/speedtouchconf/) contain the
+same complete FFT and IFFT tables as Nokia. So do the archived Windows
+Ni200 driver and both Linux ITeX objects. This was a full comparison of each
+112-byte FFT and 48-byte IFFT blob, not a shared-prefix match.
+
+| Candidate | FFT / IFFT offsets in original file |
+| --- | --- |
+| SpeedTouch KQD6 P2 ENI | `0xa475d` / `0xa47cd` |
+| SpeedTouch ZZZL P2 ENI | `0xb63d6` / `0xb6446` |
+| ITeX Ni200 Windows driver | `0x5ea70` / `0x5eae0` |
+| ITeX Linux 1483 / 1577 | `0xaac40` / `0xaacc0`; `0xaaec0` / `0xaaf40` |
+
+In KQD6 RAM the two programs are at `0xa4e7c` / `0xa4eec`.
+Native ARM loaders at `0x73724` / `0x73c70` plus the shared writer reproduce
+both complete Nokia write sequences. The companion native reader at `0x6e8f8`
+sets **bit 14** before setting bit 15 to request a program-RAM read. For row
+zero, receive write/read commands are `0x9800` / `0xd800` and transmit commands
+are `0x9000` / `0xd000`. After bit 15 clears it reads the same three data
+ports used for writes. The bench simulates only program RAM and acknowledges
+transactions; a one-bit read-data perturbation changes exactly the selected
+halfword returned by the original ARM routine. This demonstrates a route to
+verify uploaded program words, **not** a route proven to capture FFT samples,
+and does not identify the arithmetic opcodes. The shared firmware tables are
+one program pair, not extra independent examples for decoding the ISA.
+
+```sh
+python -m tools.nokia.fft_compare "$ROM" /path/to/KQD6P2.eni /path/to/ZZZLP2.eni --replay-kqd6
+DSL_CPE_FIXTURES=/path/to/local python -m unittest -v test_nokia_fft_compare
+```
