@@ -149,7 +149,7 @@ class NativePilot:
 
 
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
-        monitor=False, native_reverb=False, native_messages=False, native_medley=False,
+        monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
@@ -168,6 +168,8 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
 
         detector.reverb = build_reverb(detector.native)
         options["remote_first_reverb"] = detector.reverb.samples
+    native_bigi |= native_bits_gains
+    native_medley |= native_bigi
     if native_messages or native_medley:
         from .training_messages import NativeMessages1
 
@@ -176,10 +178,17 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
     if native_medley:
         from .training_medley import NativeMedley
 
-        detector.medley = NativeMedley(detector.messages)
+        detector.medley = NativeMedley(detector.messages, annex_a=native_bigi)
         options.update(remote_medley_readout=detector.medley.measure,
                        remote_c_adaptive=detector.medley.receive_adaptive,
                        remote_rate_selector=detector.medley.choose)
+    if native_bigi:
+        from .training_bigi import NativeCapacity
+
+        detector.bigi = NativeCapacity(detector.messages)
+        options["remote_down_capacity"] = detector.bigi
+        if native_bits_gains:
+            options["remote_down_allocate"] = detector.bigi.fit
     result = gdmt_init.run(delay_samples=delay, reverse_delay=reverse_delay,
                            gain=gain, reverse_gain=reverse_gain, noise=noise, ghs=handshake,
                            remote_pilot_factory=lambda: detector, max_restarts=0, **options)
@@ -193,25 +202,31 @@ def main():
     parser.add_argument("--native-reverb", action="store_true", help="render R-REVERB1 from the firmware mapper")
     parser.add_argument("--native-messages", action="store_true", help="check the first training message CRCs in firmware")
     parser.add_argument("--native-medley", action="store_true", help="run the native MEDLEY readout and rate choices")
+    parser.add_argument("--native-bigi", action="store_true", help="use firmware bit budget during rate exchange")
+    parser.add_argument("--native-bits-gains", action="store_true", help="also use the native B&G allocator")
     args = parser.parse_args()
     result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
-                        native_medley=args.native_medley)
+                        native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
     if args.monitor:
         print(f"Native FEQ gain: {pilot.feq_gain:.6g}; words {pilot.feq_words.hex()}; timer {pilot.timer_request}")
     if args.native_reverb:
         print(f"Native R-REVERB1: {len(pilot.reverb.bins)} active tones, {len(pilot.reverb.schedule)} uploaded words")
-    if args.native_messages or args.native_medley:
+    if args.native_messages or args.native_medley or args.native_bigi or args.native_bits_gains:
         print(f"Native C-MESSAGES1 accepted: {[c.accepted for c in pilot.messages.checks]}")
         for check in pilot.messages.checks:
             if check.parameters:
                 p = check.parameters
                 print(f"Native parameters: {p.max_bits} bits/tone, {p.psd_dbm_hz} dBm/Hz, "
                       f"{p.target_margin} dB target margin, framing {p.framing}")
-    if args.native_medley:
+    if args.native_medley or args.native_bigi or args.native_bits_gains:
         print(f"Native MEDLEY: {pilot.medley.symbols} symbols, choices {pilot.medley.selections}")
+    if args.native_bigi or args.native_bits_gains:
+        for margin, result_bigi in pilot.bigi.results.items():
+            print(f"Native Bigi at {margin} dB margin: {result_bigi.supported_bits} gross bits, "
+                  f"{sum(b != 0 for b in result_bigi.budget_bits)} loaded tones")
     print(f"Hybrid bench (software after native checkpoints): {result.central} / {result.remote}; {result.rates}")
 
 

@@ -380,8 +380,8 @@ The native channel analysis (`0x2e6b8`) calls its own logger reader
 (`0x12cc0`) and computes the mean, residual noise and SNR in dB per tone,
 including its DMT band masking. A single interworking veneer at `0x3aaea`
 requires word-aligning the ARM branch target in Unicorn to execute the
-firmware’s own logarithm. The bench still converts the resulting SNR table
-to the aggregate bit budget.
+firmware’s own logarithm. With only `--native-medley`, the bench converts
+the resulting SNR table to the aggregate bit budget.
 
 The original C-MESSAGES-RA receiver (`0x2a8e0`) reads both real simulated
 carrier banks, verifies both CRCs, and loads the refreshed offers. The
@@ -391,7 +391,39 @@ options drive the transmitted R-RATES-RA and R-RATES2 messages, and the
 simulated ATU-C agrees to the selected downstream option. A corrupted
 C-RATES-RA in both banks stops before Showtime, with no adaptive choice.
 
-This still is not autonomous firmware training. The ATU-R's aggregate
-bit-budget calculation, response framing, later B&G allocation, and data
-pump are software. The next native target is firmware-owned bit loading (`0x9b8c`) so the
-firmware computes the bit budget as well as selecting the rate.
+### Native downstream bit loading
+
+```sh
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-bits-gains
+```
+
+`--native-bigi` computes the rate-exchange bit budget in the original code
+(`0x16a7c` → Bigi `0x9b8c`). The receive-channel constructor (`0x2e37c`) and
+downstream setup (`0x2aac4`) install the original virtual methods, configure
+the 14-bit local constellation limit, and initialize the power controls.
+An incomplete checkpoint with zero power controls initially loaded tones,
+but then repeatedly complained that power was not decreasing and discarded
+every data bit. With the original configuration routine the allocator
+converges, and its reported capacity equals the sum of its per-tone counts.
+This path explicitly selects the Annex A, full-rate carrier plan (bins
+38 to 255, pilot 64); it does not change the standalone MEDLEY checkpoint.
+
+The bridge converts MEDLEY SNR to normalized error statistics at the
+SACHEM FEQ register boundary. The original `0x12f10` converts these samples
+to the fixed-point per-tone inputs. This is not a hardware FEQ capture.
+`--native-bits-gains` also runs the original final allocator (`0x9f14`) on
+the selected rate. The bench supplies the gross count after accounting for
+the trellis overhead, translates the firmware's per-tone gain into wire
+units, and sets the pilot gain to the mean gain of the loaded tones. The
+peer validates the effective bit count and pilot gain when reading R-B&G.
+With fixed offers and successively worse simulated conditions, the bench
+passed 256 byte-exact AAL5 payload bytes in each direction at 6144/256,
+4096/256, and 2048/256 kbps. A noisier line produced a 308-bit gross budget
+and was rejected rather than entering Showtime.
+
+The bench still handles message framing (including R-B&G and its CRC),
+C-B&G parsing, timers, and the data pump. The waveform exchange and packet
+checks are simulated, not a commercial DSLAM or copper sync. This remains
+a staged harness, not autonomous firmware training from cold boot. The
+next target is the firmware's final training message machinery, including
+the native C-MSG2/C-RATES2/C-B&G receiver (`0x2a3d8`).

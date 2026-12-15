@@ -12,8 +12,6 @@ from gdmt_training import C_BINS
 
 MEDLEY_READOUT = 0x2E6B8
 MEDLEY_FINISH = 0x2EA40
-UNALIGNED_ARM_VENEER = 0x3AAEA
-ARM_VENEER_TARGET = 0x3AAEC
 SELECT_OFFER = 0x16560
 C_MESSAGES_RA_CTOR = 0xBC10
 C_MESSAGES_RA_DONE = 0x2A8E0
@@ -38,10 +36,11 @@ class NativeMedley:
     Only the firmware selects among its validated offered rates.
     """
 
-    def __init__(self, messages):
+    def __init__(self, messages, *, annex_a=False):
         from unicorn import UC_HOOK_CODE
 
         self.messages = messages
+        self.annex_a = annex_a
         native = self.native = messages.native
         self.selections = []
         self.symbols = 0
@@ -74,21 +73,11 @@ class NativeMedley:
             native.cpu.hook_add(UC_HOOK_CODE, lambda _c, _a, _s, _u, v=value: native._return(v),
                                 begin=entry, end=entry)
             native._w32(self.channel_vtable + offset, entry | 1)
-        native.cpu.hook_add(UC_HOOK_CODE, self._thumb_to_arm,
-                            begin=UNALIGNED_ARM_VENEER, end=UNALIGNED_ARM_VENEER)
         native.cpu.hook_add(UC_HOOK_CODE, self._capture_snr, begin=MEDLEY_FINISH, end=MEDLEY_FINISH)
         self.ra = native._call(C_MESSAGES_RA_CTOR, 0, self.itf)
         # This dispatch is observed, but not delivered to the absent task graph.
         native.cpu.hook_add(UC_HOOK_CODE, self._adaptive_accepted,
                             begin=C_MESSAGES_RA_NEXT, end=C_MESSAGES_RA_NEXT)
-
-    def _thumb_to_arm(self, cpu, _address, _size, _user):
-        # BX PC at 0x3aaea branches to an ARM routine. Unicorn preserves
-        # PC bit 1 here; ARM-mode instruction fetch needs a word boundary.
-        arm = self.native.arm
-        cpsr = cpu.reg_read(arm.UC_ARM_REG_CPSR)
-        cpu.reg_write(arm.UC_ARM_REG_PC, ARM_VENEER_TARGET)
-        cpu.reg_write(arm.UC_ARM_REG_CPSR, cpsr & ~0x20)
 
     def _capture_snr(self, cpu, _address, _size, _user):
         sp = cpu.reg_read(self.native.arm.UC_ARM_REG_SP)
@@ -113,7 +102,14 @@ class NativeMedley:
         n.cpu.mem_write(LOGGER_BUS + 0x2000, pack(f"<{len(first)}H", *first))
         n.cpu.mem_write(LOGGER_BUS + 0x2800, pack(f"<{len(second)}H", *second))
         self._db = None
-        n._call(MEDLEY_READOUT, self.channel, meter.count)
+        caps = self.messages.caps + 0x220
+        config = n._r32(caps)
+        if self.annex_a:
+            n._w32(caps, config & ~0x200)
+        try:
+            n._call(MEDLEY_READOUT, self.channel, meter.count)
+        finally:
+            n._w32(caps, config)
         if self._db is None:
             raise RuntimeError("native SNR routine never returned its per-tone table")
         xy = unpack(f"<{2*TONES}f", n.cpu.mem_read(self.channel + 0x90, 8*TONES))

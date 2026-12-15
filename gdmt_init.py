@@ -1432,6 +1432,8 @@ class Remote(Endpoint):
         self.c_adaptive_decoder = None
         self.medley_readout = None
         self.rate_selector = None
+        self.down_capacity = None
+        self.down_allocate = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1552,11 +1554,14 @@ class Remote(Endpoint):
         for i in range(SEGUE):
             yield segue, "R-SEGUE4" if i == 0 else None
         self.rates.update(framing=self.mode, trellis=self.coded)
-        self.down_table = bitloading.fit(
-            "r", self.snr_without_pilot(), down_bits, margin_db=margin, **self.code,
-            max_bits=self.c_msg1["max_bits"], pilots={self.pilot: bitloading.UNITY},
-            keep=[k for k, s in self.snr_without_pilot().items()
-                  if s is not None and s > IN_BAND_SNR])
+        if self.down_allocate is None:
+            self.down_table = bitloading.fit(
+                "r", self.snr_without_pilot(), down_bits, margin_db=margin, **self.code,
+                max_bits=self.c_msg1["max_bits"], pilots={self.pilot: bitloading.UNITY},
+                keep=[k for k, s in self.snr_without_pilot().items()
+                      if s is not None and s > IN_BAND_SNR])
+        else:
+            self.down_table = self.down_allocate(down_bits, margin, self.coded)
         bg = with_crc(bytes_to_bits(bitloading.encode("r", self.down_table)))
         yield from self.send_bytes(flipped(bg, "R-B&G", p.faults), {0: "R-B&G", 510: "R-CRC5"})
 
@@ -1595,6 +1600,8 @@ class Remote(Endpoint):
 
     def loading(self, margin):
         """(sum of b_i, loaded tones, data bits) at `margin` downstream."""
+        if self.down_capacity is not None:
+            return self.down_capacity(self.snr_without_pilot(), margin, self.coded)
         return bitloading.loading(self.snr_without_pilot(), margin_db=margin,
                                   max_bits=self.c_msg1["max_bits"], **self.code)
 
@@ -1886,7 +1893,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
                clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
                remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None,
-               remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None):
+               remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
+               remote_down_capacity=None, remote_down_allocate=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -1944,6 +1952,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r.c_adaptive_decoder = remote_c_adaptive
     r.medley_readout = remote_medley_readout
     r.rate_selector = remote_rate_selector
+    r.down_capacity = remote_down_capacity
+    r.down_allocate = remote_down_allocate
     if up.clock_training and profile.clock_recovery and clock_rates:
         for end in (c, r):
             end.training_rate = clock_rates[end.side]

@@ -40,6 +40,8 @@ DECOMPOSE = 0x21564            # HsMessage::decompose(HsSegment *, HsMsgType *, 
 MESSAGE_TYPES = ("CL", "CLR", "MR", "MS", "ACK1", "ACK2", "NAK_EF", "NAK_NR",
                  "NAK_NS", "REQ_MS", "REQ_MR", "REQ_CLR", "NAK_NU")
 
+UNALIGNED_ARM_VENEER = 0x3AAEA
+ARM_VENEER_TARGET = 0x3AAEC
 RETURN = 0x5F000
 HEAP = 0x110000
 STACK = 0x2F0000
@@ -76,6 +78,8 @@ class NativeHandshake:
         for address in (NEW, DELETE, LOG, LINE_CHECK, GET_SEGMENT, RELEASE_SEGMENT):
             cpu.hook_add(UC_HOOK_CODE, self._service, begin=address, end=address)
         cpu.hook_add(UC_HOOK_MEM_UNMAPPED, self._unmapped)
+        cpu.hook_add(UC_HOOK_CODE, self._thumb_to_arm,
+                     begin=UNALIGNED_ARM_VENEER, end=UNALIGNED_ARM_VENEER)
         self._build()
 
     # Host services -------------------------------------------------------
@@ -115,7 +119,14 @@ class NativeHandshake:
     def _unmapped(self, cpu, access, address, size, value, user):
         raise RuntimeError(f"unmapped access {address:#x} at {cpu.reg_read(self.arm.UC_ARM_REG_PC):#x}")
 
-    def _call(self, entry, *args, stack=()):
+    def _thumb_to_arm(self, cpu, _address, _size, _user):
+        # BX PC here clears the two low address bits for ARM. Unicorn
+        # preserves bit 1 at this unaligned Thumb veneer.
+        cpsr = cpu.reg_read(self.arm.UC_ARM_REG_CPSR)
+        cpu.reg_write(self.arm.UC_ARM_REG_PC, ARM_VENEER_TARGET)
+        cpu.reg_write(self.arm.UC_ARM_REG_CPSR, cpsr & ~0x20)
+
+    def _call(self, entry, *args, stack=(), instruction_limit=2_000_000):
         arm, cpu = self.arm, self.cpu
         sp = STACK - 4 * len(stack)
         for k, value in enumerate(stack):
@@ -125,7 +136,7 @@ class NativeHandshake:
             cpu.reg_write(register, value)
         cpu.reg_write(arm.UC_ARM_REG_SP, sp)
         cpu.reg_write(arm.UC_ARM_REG_LR, RETURN | 1)
-        cpu.emu_start(entry | 1, RETURN, count=2_000_000)
+        cpu.emu_start(entry | 1, RETURN, count=instruction_limit)
         if cpu.reg_read(arm.UC_ARM_REG_PC) != RETURN:
             raise RuntimeError(f"call {entry:#x} did not return")
         return cpu.reg_read(arm.UC_ARM_REG_R0)

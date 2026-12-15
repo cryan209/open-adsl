@@ -224,3 +224,65 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertEqual(result.remote_reason, "Nokia firmware rejected C-RATES-RA/C-MSG-RA CRC")
         self.assertIsNone(pilot.medley.adaptive_payload)
         self.assertEqual([s.exchange for s in pilot.medley.selections], ["first"])
+
+    def test_bigi_native_tone_costs_and_capacity_follow_the_line(self):
+        from gdmt_init import Profile
+        from gdmt_messages import C_MSG1, encode_c_rates, prefixed, with_crc
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_bigi import BigiProbe
+        from tools.nokia.training_messages import NativeMessages1
+
+        parser = NativeMessages1(NativeHandshake(self.image))
+        offer = prefixed(encode_c_rates(Profile().c_rates1))
+        msg = with_crc(C_MSG1.encode(margin=6, framing=3, trellis=1, psd=7, max_bits=15))
+        self.assertTrue(parser.decode([0x3D90 ^ (bit * 0xFFFF) for bit in offer + msg]).accepted)
+        budgets = []
+        for level in (5, 20, 34, 50):
+            snr = {k: level + (k % 29 - 14) / 5 for k in range(54, 256)}
+            result = BigiProbe(parser).probe(snr)
+            self.assertFalse(result.exhausted)
+            self.assertEqual((result.first_tone, result.last_tone, result.pilot), (38, 255, 64))
+            self.assertEqual(result.snr_q4[26], 0)
+            self.assertEqual(result.budget_bits[26], 0)
+            self.assertAlmostEqual(result.snr_q4[27] / 16, snr[65], delta=0.07)
+            self.assertTrue(all(b == 0 or 2 <= b <= 14 for b in result.budget_bits))
+            self.assertEqual(sum(result.budget_bits), result.supported_bits)
+            budgets.append(result.supported_bits)
+        self.assertEqual(budgets, [0, 458, 1398, 2492])
+
+    def test_native_bigi_budget_drives_simulated_showtime(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+        result, pilot = run(self.image, monitor=True, native_reverb=True, native_bigi=True,
+                            profile=Profile(aal5_down=(down,), aal5_up=(up,)))
+        self.assertTrue(result.link_up, result.trace[-20:])
+        self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (7616, 544))
+        self.assertEqual(result.downstream["aal5_packets"], (down,))
+        self.assertEqual(result.upstream["aal5_packets"], (up,))
+        capacity = pilot.bigi.results[6]
+        self.assertEqual(capacity.supported_bits, 2774)
+        self.assertEqual(result.rates["down_bmax"], capacity.supported_bits)
+        self.assertEqual(pilot.medley.selections[-1].capacity, 2661)
+
+    def test_native_bigi_bits_and_gains_used_by_both_peers(self):
+        from bitloading import UNITY
+        from gdmt_init import Profile, table_data_bits
+        from tools.nokia.training import run
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+        profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,))
+        result, pilot = run(self.image, monitor=True, native_reverb=True, native_bits_gains=True,
+                            reverse_gain=0.16, profile=profile)
+        self.assertTrue(result.link_up, result.trace[-20:])
+        self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (4096, 256))
+        co_table, cpe_table = result.down_table
+        self.assertEqual(co_table, cpe_table)
+        self.assertEqual(table_data_bits(cpe_table, result.rates["trellis"]),
+                         pilot.medley.selections[-1].required_bits)
+        loaded = [e.gain for e in cpe_table if e.bits]
+        self.assertTrue(any(gain != UNITY for gain in loaded))
+        self.assertEqual(cpe_table[PILOT_BIN - 1].gain, round(sum(loaded) / len(loaded)))
+        self.assertEqual(result.downstream["aal5_packets"], (down,))
+        self.assertEqual(result.upstream["aal5_packets"], (up,))
