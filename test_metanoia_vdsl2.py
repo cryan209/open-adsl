@@ -641,6 +641,7 @@ class NativeSelection(unittest.TestCase):
             wire = [bytearray(), bytearray()]
             eoc = [EocReceiver(), EocReceiver()]
             reads = []  # (first group, RT ACK) for each answered Block Read.
+            rt_single = []  # The RT's Single Read ACKs.
             busy = []  # (symbol, RT Y:21 bit 0) at each change.
             retry = None
             for n in range(1, 44000):
@@ -668,6 +669,8 @@ class NativeSelection(unittest.TestCase):
                     if message[:2] == b"\x81\x84":
                         read = [m for _, _, m in eoc[0].frames if m[:2] == b"\x81\x05"][-1]
                         reads.append((int.from_bytes(read[2:4], "big"), message))
+                    if message[:2] == b"\x81\x81":
+                        rt_single.append(message)
                 if uswap.rx_switch is not None and n > uswap.rx_switch + 2:
                     break
             frames = [olr.request_type1(downstream), olr.request_type1(upstream)]
@@ -718,6 +721,18 @@ class NativeSelection(unittest.TestCase):
             # Reported groups 34-160: tone 33 shares measured group 16 with
             # tone 32, outside the band.
             self.assertEqual(measured, 127)
+            # Each side also answers the other's Single Reads (G.993.2
+            # Table 11-28): LATN and SATN per band (not measured, 0x3ff),
+            # SNRM overall and per band in 0.1 dB (OT US1 6.5 dB, RT DS1
+            # 20.9 dB, -51.2 dB elsewhere), ATTNDR 6,611 kbit/s, then
+            # near-end and far-end ACTATP in 0.1 dBm: downstream -11.2 dBm,
+            # upstream +4.7 dBm, the same on both sides.
+            ot_single = [m for _, _, m in eoc[0].frames if m[:2] == b"\x81\x81"]
+            unmeasured = "03ff" * 10
+            self.assertEqual(set(ot_single), {bytes.fromhex(
+                "8181" + unmeasured + "0041fe000041fe00fe00fe00" + "0064e038" + "ff90002f")})
+            self.assertEqual(set(rt_single), {bytes.fromhex(
+                "8181" + unmeasured + "00d100d1fe00fe00fe00fe00" + "0064e038" + "002fff90")})
             # Each detector saw exactly one flip, and neither firmware logged
             # an error.
             self.assertEqual(native.peek(ot, "X", 0x4095) + native.peek(rt, "X", 0x4096), [0, 0])

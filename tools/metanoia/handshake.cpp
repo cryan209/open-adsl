@@ -781,6 +781,32 @@ int main(int argc, char** argv) {
                     }
                     return true;
                 };
+                // Call a guest subroutine through a JSR in scratch program
+                // memory and run until it returns.
+                auto callGuest = [&](unsigned routine) {
+                    constexpr unsigned scratch = 0x1ff00;
+                    if (program.count(scratch) || program.count(scratch+1)) return false;
+                    mem.set(MemArea_P,scratch,0x0bf080);
+                    mem.set(MemArea_P,scratch+1,routine);
+                    for (unsigned k=0;k<3;++k) program.insert(scratch+k);
+                    const bool done = runTo(scratch,scratch+2);
+                    for (unsigned k=0;k<3;++k) program.erase(scratch+k);
+                    return done;
+                };
+                // The channel analysis handler's job (OT P:5409 -> P:5425,
+                // RT P:5b51 -> P:5b67) evaluates the far end's MEDLEY PSD at
+                // each receive tone into X:100, the receive gains into Y:100,
+                // and sums them into the far-end ACTATP (OT X:6da2 upstream,
+                // RT X:6da1 downstream). It walks the receive band list (OT
+                // X:16b9, RT X:16b4), which the replay never builds from the
+                // band plan (OT P:6597, RT P:6ad3). The firmware runs it
+                // during channel analysis; the runner runs it once the
+                // allocator has assigned the gains (G.993.2 11.4.1.1.8) and
+                // no longer needs the estimate at Y:100.
+                auto farEndPower = [&]() {
+                    return callGuest(remote ? 0x6ad3 : 0x6597) &&
+                        (remote ? runTo(0x5b67,0x5b9e) : runTo(0x5425,0x545b));
+                };
                 auto allocate = [&]() {
                     constexpr unsigned scratch = 0x1ff00;
                     if (!restoreEstimate()) return false;
@@ -871,18 +897,6 @@ int main(int argc, char** argv) {
                         mem.get(MemArea_X,tones)==mem.get(MemArea_X,tones+0xd) &&
                         !(mem.get(MemArea_X,0x17)&0x800);
                 };
-                // Call a guest subroutine through a JSR in scratch program
-                // memory and run until it returns.
-                auto callGuest = [&](unsigned routine) {
-                    constexpr unsigned scratch = 0x1ff00;
-                    if (program.count(scratch) || program.count(scratch+1)) return false;
-                    mem.set(MemArea_P,scratch,0x0bf080);
-                    mem.set(MemArea_P,scratch+1,routine);
-                    for (unsigned k=0;k<3;++k) program.insert(scratch+k);
-                    const bool done = runTo(scratch,scratch+2);
-                    for (unsigned k=0;k<3;++k) program.erase(scratch+k);
-                    return done;
-                };
                 // The Award RT's test parameters (G.993.2 11.4.1), which it
                 // reports in PMD Test Parameter Block Read ACKs (P:a1cf:
                 // Hlog X:736a, QLN X:756a, SNR X:7615). The replay skips the
@@ -908,7 +922,12 @@ int main(int argc, char** argv) {
                 size_t next = 1;
                 for (unsigned i=0; i<sizeof(award)/sizeof(Job); ++i) {
                     const auto& job = jobs[i];
-                    if (guestLoading && !remote && i==5 && (!allocate() || !commitDetector())) return 53;
+                    // The OT's SHOWTIME entry builds its band tables and the
+                    // per-direction band counts Y:205d-2060 (P:7560 -> P:917c),
+                    // which size the Single Read ACK's LATN, SATN and SNRM.
+                    if (guestLoading && !remote && i==5 &&
+                        (!allocate() || !farEndPower() || !commitDetector() || !callGuest(0x917c)))
+                        return 53;
                     if ((remote && i==2) || (!remote && i==3)) {
                         if (inputs.size()==next) return 0;
                         if (int error=receive(inputs[next++])) return error;
@@ -966,7 +985,7 @@ int main(int argc, char** argv) {
                         // The SHOWTIME entry then builds the test parameter
                         // band tables (P:7a98 -> P:98d0).
                         if (guestLoading && remote && i==5 &&
-                            (!prepareTestParameters() || !allocate() || !commitDetector() ||
+                            (!prepareTestParameters() || !allocate() || !farEndPower() || !commitDetector() ||
                              !callGuest(0x98d0)))
                             return 53;
                         // Ask the idle task for the SNR refresh (see above).
@@ -978,6 +997,16 @@ int main(int argc, char** argv) {
                     if (i==2 && remote && !ack(true)) return 42;
                     if (inputs.size()==next && !advance) return 0;
                 }
+                // Once the PMD messages are through, each endpoint has the
+                // gains of its own transmit direction and computes its
+                // near-end ACTATP (RT job P:5cea into X:6da2 upstream, OT job
+                // P:5600 into X:6da1 downstream), as its channel analysis
+                // does. Both walk the transmit band list (RT X:16b9, OT
+                // X:16b4), which the replay never builds from the band plan
+                // (RT P:6aa7, OT P:65c3).
+                if (guestLoading && (remote ? !callGuest(0x6aa7) || !runTo(0x5cea,0x5cf9)
+                                            : !callGuest(0x65c3) || !runTo(0x5600,0x560f)))
+                    return 53;
                 // Read back the actual peer framing, gains and order before
                 // enabling the hardware symbol clock.
                 printf("PATH");

@@ -1219,6 +1219,75 @@ With these steps the 500 m line reports, in
   array. The values at 42,700 symbols are the ones the idle task
   computed on the first clocked symbols.
 
+### Single Read ACKs: band counts and ACTATP
+
+The RT polls the OT with Single Reads (`81 01`) every 1,300 to 1,800
+symbols. The OT answers them only once its own Block Read sweep is done,
+from about 9,800 on. The RT answers the OT's Single Reads at once. A Single
+Read ACK carries G.993.2 Table 11-28's parameters 21–26 in 40 octets:
+
+| Parameter | Format | OT (upstream) | RT (downstream) |
+| --- | --- | --- | --- |
+| LATN | 5 × 2 octets | 0x3ff | 0x3ff |
+| SATN | 5 × 2 octets | 0x3ff | 0x3ff |
+| SNRM | overall, then 5 bands | 6.5 dB; US1 6.5 dB | 20.9 dB; DS1 20.9 dB |
+| ATTNDR | 4 octets | 6,611 kbit/s | 6,611 kbit/s |
+| ACTATP near-end | 0.1 dBm | −11.2 dBm (downstream) | +4.7 dBm (upstream) |
+| ACTATP far-end | 0.1 dBm | +4.7 dBm (upstream) | −11.2 dBm (downstream) |
+
+The SNRM values fit the estimates. Upstream SNR is about 62 dB, and a
+15-bit tone needs about 55 dB, which leaves 6.5 dB. Downstream is about
+76 dB, which leaves about 21 dB. LATN and SATN are not measured on the
+bench. Bands without a value carry 0x3ff (LATN, SATN) or 0xfe00 (SNRM),
+and the RT fills the reserved fifth downstream slot with 0xfe00.
+G.993.2 11.2.3.11 asks for 0x0000 in disabled bands and zero in reserved
+octets. That is firmware behaviour, not a bench artefact.
+
+Two replay gaps used to break these ACKs:
+
+- **The OT sent 12 octets.** Each per-band field loops over two band
+  counts, Y:205d/205e or Y:205f/2060, which sum to 5. The SHOWTIME entry
+  copies them from Y:2055 and Y:2059 (OT P:7560 → P:917c, RT P:98d0). The
+  runner ran the RT's copy but not the OT's, so the OT's loops emitted
+  nothing: SNRM overall, ATTNDR and the two ACTATP values only. The runner
+  now calls P:917c as well.
+- **ACTATP sat at the floor.** Three of the four values read −20.0 dBm,
+  the clamp at the end of the conversion (OT P:9fa3, `cmp #ffff38`). The
+  conversion sums PSD × gain² over the band's tones. It adds 36.3 dB for
+  the 4.3125 kHz tone spacing and subtracts 40.0 dB, plus 3 dB for
+  8.625 kHz spacing. Each value comes from its own job:
+
+  | Value | OT | RT | Reads |
+  | --- | --- | --- | --- |
+  | Downstream (X:6da1) | near-end, P:5600 | far-end, P:5b67 (from P:5b51) | PSD X:16d4 |
+  | Upstream (X:6da2) | far-end, P:5425 (from P:5409) | near-end, P:5cea | PSD X:308a |
+
+  The jobs walk a band list of first tones (X:16b4 downstream, X:16b9
+  upstream). The firmware builds it from the band plan (OT P:65c3/P:6597,
+  RT P:6ad3/P:6aa7), but the bench writes the band plan directly, so the
+  lists held tone 0. The PSD lookup (P:0694) then rejected every tone. The
+  OT's near-end downstream value, computed in the replay, read −12.5 dBm,
+  1.3 dB low: as if only tones 33–127 counted (10·log10(95/128)). The gains come from
+  the bit tables, so the runner now builds the lists and runs the jobs
+  once the gains exist:
+  - the far-end jobs right after each receiver allocates;
+  - the near-end jobs after the PMD messages.
+
+  The far-end jobs also write Y:100, which is why they run after the
+  allocator has used the estimate. In the firmware they run during channel
+  analysis, when the tables presumably still hold the MEDLEY gains. G.993.2
+  11.4.1.1.8 asks for the assigned gains.
+
+The results agree with the bench in both directions:
+
+- **Downstream:** −56.5 dBm/Hz over 128 tones at gain 0x80 (−12 dB)
+  integrates to −11.1 dBm. Both sides report −11.2 dBm.
+- **Upstream:** −52.4 dBm/Hz over 128 tones integrates to about +5 dBm
+  before the near-unity gains. Both sides report +4.7 dBm.
+
+`test_award_endpoints_swap_both_directions` checks both endpoints' Single
+Read ACKs octet for octet.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets
