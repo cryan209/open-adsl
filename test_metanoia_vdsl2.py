@@ -463,6 +463,71 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(ports[0].ethernet.delivered, [before, across, after])
             self.assertEqual(ports[0].ethernet.rejected, 0)
 
+    def test_award_ot_transmits_downstream_bit_swap(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32, ptm_only=True)
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        ds, us = range(33, 161), range(870, 998)
+        # The downstream table is 15 bits on every tone but 33 (0 bits):
+        # move one bit each from tones 34 and 35 onto tone 33.
+        changes = [(34, 0x200, 14), (35, 0x200, 14), (33, 0x200, 2)]
+        request = olr.request_type1(changes)
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            before = native.peek(ot, "X", native.peek(ot, "X", 0x183b)[0], 4)
+            self.assertEqual(before, [0x200, 0xf200, 0xf200, 0xf200])
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            swap = native.FirmwareTxSwap(ot, request, profile, slot_driven=True)
+            paths = (native.payload(down, ot[0], ds, None, *ports, swap=swap, slots=ot),
+                     native.payload(up, rt[0], us, None, *reversed(ports), slots=rt))
+            frames = [native.ethernet_frame(1518, 0, seq) for seq in range(3)]
+            for n in range(1, 800):
+                if n == 1:
+                    ports[0].ethernet.send(frames[0])
+                if swap.syncflag is not None and n == swap.syncflag + 7:
+                    ports[0].ethernet.send(frames[1])
+                if swap.rx_switch is not None and n == swap.rx_switch + 16:
+                    ports[0].ethernet.send(frames[2])
+                next(clock)
+                if n == 4:
+                    # The host stands in for the RT's requester: the frame
+                    # crosses the upstream PMS-TC overhead to the OT guest.
+                    ports[1].wire += eoc_frame(request, priority="high")
+                for path in paths:
+                    next(path)
+                if len(ports[1].ethernet.delivered) == 3:
+                    break
+            ot[1].sendall(b"EOC\n")
+            self.assertEqual(ot[2]().split()[-1], (b"\0\0" + request).hex())
+            # The OT's OLR task (P:ad99) staged the change in its working
+            # table, and no EOC reply: the Syncflag is the acceptance.
+            after = native.peek(ot, "X", native.peek(ot, "X", 0x183b)[0], 4)
+            self.assertEqual(after, [0x2200, 0xe200, 0xe200, 0xf200])
+            # The task set X:14 bit 11; the next Sync handler (P:68c6)
+            # toggled the transmit polarity, bit 14, and the OT wrote the
+            # flipped Sync command 2 symbols after its slot (254). It wrote
+            # the new PHY table and bank select at 266. On the slot-driven
+            # line the command applies at the next slot (511) and the bank
+            # at the switch point.
+            self.assertEqual(swap.commands, [(256, 0), (513, 0)])
+            self.assertEqual(swap.syncflag, 511)
+            self.assertEqual(swap.bank_write, 266)
+            self.assertEqual(swap.tx_switch, swap.syncflag + 1 + olr.SWITCH_SYMBOL)
+            self.assertEqual(swap.rx_switch, swap.tx_switch)
+            self.assertEqual(swap._tx_table, swap._rx_table)
+            self.assertEqual([(k, swap._tx_table[k-1].bits) for k in (33, 34, 35, 36)],
+                             [(33, 2), (34, 14), (35, 14), (36, 15)])
+            self.assertFalse(native.peek(ot, "X", 0x14)[0] & 0x4000)
+            self.assertEqual(ports[1].ethernet.delivered, frames)
+            self.assertEqual(ports[1].ethernet.rejected, 0)
+
     def test_two_dsp_discovery(self):
         for image in (AWARD, XENOS):
             with self.subTest(image=image.name):

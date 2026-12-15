@@ -395,10 +395,12 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             }
         }
         // OLR updates the training flags; the persistent SHOWTIME mode
-        // and both line-lock checks must still hold.
-        // X:14 bit 18 is the received Sync polarity once the detector runs.
-        const auto showtimeFlags=lineTimerVector && mem.get(MemArea_X,0x4060) ? 0x4000 :
-            link.handledOlr() ? 0x40000 : 0x44000;
+        // and both line-lock checks must still hold. X:14 bit 14 is the
+        // transmit Sync polarity, which a Syncflag after an accepted OLR
+        // toggles (OT P:68d4); bit 18 is the received Sync polarity once
+        // the detector runs.
+        const auto showtimeFlags=(link.handledOlr() ? 0 : 0x4000) |
+            (lineTimerVector && mem.get(MemArea_X,0x4060) ? 0 : 0x40000);
         if ((mem.get(MemArea_X,0x6c6c)&10)!=10 ||
             (mem.get(MemArea_X,0x6c35)&0x300)!=0x300 ||
             (mem.get(MemArea_X,0x14)&showtimeFlags)!=showtimeFlags ||

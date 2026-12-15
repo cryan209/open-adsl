@@ -967,6 +967,44 @@ The delays add up to 257 symbols, one superframe. The per-symbol receive
 work at 0x7763 and 0x778a returns X:22 to 0x73ce, so X:22 cycles
 0x7763, 0x73ce, 0x778a, 0x73ce, then 0x3c3 until the next superframe.
 
+### Award OT transmitting a downstream bit swap
+
+`test_award_ot_transmits_downstream_bit_swap` runs the other direction:
+the OT guest is the transmitter. The downstream table has 15 bits on every
+tone except tone 33 (0 bits), so the request moves one bit each from tones
+34 and 35 onto tone 33. The host stands in for the RT's requester. It adds
+the Type 1 frame to the RT port's outgoing overhead at symbol 4, and the
+upstream PMS-TC carries it to the OT guest.
+
+- The OT's OLR task P:ad99 stages the change in its working table (X:183b)
+  and sends no EOC reply. In G.993.2 the Syncflag is the acceptance. The
+  task ends by setting X:14 bits 10 and 11.
+- At the next Sync, P:68c6 clears bit 11 and toggles X:14 bit 14, the
+  transmit Sync polarity. It then sets the Sync handler X:29 to P:6b42
+  (polarity 0) or P:6b3f (polarity 3). The transmit symbol handler (P:4456)
+  calls X:29, which writes the polarity into the symbol word X:1. The handler
+  then copies X:1 to the PHY command register Y:fffa0a: 0x0a for a data
+  symbol, 0x0e or 0x3e for a Sync. The OT writes the flipped command at 256
+  and the new 128-tone PHY table and bank select at 266, ten symbols later.
+- The OT's Sync slot (X:a bit 1) is at 254 + 257k, the same as the RT's. The
+  RT writes its Sync command and bank select 16 symbols before its slot.
+  The OT writes them 2 symbols after its slot. On the slot-driven line the
+  command applies at the next slot, so the Syncflag goes out at 511 and the
+  bank switches at 521. A line engine that sent Sync on the command symbol
+  would give 256 and 266. Both readings keep the G.993.2 spacing, and the
+  bench cannot tell them apart. The test uses the slot-driven model chosen
+  for the RT.
+- The model receiver finds the flipped Sync independently. It applies the
+  requested map at the same symbol as the guest's PHY table, which holds
+  tone 33 at 2 bits and tones 34 and 35 at 14. Three 1,518-byte downstream
+  Ethernet frames arrive intact: one before, one across and one after the
+  switch.
+
+The runner's SHOWTIME guard used to require X:14 bit 14 on the OT whenever
+its Sync detector ran, so the OT's own Syncflag stopped the clock (exit 59).
+The guard now drops bit 14 once an OLR has been handled and bit 18 once the
+detector runs.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets
