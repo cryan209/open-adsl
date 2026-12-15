@@ -683,6 +683,52 @@ callback left pending by the replay, so the fixture's first upstream Sync
 is at harness tick 1009 and the switch at tick 1019. Those are fixture
 coordinates, not a claim about live training or absolute line phase.
 
+### Award OT Sync detector: inputs still missing
+
+`python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_ot_sync_detector_inputs`
+records why the OT firmware does not yet detect Syncflag itself. The
+runner now keeps the line memory behind Y:ffffcd (address, auto-increment)
+and Y:ffffcc (data) instead of discarding writes. `PEEK X|Y|P addr n` and
+`LINE addr n` read guest RAM and that memory without side effects.
+
+What the Award OT image does, from static reading (addresses hexadecimal):
+
+- The RX tail at P:386b copies Y:a bit 1 into X:17 bit 4. Y:a is never
+  written by the image, so it is taken to be a line-engine status word.
+  Bit 1 marks the Sync symbol: the data-path jobs at P:3457, 3509, 3548,
+  3590 and 35cb return early when it is set. The next RX interrupt calls
+  the detector at P:3675 (from P:381d).
+- For each of X:4060 tones the detector reads two words at
+  `0x100000 + 2*X:4068[i]` and two at `0x101700` or `0x106a00` (Y:a bit 7)
+  `+ 2*X:408b[i]` (taken to be FFT output and FEQ coefficient). It keeps the
+  quadrant of their complex product and counts matches against two
+  patterns at X:4062/4063. The better count goes to X:407a/407b. At or above
+  threshold X:4061 it sets X:14 bit 10; a polarity change toggles X:14 bit 12
+  and, if an OLR request is pending (X:31 bit 2 and Y:22 bit 2), sets bit 13.
+  Otherwise it counts an unexpected flip in X:4095.
+- On bit 13 it loads the switch countdown X:3a59 from X:3a58 (10 once the
+  fixture request is sent). When the countdown expires, P:3834 toggles X:a and Y:a bits 6
+  and 7, the receive bank selects.
+- P:7891 builds the staged tables X:406d onwards: the strongest tones from
+  the receive bit table (Y:d00 when X:1b is 15, else X:183c), up to
+  min(X:351c, 5) of them, and the polarity patterns X:4071 to X:4074.
+  P:7964 maps the tones through line memory at 0x120000 or 0x120c00
+  (Y:a bit 8) using the RX job at P:349c, and P:7993 commits.
+
+In the replayed state none of these inputs exist. The OT never ran its
+receive allocator at P:2859. That routine writes Y:d00, the tone map
+source at Y:100 (uploaded by the job at P:33fe), and X:428b, which becomes
+X:351c. Its loops are sized by X:7f50, which is zero in the OT, so calling it
+does nothing. The host supplied X:183c instead. Line memory holds only the
+guest's 0x1081xx register writes from training. The tone map, FEQ and FFT
+regions are empty.
+
+The next step is to feed host-measured upstream SNR into the OT's own
+allocator so that the guest writes its receive tables and tone map. Then
+the bench can supply received Sync-symbol FFT samples and the Y:a Sync
+flag. Writing the detector tables from the host would bypass the logic
+under test.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets

@@ -447,6 +447,26 @@ def synchronize(line, decisions, tones):
     return recovered
 
 
+def peek(endpoint, area, address, count=1):
+    """Read guest X, Y or P RAM from a clocked runner without side effects."""
+    _, host, receive = endpoint
+    host.sendall(f"PEEK {area} {address:x} {count}\n".encode())
+    tag, *words = receive().split()
+    if tag != "PEEK" or len(words) != count:
+        raise RuntimeError("runner did not answer PEEK")
+    return [int(word, 16) for word in words]
+
+
+def line_words(endpoint, address, count=1):
+    """Read the line memory the guest reaches through Y:ffffcd/cc."""
+    _, host, receive = endpoint
+    host.sendall(f"LINE {address:x} {count}\n".encode())
+    tag, *words = receive().split()
+    if tag != "LINE" or len(words) != count:
+        raise RuntimeError("runner did not answer LINE")
+    return [int(word, 16) for word in words]
+
+
 def enable_olr(endpoint):
     _, host, receive = endpoint
     host.sendall(b"OLR\n")

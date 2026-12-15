@@ -5,6 +5,7 @@
 #include "ptm.h"
 #include <cstdio>
 #include <cstring>
+#include <map>
 #include <set>
 #include <string>
 #include <vector>
@@ -27,6 +28,19 @@ public:
     }
 };
 static BoardIo board;
+// Y:ffffcd selects a word in the line engine's memory and Y:ffffcc
+// transfers successive words. Retain guest writes; unwritten words read 0.
+struct LineMemory {
+    TWord address=0;
+    std::map<TWord,TWord> words;
+    TWord peek(TWord at) const {
+        auto it=words.find(at&0xffffff);
+        return it==words.end() ? 0 : it->second;
+    }
+    TWord read() { return peek(address++); }
+    void write(TWord value) { words[address++&0xffffff]=value&0xffffff; }
+};
+static LineMemory lineMemory;
 class LineIo : public PeripheralsNop {
     TWord rxControl=0, coefficientAddress=0, coefficientWord=0;
     TWord modulationCommand=0, modulationAddress=0, modulationControl=0;
@@ -35,12 +49,16 @@ class LineIo : public PeripheralsNop {
     std::array<bool,0x3000> uploaded{};
 public:
     TWord read(TWord addr,Instruction) override {
+        if (addr==0xffffcc) return lineMemory.read();
+        if (addr==0xffffcd) return lineMemory.address;
         if (addr==0xfffff9) return coefficientService ? 0x800000 : 0;
         if (addr==0xfffffc) return coefficients[coefficientAddress][coefficientWord++&1];
         if (addr==0xffffeb) return modulationControl;
         return addr==0xffffe7 ? rxControl : 0;
     }
     void write(TWord addr,TWord value) override {
+        if (addr==0xffffcd) lineMemory.address=value&0xffffff;
+        if (addr==0xffffcc) lineMemory.write(value);
         if (addr==0xfffffd) {
             coefficientAddress=value&0x7fff;
             coefficientWord=0;
@@ -81,14 +99,16 @@ public:
     TWord regs[512]={};
     TWord read(EMemArea area,TWord a) override {
 #ifdef META_PTM_RTL
-        if (area==MemArea_Y && a==0xfffffc) return lineIo.read(a,Instruction{});
+        if (area==MemArea_Y && (a==0xfffffc || a==0xffffcc || a==0xffffcd))
+            return lineIo.read(a,Instruction{});
 #endif
         return area==MemArea_Y && a>=0xfffb00 && a<0xfffd00 ? regs[a-0xfffb00] : 0;
     }
     void write(TWord,TWord) override {}
     void write(EMemArea area,TWord a,TWord v) override {
 #ifdef META_PTM_RTL
-        if (area==MemArea_Y && (a==0xfffffc || a==0xfffffd || a==0xffffec || a==0xfffa0a))
+        if (area==MemArea_Y && (a==0xfffffc || a==0xfffffd || a==0xffffec || a==0xfffa0a ||
+                                a==0xffffcc || a==0xffffcd))
             lineIo.write(a,v);
 #endif
         if (area==MemArea_Y && a>=0xfffb00 && a<0xfffd00) {
@@ -223,6 +243,31 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         }
         if (olrClock && strcmp(line,"PHYTX\n")==0) {
             lineIo.reportTx(transmitTones);
+            fflush(stdout);
+            continue;
+        }
+#endif
+        if (strncmp(line,"PEEK ",5)==0) {
+            // Read-only RAM inspection for tests: PEEK X|Y|P <hex addr> <count>.
+            char area=0;
+            unsigned addr=0,count=0;
+            if (sscanf(line+5,"%c %x %u",&area,&addr,&count)!=3 || !count || count>256 ||
+                addr+count>0x20000 || !strchr("XYP",area)) return 77;
+            const auto space=area=='X' ? MemArea_X : area=='Y' ? MemArea_Y : MemArea_P;
+            printf("PEEK");
+            for (unsigned i=0;i<count;++i) printf(" %x",mem.get(space,addr+i));
+            puts("");
+            fflush(stdout);
+            continue;
+        }
+#ifdef META_PTM_RTL
+        if (strncmp(line,"LINE ",5)==0) {
+            // Read-only view of the line memory behind Y:ffffcd/cc.
+            unsigned addr=0,count=0;
+            if (sscanf(line+5,"%x %u",&addr,&count)!=2 || !count || count>256 || addr+count>0x1000000) return 77;
+            printf("LINE");
+            for (unsigned i=0;i<count;++i) printf(" %x",lineMemory.peek(addr+i));
+            puts("");
             fflush(stdout);
             continue;
         }

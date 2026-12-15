@@ -224,6 +224,29 @@ class NativeSelection(unittest.TestCase):
             # this RAM readback does not prove Syncflag or on-wire activation.
             self.assertEqual(after, [0xd200, 0xf200] + before[2:])
 
+    def test_award_ot_sync_detector_inputs(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32, ptm_only=True)
+        with native.clocked(central, histories[0]) as ot:
+            native.enable_olr(ot)
+            # The line memory behind Y:ffffcd/cc keeps what the guest wrote
+            # during its replay instead of discarding it.
+            self.assertEqual(native.line_words(ot, 0x1081b9), [0xb8000])
+            self.assertEqual(native.line_words(ot, 0x1081c1, 17)[::8], [0x170000, 0x228000, 0xffff00])
+            # The OT Sync detector at P:3675 has no inputs yet: the line
+            # flag Y:a bit 1 never arms it, the tables at X:4060 are empty,
+            # and the skipped receive allocator (P:2859) left both its tone
+            # count (X:7f50) and detection tone count (X:351c) at zero.
+            self.assertEqual(native.peek(ot, "Y", 0xa)[0] & 2, 0)
+            self.assertEqual(native.peek(ot, "X", 0x4060, 2), [0, 0])
+            self.assertEqual(native.peek(ot, "X", 0x351c), [0])
+            self.assertEqual(native.peek(ot, "X", 0x7f50), [0])
+            # The receive table the host supplied is present.
+            self.assertEqual(native.peek(ot, "X", 0x3287), [128])
+            self.assertEqual(native.peek(ot, "X", 0x183c, 4), [0xe200, 0xe200, 0xe200, 0xd200])
+
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()
         central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
