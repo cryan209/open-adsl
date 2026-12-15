@@ -150,10 +150,13 @@ class NativePilot:
 
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
         monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
-        native_final=False, **options):
+        native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
+    if allow_nokia_pilot and not native_rbg:
+        raise ValueError("Nokia pilot compatibility is only for unmodified native R-B&G")
+    native_final |= native_rbg
     handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
                                 noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
     if monitor:
@@ -169,7 +172,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         detector.reverb = build_reverb(detector.native)
         options["remote_first_reverb"] = detector.reverb.samples
     native_bits_gains |= native_final
-    native_bigi |= native_bits_gains
+    native_bigi |= native_bits_gains or native_rate2
     native_medley |= native_bigi
     if native_messages or native_medley:
         from .training_messages import NativeMessages1
@@ -195,6 +198,24 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
 
         detector.final_messages = NativeFinalMessages(detector.messages)
         options["remote_c_final"] = detector.final_messages.receive
+    if native_rbg:
+        options["remote_down_reply"] = detector.bigi.wire_reply
+        if allow_nokia_pilot:
+            options["down_pilot_tolerance_db"] = 1.0
+    if native_rate2:
+        from .training_reply import capture_rate2
+
+        detector.rate2_replies = []
+
+        def rate2_reply(margin, option, attenuation):
+            chosen = detector.medley.selections[-1]
+            if chosen.exchange != "adaptive" or option != chosen.option:
+                raise RuntimeError("native R-RATES2 called before adaptive selection")
+            result = capture_rate2(detector.bigi.probes[margin], option, chosen.required_bits, attenuation)
+            detector.rate2_replies.append(result)
+            return result
+
+        options["remote_rate2_reply"] = rate2_reply
     result = gdmt_init.run(delay_samples=delay, reverse_delay=reverse_delay,
                            gain=gain, reverse_gain=reverse_gain, noise=noise, ghs=handshake,
                            remote_pilot_factory=lambda: detector, max_restarts=0, **options)
@@ -211,35 +232,41 @@ def main():
     parser.add_argument("--native-bigi", action="store_true", help="use firmware bit budget during rate exchange")
     parser.add_argument("--native-bits-gains", action="store_true", help="also use the native B&G allocator")
     parser.add_argument("--native-final", action="store_true", help="also decode and validate C-MSG2/C-RATES2/C-B&G in firmware")
+    parser.add_argument("--native-rbg", action="store_true", help="transmit the original firmware R-B&G and CRC")
+    parser.add_argument("--allow-nokia-pilot", action="store_true", help="lab-only: accept a pilot within 1 dB of RMS")
+    parser.add_argument("--native-rate2", action="store_true", help="transmit native R-MSG2/R-RATES2 and both CRCs")
     args = parser.parse_args()
     result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
-                        native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final)
+                        native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
+                        allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
     if args.monitor:
         print(f"Native FEQ gain: {pilot.feq_gain:.6g}; words {pilot.feq_words.hex()}; timer {pilot.timer_request}")
     if args.native_reverb:
         print(f"Native R-REVERB1: {len(pilot.reverb.bins)} active tones, {len(pilot.reverb.schedule)} uploaded words")
-    if args.native_messages or args.native_medley or args.native_bigi or args.native_bits_gains or args.native_final:
+    if args.native_messages or args.native_medley or args.native_bigi or args.native_bits_gains or args.native_final or args.native_rbg:
         print(f"Native C-MESSAGES1 accepted: {[c.accepted for c in pilot.messages.checks]}")
         for check in pilot.messages.checks:
             if check.parameters:
                 p = check.parameters
                 print(f"Native parameters: {p.max_bits} bits/tone, {p.psd_dbm_hz} dBm/Hz, "
                       f"{p.target_margin} dB target margin, framing {p.framing}")
-    if args.native_medley or args.native_bigi or args.native_bits_gains or args.native_final:
+    if args.native_medley or args.native_bigi or args.native_bits_gains or args.native_final or args.native_rbg:
         print(f"Native MEDLEY: {pilot.medley.symbols} symbols, choices {pilot.medley.selections}")
-    if args.native_bigi or args.native_bits_gains or args.native_final:
+    if args.native_bigi or args.native_bits_gains or args.native_final or args.native_rbg:
         for margin, result_bigi in pilot.bigi.results.items():
             print(f"Native Bigi at {margin} dB margin: {result_bigi.supported_bits} gross bits, "
                   f"{sum(b != 0 for b in result_bigi.budget_bits)} loaded tones")
-    if args.native_final:
+    if args.native_final or args.native_rbg:
         print(f"Native final training outcomes: {[c.outcome for c in pilot.final_messages.checks]}")
         for probe in pilot.bigi.probes.values():
             if probe.reply:
-                print(f"Captured native R-B&G (not transmitted): pilot gain {probe.reply.pilot_gain}, "
+                print(f"Native R-B&G: pilot gain {probe.reply.pilot_gain}, "
                       f"RMS data gain {probe.reply.rms_gain}; data tones match: {probe.reply.data_tones_match}")
+    if args.native_rate2:
+        print(f"Native R-MSG2: {[header for _, header in pilot.rate2_replies]}")
     print(f"Hybrid bench (software after native checkpoints): {result.central} / {result.remote}; {result.rates}")
 
 

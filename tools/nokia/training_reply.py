@@ -55,3 +55,51 @@ def capture_reply(probe, reference, pilot):
         n.cpu.hook_del(hook)
         for address, original in slots:
             n._w32(address, original)
+
+
+def capture_rate2(probe, option, required_bits, attenuation):
+    """Compose native R-MSG2/R-RATES2 with the checkpoint's selected rate.
+
+    The receive-channel slot normally holds the measured loop attenuation.
+    This checkpoint supplies it from the simulated line rather than faking
+    the missing hardware measurement path.
+    """
+    from struct import pack
+    from unicorn import UC_HOOK_CODE
+    from gdmt_messages import R_MSG2, parse_pattern, value_of
+
+    n, itf, channel = probe.n, probe.itf, probe.channel
+    channel_slot = itf + 0x70
+    original = n._r32(channel_slot)
+    saved = bytes(n.cpu.mem_read(channel + 0x48, 0x10))
+    queued = False
+
+    def stop_at_scheduler(cpu, _address, _size, _user):
+        nonlocal queued
+        queued = True
+        cpu.reg_write(n.arm.UC_ARM_REG_PC, 0x2E0F3)
+
+    hook = n.cpu.hook_add(UC_HOOK_CODE, stop_at_scheduler, begin=0x2E0E2, end=0x2E0E2)
+    try:
+        n._w32(channel_slot, channel)
+        for off, value in ((0x48, option - 1 if option else 5), (0x54, required_bits), (0x56, attenuation)):
+            n.cpu.mem_write(channel + off, pack("<H", value))
+        with probe._full_rate_annex_a():
+            reply = n._call(0x160BC, 0, itf)
+            n._call(0x2E030, reply)
+        if not queued:
+            raise RuntimeError("no native R-MSG2/R-RATES2 scheduler dispatch")
+        banks = bytes(n.cpu.mem_read(reply + 0x14, 18))
+        if banks[::2] != banks[1::2]:
+            raise RuntimeError("native R-MSG2/R-RATES2 banks differ")
+        wire = bytes(NativeMedley._pair_swap(b) for b in banks[::2])
+        bits = bytes_to_bits(wire)
+        header = R_MSG2.decode(check_crc(bits[:48], "native R-CRC3"), "R-MSG2")
+        selected = parse_pattern(value_of(check_crc(bits[48:], "native R-CRC4")))
+        if selected != option or header["attenuation"] != attenuation:
+            raise RuntimeError("native R-MSG2/R-RATES2 disagrees with the checkpoint selection")
+        return wire, header
+    finally:
+        n.cpu.hook_del(hook)
+        n._w32(channel_slot, original)
+        n.cpu.mem_write(channel + 0x48, saved)

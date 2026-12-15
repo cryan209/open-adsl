@@ -759,6 +759,7 @@ class Endpoint:
         self.r_msg_bins = annex_b.R_MSG if self.isdn else R_MSG_CARRIERS
         self.trace = trace
         self._maintenance = None
+        self.down_pilot_tolerance_db = 0.0
         self.stm = False            # STM rather than ATM transport (from G.hs).
         self.rx_pos = self.tx_time = 0
         self.rx_time = 0
@@ -770,6 +771,11 @@ class Endpoint:
         self.cp_tx = False
         self.far_segue1 = None
         self.rates = {}
+
+    def sync_gain(self, table, *, downstream):
+        if downstream and self.down_pilot_tolerance_db:
+            return table[self.pilot - 1].gain / bitloading.UNITY
+        return psd.gsync(table)
 
     def log(self, time, text):
         self.trace.append((time, text))
@@ -858,7 +864,7 @@ class Endpoint:
             self.side, scale, self.n_pcb if self.side == "C" else 0, self.profile.tx_clip_db,
             reduced_next=self.side == "C" and self.profile.c_reduced_next, annex=self.annex)
         # The sync reference level is fixed at initialization (A.1.2.3.4).
-        monitor.g_sync = psd.gsync(table)
+        monitor.g_sync = self.sync_gain(table, downstream=self.side == "C")
         syncs = {}
         self.tx_frame_times = []        # Sample time each data frame's symbol starts.
         sampler = self.link_out.sampler
@@ -953,7 +959,7 @@ class Endpoint:
                 sink = NumberedCells()
                 cells[name, i].on_cell = sink.push
                 numbered.append(sink)
-        g_sync = psd.gsync(table)
+        g_sync = self.sync_gain(table, downstream=self.side == "R")
         sampler = self.link_in.sampler
         timing = (clock_recovery.TimingLoop(rate=self.training_rate)
                   if sampler and self.profile.clock_recovery else None)
@@ -1416,9 +1422,16 @@ class Central(Endpoint):
             raise MessageError("R-B&G does not carry the selected downstream rate")
         if any(e.bits == 1 or e.bits > self.profile.n_down_max for e in table):
             raise MessageError("R-B&G exceeds the downstream constellation limits")
-        gsync = round(sum(e.gain for e in loaded) / len(loaded))
-        if table[self.pilot - 1] != bitloading.Entry(0, gsync):
-            raise MessageError("R-B&G pilot entry must be b=0, g=gsync")
+        expected = round(psd.gsync(table) * bitloading.UNITY)
+        pilot = table[self.pilot - 1]
+        if pilot.bits or not pilot.gain or not loaded or any(not e.gain for e in loaded):
+            raise MessageError("R-B&G has an invalid pilot or data gain")
+        if pilot.gain != expected:
+            delta = 20 * math.log10(pilot.gain / expected)
+            if abs(delta) > self.down_pilot_tolerance_db:
+                raise MessageError("R-B&G pilot entry must be b=0, g=gsync")
+            self.log(self.rx_pos, f"R-B&G interoperability: using advertised pilot gain "
+                     f"{pilot.gain} (RMS {expected}, {delta:+.2f} dB)")
 
 
 class Remote(Endpoint):
@@ -1435,6 +1448,8 @@ class Remote(Endpoint):
         self.rate_selector = None
         self.down_capacity = None
         self.down_allocate = None
+        self.down_reply = None
+        self.rate2_reply = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1536,11 +1551,17 @@ class Remote(Endpoint):
             selected = round(bitloading.margin_for(self.snr_without_pilot(), down_bits,
                                                    max_bits=self.c_msg1["max_bits"],
                                                    **self.code))
-        msg2 = R_MSG2.encode(attenuation=half_db(attenuation, 7), margin=min(31, selected),
-                             bmax=min(4095, bmax))
+        if self.rate2_reply is None:
+            msg2 = R_MSG2.encode(attenuation=half_db(attenuation, 7), margin=min(31, selected),
+                                 bmax=min(4095, bmax))
+            bits = with_crc(msg2) + with_crc(bits_of(select_pattern(choice), 8))
+        else:
+            wire, report = self.rate2_reply(margin, choice, half_db(attenuation, 7))
+            bits = bytes_to_bits(wire)
+            bmax, selected = report["bmax"], report["margin"]
         self.rates.update(down_bmax=bmax, down_margin=selected)
-        bits = (flipped(with_crc(msg2), "R-MSG2", p.faults)
-                + flipped(with_crc(bits_of(select_pattern(choice), 8)), "R-RATES2", p.faults))
+        bits = (flipped(bits[:48], "R-MSG2", p.faults)
+                + flipped(bits[48:], "R-RATES2", p.faults))
         yield from self.send_bytes(bits, {0: "R-MSG2", 4: "R-CRC3", 6: "R-RATES2", 7: "R-CRC4"})
         if not choice:
             self.reset("no downstream option in C-RATES-RA can be implemented")
@@ -1563,7 +1584,11 @@ class Remote(Endpoint):
                       if s is not None and s > IN_BAND_SNR])
         else:
             self.down_table = self.down_allocate(down_bits, margin, self.coded)
-        bg = with_crc(bytes_to_bits(bitloading.encode("r", self.down_table)))
+        if self.down_reply is None:
+            bg = with_crc(bytes_to_bits(bitloading.encode("r", self.down_table)))
+        else:
+            wire, self.down_table = self.down_reply(margin)
+            bg = bytes_to_bits(wire)
         yield from self.send_bytes(flipped(bg, "R-B&G", p.faults), {0: "R-B&G", 510: "R-CRC5"})
 
         if not (yield from self.wait(lambda: self.c_segue3, "R-REVERB6", "C-SEGUE3", 0)):
@@ -1911,7 +1936,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
                remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None,
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
-               remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None):
+               remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
+               remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -1972,6 +1998,11 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r.rate_selector = remote_rate_selector
     r.down_capacity = remote_down_capacity
     r.down_allocate = remote_down_allocate
+    r.down_reply = remote_down_reply
+    r.rate2_reply = remote_rate2_reply
+    if not 0 <= down_pilot_tolerance_db <= 1.0:
+        raise ValueError("invalid simulated downstream pilot tolerance")
+    c.down_pilot_tolerance_db = r.down_pilot_tolerance_db = down_pilot_tolerance_db
     if up.clock_training and profile.clock_recovery and clock_rates:
         for end in (c, r):
             end.training_rate = clock_rates[end.side]

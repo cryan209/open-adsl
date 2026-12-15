@@ -436,19 +436,38 @@ The bench consumes those native rows on carriers 7–29; other entries come
 from the CRC-validated wire payload. Corrupting any of the three blocks on
 both banks in the waveform prevents Showtime.
 
-The same run captures the firmware's R-B&G builder (`0x2dc80`) before the
-scheduler sends its 512 symbols. Its data-tone bits and gains match the
-working bench output and its CRC validates. The current checkpoint still
-has a pilot-gain discrepancy, so the native buffer is not transmitted.
-In a 6144/256 kbps run it emitted pilot gain 483, while the data-tone
-gains imply 529 by the RMS definition in
-[G.992.1 Annex A.1.2.3.4](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items#page=141).
-A write trace shows the idle-tone gain routine at `0x9abc` writes
-−0.5 dB to the pilot row at `0x9b4a`; the builder simply packs the result.
-Check how the real startup configures the pilot before substituting this
-buffer for the bench's outbound reply.
+### Send the firmware’s R-B&G unchanged
 
-The bench still sends R-B&G, schedules timers, and carries the data. The
-waveform exchange is simulated, not a commercial DSLAM or copper sync.
-This remains a staged harness, not autonomous firmware training from
-cold boot.
+```sh
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-rate2 --native-rbg --allow-nokia-pilot
+```
+
+`--native-rbg` sends all 512 bytes from the original builder (`0x2dc80`),
+including the firmware-generated CRC. The bench only maps them to the
+wire symbols. The captured data tones match the previously verified
+allocation. The original idle-tone gain routine at `0x9abc` writes
+−0.5 dB to the pilot at `0x9b4a`; on the 6144/256 kbps test the builder
+then writes gain 483 (Q3.9) where the data tones imply 529. The strict
+simulated ATU-C still rejects this difference. Annex A defines sync gain
+as the RMS of the loaded-tone gains, not their arithmetic mean
+([G.992.1 A.1.2.3.4](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items#page=141)).
+
+`--allow-nokia-pilot` is a separate, lab-only peer option: accept a pilot
+gain within 1 dB of the RMS value and use the advertised value at both
+ends of the simulated downstream link. It does not change the firmware,
+the reply, or CRC and bit-count checks. Without the option, rejection is
+intentional. With it, the unchanged reply reaches simulated Showtime and
+passes 256 byte-exact AAL5 payload bytes both ways at 6144/256, 4096/256,
+and 2048/256 kbps. Corruption of the emitted reply still fails R-CRC5.
+
+`--native-rate2` also sends the Nokia's R-MSG2 and R-RATES2 (builder
+`0x2e030`), including both firmware-generated CRCs. The bench supplies
+the measured loop attenuation and the original selector's chosen option
+and required bit count to the receive-channel state. The firmware writes
+the message and the selected-rate pattern. Corrupting R-RATES2 still
+fails R-CRC4 at the simulated peer.
+
+The bench continues to compose R-MSG-RA/R-RATES-RA, schedule timers and
+carry the data. The waveform exchange is simulated,
+not a commercial DSLAM or copper sync. This remains a staged harness, not
+autonomous firmware training from cold boot.

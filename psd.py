@@ -97,9 +97,9 @@ class Rules:
 
 
 def gsync(table):
-    """A.1.2.3.4: average gi over the used (bi > 0) subcarriers, as a ratio."""
+    """A.1.2.3.4: square root of mean gi² over the used subcarriers."""
     loaded = [e.gain for e in table if e.bits]
-    return sum(loaded) / len(loaded) / UNITY if loaded else 1.0
+    return math.sqrt(sum(g*g for g in loaded) / len(loaded)) / UNITY if loaded else 1.0
 
 
 def sync_bins(side, table, g_sync, annex="A"):

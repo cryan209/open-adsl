@@ -191,6 +191,7 @@ class BigiProbe:
 
     def _fit(self, data_bits, coded, tone_rows, address, saved, baseline, target):
         from bitloading import Entry, UNITY, trellis_overhead
+        from psd import gsync
 
         n, r = self.n, self.channel
         for _ in range(8):
@@ -215,7 +216,7 @@ class BigiProbe:
                         # The firmware gain field uses signed 1/16 dB.
                         q9 = round(UNITY * 10 ** (gain / 320))
                         result[tone - 1] = Entry(bits, q9)
-                result[pilot - 1] = Entry(0, round(sum(e.gain for e in result if e.bits) / loaded))
+                result[pilot - 1] = Entry(0, round(gsync(result) * UNITY))
                 result = tuple(result)
                 if self.capture_rbg:
                     from .training_reply import capture_reply
@@ -248,3 +249,11 @@ class NativeCapacity:
 
     def fit(self, data_bits, margin, coded):
         return self.probes[margin].fit(data_bits, coded)
+
+
+    def wire_reply(self, margin):
+        """Return the firmware buffer untouched, including its CRC."""
+        reply = self.probes[margin].reply
+        if reply is None or not reply.data_tones_match:
+            raise RuntimeError("native R-B&G did not match the selected data allocation")
+        return reply.wire, reply.table

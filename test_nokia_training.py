@@ -283,7 +283,7 @@ class NokiaTrainingTests(unittest.TestCase):
                          pilot.medley.selections[-1].required_bits)
         loaded = [e.gain for e in cpe_table if e.bits]
         self.assertTrue(any(gain != UNITY for gain in loaded))
-        self.assertEqual(cpe_table[PILOT_BIN - 1].gain, round(sum(loaded) / len(loaded)))
+        self.assertEqual(cpe_table[PILOT_BIN - 1].gain, round((sum(g*g for g in loaded) / len(loaded))**0.5))
         self.assertEqual(result.downstream["aal5_packets"], (down,))
         self.assertEqual(result.upstream["aal5_packets"], (up,))
 
@@ -349,3 +349,37 @@ class NokiaTrainingTests(unittest.TestCase):
                 self.assertTrue(reply.data_tones_match)
                 self.assertEqual(reply.pilot_gain, 483)
                 self.assertGreater(reply.rms_gain, reply.pilot_gain)
+
+    def test_unmodified_firmware_reply_over_pcm(self):
+        from bitloading import encode
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+        for allow, fault in ((False, None), (True, "R-B&G"), (True, "R-RATES2"), (True, None)):
+            profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,),
+                              faults=frozenset({fault}) if fault else frozenset())
+            result, pilot = run(self.image, monitor=True, native_reverb=True,
+                                native_rbg=True, allow_nokia_pilot=allow, native_rate2=True, profile=profile)
+            wire, header = pilot.rate2_replies[0]
+            self.assertEqual(len(wire), 9)
+            self.assertEqual(header["bmax"], 2774)
+            if fault == "R-RATES2":
+                self.assertFalse(result.showtime)
+                self.assertIn("R-CRC4", result.central_reason)
+                continue
+            reply = pilot.bigi.probes[6].reply
+            self.assertEqual((reply.pilot_gain, reply.rms_gain), (483, 529))
+            if not allow:
+                self.assertFalse(result.showtime)
+                self.assertEqual(result.central_reason, "R-B&G pilot entry must be b=0, g=gsync")
+            elif fault:
+                self.assertFalse(result.showtime)
+                self.assertIn("R-CRC5", result.central_reason)
+            else:
+                self.assertTrue(result.link_up, result.trace[-20:])
+                self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (6144, 256))
+                self.assertEqual(result.down_table, (reply.table, reply.table))
+                self.assertEqual(encode("r", result.down_table[0]), reply.wire[:-2])
+                self.assertEqual(result.downstream["aal5_packets"], (down,))
+                self.assertEqual(result.upstream["aal5_packets"], (up,))

@@ -47,6 +47,10 @@ class MaskTests(unittest.TestCase):
 
 
 class SteadyStateTests(unittest.TestCase):
+    def test_sync_amplitude_is_rms_of_loaded_tones(self):
+        self.assertAlmostEqual(psd.gsync((E(4, 256), E(4, 768), E(0, 512))),
+                               math.sqrt((0.5**2 + 1.5**2) / 2))
+
     def monitor(self, table, data, sync, g_sync=1.0):
         m = psd.TransmitMonitor("C", DOWN_SCALE)
         m.g_sync = g_sync
