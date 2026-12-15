@@ -1427,6 +1427,8 @@ class Remote(Endpoint):
     def __init__(self, *args):
         super().__init__(*args)
         self.pilot_detector = None
+        self.first_reverb = None
+        self.c_messages1_decoder = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1445,6 +1447,8 @@ class Remote(Endpoint):
             if name == "R-ECT" and self.canceller:
                 kind = "reverb"         # Vendor-defined (10.5.4): wideband for EC training.
             signal = {"reverb": r_reverb(self.annex), "segue": r_segue(self.annex), "quiet": SILENCE}[kind]
+            if name == "R-REVERB1" and self.first_reverb is not None:
+                signal = self.first_reverb
             for i in range(start, end):
                 yield signal, name if i == start else None
 
@@ -1673,8 +1677,10 @@ class Remote(Endpoint):
         self.log(self.rx_pos, "aligned to C-RATES1 cyclic prefix")
 
         eq = self.eq
-        bits = self.bits_1(eq, (yield from self.read_symbols(1072)))
+        symbols = yield from self.read_symbols(1072)
         try:
+            bits = (self.bits_1(eq, symbols) if self.c_messages1_decoder is None
+                    else self.c_messages1_decoder(eq, symbols))
             if bits_to_bytes(bits[:32]) != PREFIX:
                 raise MessageError("C-RATES1 prefix error")
             self.c_rates1 = decode_c_rates(bits_to_bytes(check_crc(bits[32:1008], "C-CRC1")))
@@ -1871,13 +1877,14 @@ def _simulate(c, r, stop, limit):
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
                clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
-               remote_pilot_factory=None):
+               remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
     reverse_ values the downstream path. With until="training" the run stops
     at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
-    An optional remote_pilot_factory replaces only the initial pilot detector.
+    Optional remote hooks supply a pilot detector, R-REVERB1 PCM, or a first
+    training-message decoder. Other protocol stages are unchanged.
     """
     if profile.annex not in ("A", "B"):
         raise ValueError("initialization supports Annex A or B")
@@ -1921,6 +1928,10 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r = Remote(profile, down, up, trace)
     if remote_pilot_factory is not None:
         r.pilot_detector = remote_pilot_factory()
+    if remote_first_reverb is not None and len(remote_first_reverb) != N:
+        raise ValueError("R-REVERB1 override requires one DMT symbol")
+    r.first_reverb = remote_first_reverb
+    r.c_messages1_decoder = remote_c_messages1
     if up.clock_training and profile.clock_recovery and clock_rates:
         for end in (c, r):
             end.training_rate = clock_rates[end.side]

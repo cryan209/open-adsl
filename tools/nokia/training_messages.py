@@ -1,0 +1,110 @@
+"""Native C-RATES1/C-MSG1 receipt and parameter application at the SACHEM boundary."""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from struct import pack
+
+from gdmt_messages import MessageError, bytes_to_bits
+
+C_MESSAGES1_CTOR = 0xBA10
+GET_SYMBOL_BUFFER = 0x29974
+MESSAGE_DONE = 0x29FB8
+EXTRACT_PARAMETERS = 0x299A4
+MESSAGE_ERROR = 0x114CC
+INITIALIZATION_ERROR = 0x114E4
+SYMBOL_COUNT = 1072
+
+
+@dataclass(frozen=True)
+class Parameters:
+    max_bits: int
+    psd_dbm_hz: int
+    target_margin: int
+    framing: int
+    offers: bytes
+
+
+@dataclass(frozen=True)
+class Check:
+    payload: bytes
+    accepted: bool
+    backup: bool
+    parameters: Parameters | None
+
+
+class NativeMessages1:
+    """Supply hard carrier decisions, but run the majority vote and both CRCs in ARM."""
+
+    def __init__(self, native):
+        from unicorn import UC_HOOK_CODE
+
+        self.native = native
+        self.checks = []
+        itf, self.caps, self.rx, tx, op = (
+            native._alloc(n) for n in (0x140, 0x500, 0x300, 0x300, 0x100)
+        )
+        for offset, value in ((0x8, self.caps), (0x70, self.rx), (0x74, tx), (0x88, op)):
+            native._w32(itf + offset, value)
+        native._w32(self.caps + 0x21C, 3)  # local framing support for this Annex A checkpoint
+        native.cpu.mem_write(self.rx + 0x50, b"\x0f")
+        native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template, not Lite
+        self.message = native._call(C_MESSAGES1_CTOR, 0, itf)
+        self.fifo = native._call(GET_SYMBOL_BUFFER, self.message)
+        for address in (EXTRACT_PARAMETERS, MESSAGE_ERROR, INITIALIZATION_ERROR):
+            native.cpu.hook_add(UC_HOOK_CODE, self._outcome, begin=address, end=address)
+
+    def _outcome(self, _cpu, address, _size, _user):
+        self._accepted = address == EXTRACT_PARAMETERS
+        # For a valid CRC, continue into the original parameter consumer.
+        # The larger state machine's error notifications stop at the boundary.
+        if not self._accepted:
+            self.native._return()
+
+    def decode(self, words):
+        if len(words) != SYMBOL_COUNT:
+            raise ValueError(f"expected {SYMBOL_COUNT} demapper words")
+        native = self.native
+        native.cpu.mem_write(self.fifo, pack(f"<{SYMBOL_COUNT}H", *words))
+        self._accepted = None
+        log_start = len(native.log)
+        native._call(MESSAGE_DONE, self.message, 0)
+        if self._accepted is None:
+            raise RuntimeError("native C-MESSAGES1 took no outcome branch")
+        payload = bytes(native.cpu.mem_read(self.message + 0x14, SYMBOL_COUNT // 8))
+        params = None
+        if self._accepted:
+            def byte(offset, *, signed=False):
+                return int.from_bytes(native.cpu.mem_read(self.rx + offset, 1), "little",
+                                      signed=signed)
+
+            params = Parameters(byte(0x50), byte(0x6A, signed=True), byte(0x5A),
+                                native._r32(self.caps + 0x21C),
+                                bytes(native.cpu.mem_read(self.caps + 0x303, 120)))
+        self.checks.append(Check(payload, self._accepted,
+                                 any("backup tones" in line for line in native.log[log_start:]),
+                                 params))
+        return self.checks[-1]
+
+    def receive(self, equalizer, symbols):
+        """Adapt equalized per-tone signs, not the bench's combined bits or CRC verdict."""
+        usable = sorted(k for k in equalizer.sent if k != equalizer.pilot)
+        # The checkpoint has no native demapper schedule. Use two disjoint
+        # 8-tone banks from the software equalizer. XOR with the firmware's
+        # polarity templates to represent the signs as hardware vote bytes.
+        if len(usable) < 16:
+            raise ValueError("need at least 16 usable tones for two vote banks")
+        primary = usable[::len(usable) // 16][:8]
+        backup = usable[len(usable) // 2::len(usable) // 16][:8]
+        if len(primary) != 8 or len(backup) != 8 or set(primary) & set(backup):
+            raise ValueError("need two disjoint usable vote banks for Annex A")
+        words = []
+        for symbol in symbols:
+            points = equalizer.equalize(symbol, primary + backup)
+            votes = [int((points[k] * equalizer.sent[k].conjugate()).real < 0)
+                     for k in primary + backup]
+            mask = sum(bit << i for i, bit in enumerate(votes))
+            words.append(0x3D90 ^ mask)
+        result = self.decode(words)
+        if not result.accepted:
+            raise MessageError("Nokia firmware rejected C-RATES1/C-MSG1 CRC")
+        return bytes_to_bits(result.payload)

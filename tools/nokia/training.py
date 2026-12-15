@@ -1,9 +1,8 @@
-"""G.dmt Annex A handoff with the Nokia firmware's native C-PILOT1 decision.
+"""Hybrid G.dmt Annex A training with native Nokia firmware checkpoints.
 
-Only the first training gate is native here. The bench supplies sampled
-SACHEM logger values, neutral AGC calibration and a checkpoint object graph.
-After the firmware requests the next monitor window, the existing software
-ATU-R runs the rest of G.dmt. This is not a full firmware boot or training run.
+The default probe uses the native C-PILOT1 decision. Optional checkpoints
+exercise follow-up pilot FEQ, the R-REVERB1 mapper, and C-MESSAGES1 CRCs.
+Timing, ASIC signal processing, and later rate negotiation remain software.
 """
 from __future__ import annotations
 
@@ -149,13 +148,29 @@ class NativePilot:
 
 
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
-        **options):
-    """Run a complete bench link, replacing G.hs and the first pilot decision."""
+        monitor=False, native_reverb=False, native_messages=False, **options):
+    """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
     handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
                                 noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
-    detector = NativePilot(handshake[0].negotiation.native)
+    if monitor:
+        from .training_monitor import NativePilotMonitor
+
+        detector_class = NativePilotMonitor
+    else:
+        detector_class = NativePilot
+    detector = detector_class(handshake[0].negotiation.native)
+    if native_reverb:
+        from .training_reverb import build_reverb
+
+        detector.reverb = build_reverb(detector.native)
+        options["remote_first_reverb"] = detector.reverb.samples
+    if native_messages:
+        from .training_messages import NativeMessages1
+
+        detector.messages = NativeMessages1(detector.native)
+        options["remote_c_messages1"] = detector.messages.receive
     result = gdmt_init.run(delay_samples=delay, reverse_delay=reverse_delay,
                            gain=gain, reverse_gain=reverse_gain, noise=noise, ghs=handshake,
                            remote_pilot_factory=lambda: detector, max_restarts=0, **options)
@@ -165,11 +180,26 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("rom", type=Path, help="Gx1x2230 ZIMG (R02-R04)")
+    parser.add_argument("--monitor", action="store_true", help="run the next native monitor event before handoff")
+    parser.add_argument("--native-reverb", action="store_true", help="render R-REVERB1 from the firmware mapper")
+    parser.add_argument("--native-messages", action="store_true", help="check the first training message CRCs in firmware")
     args = parser.parse_args()
-    result, pilot = run(late_slot1(args.rom.read_bytes()))
+    result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
+                        native_reverb=args.native_reverb, native_messages=args.native_messages)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
-    print(f"Hybrid bench (software after pilot): {result.central} / {result.remote}; {result.rates}")
+    if args.monitor:
+        print(f"Native FEQ gain: {pilot.feq_gain:.6g}; words {pilot.feq_words.hex()}; timer {pilot.timer_request}")
+    if args.native_reverb:
+        print(f"Native R-REVERB1: {len(pilot.reverb.bins)} active tones, {len(pilot.reverb.schedule)} uploaded words")
+    if args.native_messages:
+        print(f"Native C-MESSAGES1 accepted: {[c.accepted for c in pilot.messages.checks]}")
+        for check in pilot.messages.checks:
+            if check.parameters:
+                p = check.parameters
+                print(f"Native parameters: {p.max_bits} bits/tone, {p.psd_dbm_hz} dBm/Hz, "
+                      f"{p.target_margin} dB target margin, framing {p.framing}")
+    print(f"Hybrid bench (software after native checkpoints): {result.central} / {result.remote}; {result.rates}")
 
 
 if __name__ == "__main__":

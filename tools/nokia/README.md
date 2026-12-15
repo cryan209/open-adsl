@@ -310,3 +310,48 @@ Nokia firmware rates. There is no autonomous boot or copper interoperability
 claim. The next native step is the monitor-completion handler (`0x31210`);
 its pilot logger reads use the same bus routines, but the subsequent
 equalizer/channel state and software interrupt scheduling are not modeled.
+
+### Extended training checkpoints
+
+```sh
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-messages
+```
+
+These options move three more decisions or operations into the original
+firmware, without implying that the modem is running autonomously.
+
+- **Pilot follow-up:** Native Thumb `0x31210` reads a second pilot measurement
+  through the logger, computes the gain for the frequency-domain equalizer
+  (FEQ), reads the existing pilot row, and writes the replacement row.
+  The harness interprets the monitor count as 16 symbols and loads those
+  samples from the wire. It replays the native reset writes into the model,
+  mirrors the active pilot coefficient into the inactive bank, and completes
+  the firmware's indirect read/write at its busy poll. It does not model
+  hardware bank-swap timing. Halving pilot voltage doubles the native gain
+  request and changes the written coefficient. The native handler then asks
+  for timing/receiver setup and a timer (callback `0x31335`, value 150);
+  the harness records those calls rather than servicing them.
+- **R-REVERB1:** The PR table constructor, mapper, and uploader produce 251
+  halfwords at the SACHEM mapper aperture. The emitted sign bits specify all
+  25 configured Annex A upstream QAM tones and match the reference PRU.
+  The bench interprets the uploaded map and synthesizes PCM with its IFFT.
+  The existing ATU-C acquires that R-REVERB1 signal over the simulated line.
+  The transmit state schedule itself is still supplied by the software ATU-R.
+- **C-RATES1 / C-MSG1:** With the cyclic-prefix boundary and per-tone
+  equalization supplied by the bench, two disjoint groups of eight received
+  carrier decisions feed the real C-MESSAGES1 callback (`0x29fb8`). Native
+  code votes on the bits, verifies both CRCs and retries from the backup tone
+  bank if needed. Clean input yields all 134 octets exactly. Corrupting just
+  the primary bank uses the backup; corrupting both reaches the native CRC
+  failure callback. The selected vote carriers stand in for the original
+  ASIC demapper, whose detailed carrier routing has not been implemented.
+  The accepted branch runs the native parameter consumer (`0x299a4`) with
+  checkpoint local capabilities. It copies the four 30-byte advertised rate
+  alternatives into modem memory and applies the peer max bits per tone, PSD,
+  target margin and framing settings. It does not select the final rate.
+
+The combined run is still a **hybrid bench**: 7,616 / 544 kbit/s and 256
+byte-exact AAL5 bytes each way, but the later channel analysis and the rate
+choice are software results. Full Nokia-controlled training needs the
+remaining interrupt/timer-driven receiver/transmitter integration, then
+firmware-owned parameter application and rate exchanges through Showtime.
