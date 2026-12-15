@@ -10,19 +10,29 @@ module with setUpModule, runs as one unit so its shared fixture is built
 once; other tests run one by one. Units start slowest first, using the
 times recorded in .test-durations.json by the previous run. Exits nonzero
 if any test fails, errors or is not run.
+
+Each unit runs in a fresh process, so memory a unit allocates is returned
+when it ends. New units start only while the running units' peak memory
+from the previous run (.test-memory.json, including the DSP runners they
+start) fits the budget, 2 GiB by default (--memory).
 """
 import argparse
-import concurrent.futures as futures
 import glob
 import io
 import json
+import multiprocessing
 import os
+import queue
+import resource
 import sys
 import time
 import unittest
 
-CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), ".test-durations.json")
+HERE = os.path.dirname(os.path.abspath(__file__))
+CACHE = os.path.join(HERE, ".test-durations.json")
+MEMORY = os.path.join(HERE, ".test-memory.json")
 QUICK_LIMIT = 10.0      # Seconds.
+UNKNOWN_MB = 400.0      # Assumed peak for a unit with no recorded memory.
 
 
 def flatten(suite):
@@ -59,6 +69,13 @@ class TimedResult(unittest.TextTestResult):
         super().stopTest(test)
 
 
+def peak_mb():
+    """This process's peak RSS plus its largest child's, in MB."""
+    scale = 1 / 2**20 if sys.platform == "darwin" else 1 / 2**10  # Bytes or KB.
+    return sum(resource.getrusage(who).ru_maxrss * scale
+               for who in (resource.RUSAGE_SELF, resource.RUSAGE_CHILDREN))
+
+
 def run_unit(ids):
     """Worker: run one unit and return a picklable summary."""
     stream = io.StringIO()
@@ -68,12 +85,12 @@ def run_unit(ids):
     problems = [(test.id(), text) for test, text in result.failures + result.errors]
     problems += [(test.id(), "unexpected success") for test in result.unexpectedSuccesses]
     return dict(run=result.testsRun, skipped=len(result.skipped), problems=problems,
-                times=dict(TimedResult.times))
+                times=dict(TimedResult.times), memory=peak_mb())
 
 
-def load_cache():
+def load_cache(path=CACHE):
     try:
-        with open(CACHE) as fh:
+        with open(path) as fh:
             return json.load(fh)
     except (OSError, ValueError):
         return {}
@@ -86,13 +103,17 @@ def main(argv=None):
                         help=f"skip tests that took over {QUICK_LIMIT:g} s in the last run")
     parser.add_argument("--durations", type=int, default=0, metavar="N",
                         help="list the N slowest tests")
-    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count(), help="worker processes")
+    parser.add_argument("-j", "--jobs", type=int, default=os.cpu_count(),
+                        help="most worker processes at once")
+    parser.add_argument("--memory", type=float, default=2.0, metavar="GB",
+                        help="memory budget for the running units (default 2)")
     args = parser.parse_args(argv)
     names = args.names or sorted(os.path.basename(p)[:-3] for p in glob.glob(
         os.path.join(os.path.dirname(os.path.abspath(__file__)), "test_*.py")))
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     groups = units(names)
     cache = load_cache()
+    memory = load_cache(MEMORY)
     cost = {key: sum(cache.get(i, 1.0) for i in ids) for key, ids in groups.items()}
     skipped_slow = 0
     if args.quick:
@@ -107,10 +128,33 @@ def main(argv=None):
     started = time.perf_counter()
     total = skipped = 0
     problems, times = [], {}
-    with futures.ProcessPoolExecutor(max_workers=args.jobs) as pool:
-        jobs = {pool.submit(run_unit, groups[key]): key for key in order}
-        for job in futures.as_completed(jobs):
-            out = job.result()
+    budget = args.memory * 1024
+    done = queue.Queue()
+    running = {}                     # Unit key -> predicted MB.
+    peak = 0.0
+    # A fresh process per unit (maxtasksperchild=1) returns its memory.
+    with multiprocessing.Pool(args.jobs, maxtasksperchild=1) as pool:
+        waiting = list(order)
+        while waiting or running:
+            # Start the slowest unit that fits; anything may start alone.
+            while waiting and len(running) < args.jobs:
+                used = sum(running.values())
+                fits = [k for k in waiting if used + memory.get(k, UNKNOWN_MB) <= budget]
+                if not fits and running:
+                    break
+                key = fits[0] if fits else waiting[0]
+                waiting.remove(key)
+                running[key] = memory.get(key, UNKNOWN_MB)
+                peak = max(peak, sum(running.values()))
+                pool.apply_async(run_unit, (groups[key],),
+                                 callback=lambda out, key=key: done.put((key, out, None)),
+                                 error_callback=lambda e, key=key: done.put((key, None, e)))
+            key, out, error = done.get()
+            del running[key]
+            if error is not None:
+                out = dict(run=0, skipped=0, problems=[(key, repr(error))], times={},
+                           memory=memory.get(key, UNKNOWN_MB))
+            memory[key] = round(out["memory"], 1)
             total += out["run"]
             skipped += out["skipped"]
             problems += out["problems"]
@@ -127,10 +171,12 @@ def main(argv=None):
     cache.update(times)
     with open(CACHE, "w") as fh:
         json.dump(dict(sorted(cache.items())), fh, indent=0)
+    with open(MEMORY, "w") as fh:
+        json.dump(dict(sorted(memory.items())), fh, indent=0)
     expected = sum(len(ids) for ids in groups.values())
     note = f", {skipped_slow} slow tests left out (--quick)" if skipped_slow else ""
-    print(f"Ran {total} tests in {wall:.1f} s on {args.jobs} workers"
-          f" ({skipped} skipped{note})")
+    print(f"Ran {total} tests in {wall:.1f} s on up to {args.jobs} workers,"
+          f" predicted peak {peak / 1024:.1f} of {args.memory:g} GB ({skipped} skipped{note})")
     if problems or total != expected:
         print(f"FAILED ({len(problems)} problems, {expected - total} not run)")
         return 1
