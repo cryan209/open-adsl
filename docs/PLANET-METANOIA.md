@@ -296,6 +296,39 @@ event source is not established; the next test should identify what
 arms it before supplying a status bit. Neither guest reaches the
 scheduler from reset.
 
+### The receive-status wait and dispatcher entry
+
+Both Award images explicitly wait for bit 23 of `Y:ffffee` after
+setting bit 1 of `Y:ffffef`, setting bit 11 beside the existing bit 12
+in `Y:fffff7`, and writing `040000` to `Y:fffff6`. Both images'
+vector `P:000034` handlers write `800000` back to `Y:ffffee`
+(OT at `P:0043e6`, RT at `P:00410b`); neighboring handlers write the
+bit 21 and bit 22 masks. That is consistent with a receive-side
+status/acknowledgement register, not a firmware routine setting the
+ready bit. The vector numbering also matches the serial-interface
+receive-exception slot in the [DSP56364 user manual](https://www.nxp.com/docs/en/user-guide/DSP56364UM.pdf#page=162).
+This is corroboration for the interpretation, not proof of the exact
+Metanoia peripheral or what physical event sets bit 23.
+
+The opt-in `--probe-y-rx-event` models one pending receive-side event
+only after the ten reconfiguration writes, both control enables and
+the service write. It latches the two control registers, returns
+bit 23 after 48 outer dispatches, and treats a subsequent write of
+that bit to the status address as an acknowledgement. It does not
+inject an interrupt, a sample, or a new program counter. The delay
+and acknowledgement behavior are hypotheses, not measured hardware
+timing. Changing the service word or disabling either guest enable
+leaves both roles at the original wait.
+
+With that probe, the original firmware enters its dispatcher at
+`P:00623a` (OT, dispatch 5694) and `P:006736` (RT, dispatch 6033);
+both set bit 18 of `X:006c66` and continue around the dispatch loop
+for the rest of a 50,000-dispatch trace. This demonstrates reset to
+dispatcher **with synthetic peripherals**, not reset to line training
+or SHOWTIME. The next experiment is to connect the booted dispatcher
+to modelled line/sample events and observe which native callbacks it
+actually schedules, without restoring the later SHOWTIME fixture.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
@@ -332,13 +365,16 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
   --probe-transfer --probe-packed --probe-fffd --probe-fffd-count=4 \
   --probe-fffd-upload-count=4 --probe-fff8 --probe-fff0-clear --probe-fff0-memory \
   --probe-x-control --probe-y-command --probe-y-ready --probe-y-reconfigure \
+  --probe-y-rx-event \
   < "$work/image.map"
 ```
 
 An `unsupported external` stop intentionally returns exit status 6 and
 reports the guest PC, address space, address and write value. The Xenos
 poll diagnostic returns status 8; an unexpected X read after an injected
-pulse returns status 9. To run the
+pulse returns status 9. The Award receive-status wait returns 10, and
+exhausting the Award probe budget returns 5 even after dispatcher entry.
+To run the
 regressions, copy the rebuilt `metaTrace` to
 `specs/pdfs/dsl-co/metanoia-local/metaTrace` and run
 `python3 -m unittest test_metanoia_boot`.

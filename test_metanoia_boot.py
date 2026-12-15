@@ -23,7 +23,7 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -249,6 +249,40 @@ class BootTraceTests(unittest.TestCase):
                 events = self.check_both_blocks(memory, *flags)
                 self.assertFalse(any(line.startswith('Y-RECONFIG ') for line in events))
                 self.assertIn('unsupported external W Y:fffc02 = 008a0b', events[-2])
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_receive_probe_reaches_dispatcher_only_after_guest_arm(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event')
+        package = AWARD.read_bytes()
+        for role, enable, arm, poll, dispatch, arm_step, dispatch_step in (
+            ('ot', 0x1c41, 0x1c71, 0x6373, 0x6238, 5479, 5694),
+            ('rt', 0x1bf8, 0x1c28, 0x6873, 0x6734, 5799, 6033),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                events = self.trace(memory, *flags, steps=10000, status=5)
+                arm_events = [e for e in events if e.startswith('Y-RX-ARM ')]
+                self.assertEqual(arm_events, [
+                    f'Y-RX-ARM step={arm_step} pc={arm:06x} W Y:fffff6 = 040000 (event at step {arm_step+48})',
+                ])
+                ready = [e for e in events if e.startswith('Y-RX-READY ')]
+                self.assertEqual(ready, [
+                    f'Y-RX-READY step={arm_step+48} pc={poll:06x} R Y:ffffee = 800000 (synthetic receive event)',
+                ])
+                entry = [e for e in events if e.startswith('AWARD-DISPATCH ')]
+                self.assertEqual(len(entry), 1)
+                self.assertIn(f'step={dispatch_step} pc={dispatch:06x} entry={dispatch+2:06x}', entry[0])
+                self.assertTrue(events[-1].endswith('dispatch budget'))
+                self.assertEqual(memory[enable], 0x0aaf61)
+                self.assertEqual(memory[enable+1], 0x0ab76b)
+                self.assertEqual(memory[arm+1], 0x040000)
+                for addr, value in ((enable, 0x0aaf60), (enable+1, 0x0ab76a), (arm+1, 0x020000)):
+                    with self.subTest(disabled=hex(addr)):
+                        events = self.trace({**memory, addr: value}, *flags, steps=10000, status=10)
+                        self.assertFalse(any(e.startswith(('Y-RX-', 'AWARD-DISPATCH ')) for e in events))
+                        self.assertIn(f'pc={poll:06x} polling Y:ffffee bit 23', events[-1])
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):

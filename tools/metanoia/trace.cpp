@@ -18,7 +18,7 @@ public:
     DSP* cpu = nullptr;
     unsigned step = 0;
     bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false, probeYRxEvent = false;
     unsigned fffdCount = 0, fffdUploadCount = 0;
     bool countSampleUsed = false;
     unsigned yBlocks = 0;
@@ -101,7 +101,22 @@ public:
         return readyAt != 0 && step < readyAt && lastReadyRead == step;
     }
 
+    bool rxEventPending() const { return rxReadyAt && step <= rxReadyAt; }
+
+    bool rxEventObserved() const { return rxReported; }
+
     TWord readOnChipY(TWord addr) {
+        if (probeYRxEvent && addr == 0xffffee) {
+            if (!rxReadyAt || step < rxReadyAt || rxAcknowledged) return 0;
+            if (!rxReported) {
+                rxReported = true;
+                printf("Y-RX-READY step=%u pc=%06x R Y:ffffee = 800000 (synthetic receive event)\n",
+                       step, cpu->getCurrentInstructionPC());
+            }
+            return 0x800000;
+        }
+        if (probeYRxEvent && addr == 0xffffef) return rxControl;
+        if (probeYRxEvent && addr == 0xfffff7) return rxServiceControl;
         if (!probeYReady) return 0;
         if (addr == 0xffffcf) return yControl;
         if (addr != 0xffffce || !readyAt || readyReported) return 0;
@@ -116,6 +131,20 @@ public:
     }
 
     void traceOnChipY(TWord addr, TWord value) {
+        if (probeYRxEvent) {
+            if (addr == 0xffffef) rxControl = value;
+            if (addr == 0xfffff7) rxServiceControl = value;
+            // The receive-vector handler writes this mask to the status port.
+            // Treat it as an acknowledgement, not a source of readiness.
+            if (addr == 0xffffee && (value & 0x800000) && rxReadyAt && step >= rxReadyAt)
+                rxAcknowledged = true;
+            if (addr == 0xfffff6 && value == 0x040000 && yReconfigureWrites == yReconfigureSize
+                && (rxControl & 2) && (rxServiceControl & 0x1800) == 0x1800 && !rxReadyAt) {
+                rxReadyAt = step + 48;
+                printf("Y-RX-ARM step=%u pc=%06x W Y:fffff6 = 040000 (event at step %u)\n",
+                       step, cpu->getCurrentInstructionPC(), rxReadyAt);
+            }
+        }
         if (probeYReady && readyReported && !yFollowWrites && addr == 0xffffcc) {
             if (yReadyWords++ == 0) yReadyFirst = value;
             yReadyLast = value;
@@ -190,6 +219,10 @@ private:
     bool y904Written = false, readyReported = false;
     TWord yControl = 0;
     unsigned readyAt = 0, lastReadyRead = 0, yFollowWrites = 0, yReadyWords = 0;
+    static constexpr unsigned yReconfigureSize = 10;
+    TWord rxControl = 0, rxServiceControl = 0;
+    unsigned rxReadyAt = 0;
+    bool rxReported = false, rxAcknowledged = false;
     unsigned yReadyNonzero = 0, yReconfigureWrites = 0;
     // The initial post-stream setup contains two literal writes, four derived
     // values, three clears and a final literal. No read or interrupt semantics
@@ -202,6 +235,7 @@ private:
             {0xfffc1a, derived}, {0xfffc0a, 0}, {0xfffc0c, 0}, {0xfffc0e, 0},
             {0xfffc01, 0x12e12e},
         };
+        static_assert(std::size(sequence) == yReconfigureSize);
         if (!probeYReconfigure || yFollowWrites != 2 || yReadyWords != 320
             || yReconfigureWrites >= std::size(sequence)) return false;
         const auto [expectedAddr, expectedValue] = sequence[yReconfigureWrites];
@@ -433,7 +467,7 @@ int main(int argc, char** argv) {
     unsigned steps = 126;
     unsigned yBlocks = 0;
     bool probeTransfer = false, probePacked = false, probeFffd = false;
-    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false;
+    bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false, probeYRxEvent = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
     if (argc >= 4) {
         if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
@@ -457,6 +491,7 @@ int main(int argc, char** argv) {
         else if (!probeYCommand && strcmp(argv[i], "--probe-y-command") == 0) probeYCommand = true;
         else if (!probeYReady && strcmp(argv[i], "--probe-y-ready") == 0) probeYReady = true;
         else if (!probeYReconfigure && strcmp(argv[i], "--probe-y-reconfigure") == 0) probeYReconfigure = true;
+        else if (!probeYRxEvent && strcmp(argv[i], "--probe-y-rx-event") == 0) probeYRxEvent = true;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -469,7 +504,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady) || (probeYRxEvent && !probeYReconfigure)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -483,6 +518,7 @@ int main(int argc, char** argv) {
                         "       --probe-transfer [--probe-packed [--probe-fffd [--probe-fffd-count=1..16]]]\n"
                         "       --probe-fffd-upload-count=2..first [--probe-fff8 [--probe-fff0-clear [--probe-fff0-memory [--probe-x-control [--probe-y-command [--probe-y-ready]]]]]]\n"
                         "       --probe-y-reconfigure requires --probe-y-ready\n"
+                        "       --probe-y-rx-event requires --probe-y-reconfigure\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -515,6 +551,7 @@ int main(int argc, char** argv) {
         bus.probeYCommand = probeYCommand;
         bus.probeYReady = probeYReady;
         bus.probeYReconfigure = probeYReconfigure;
+        bus.probeYRxEvent = probeYRxEvent;
         bus.fffdCount = fffdCount;
         bus.fffdUploadCount = fffdUploadCount;
         bus.cpu = &cpu;
@@ -529,6 +566,7 @@ int main(int argc, char** argv) {
     }
     cpu.setPC(0);
     unsigned linePollPC = 0xffffff, linePollReads = 0;
+    bool dispatcherReported = false;
     for (unsigned i = 1; i <= steps; ++i) {
         auto pc = cpu.getPC().toWord();
         if (!program.count(pc)) {
@@ -556,12 +594,21 @@ int main(int argc, char** argv) {
             printf("STOP step=%u pc=%06x polling X:ffffbb bit 4 (stub reads zero)\n", i, pc);
             return 8;
         }
+        // Both Award roles mark boot phase 18 immediately before entering
+        // their dispatch loop. Observe the guest write; never patch its PC.
+        if (!dispatcherReported && bus.rxEventObserved() && op == 0x0a7032
+            && mem.get(MemArea_P, pc + 1) == 0x6c66
+            && (mem.get(MemArea_X, 0x6c66) & 0x040000)) {
+            dispatcherReported = true;
+            printf("AWARD-DISPATCH step=%u pc=%06x entry=%06x X:006c66=%06x\n",
+                   i, pc, next, mem.get(MemArea_X, 0x6c66));
+        }
         if (probeYReconfigure && op == 0x0bae77 && next == pc + 1) { // BTST #23,Y:ffffee
             if (linePollPC != pc) linePollReads = 0;
             linePollPC = pc;
             ++linePollReads;
         }
-        if (probeYReconfigure && linePollReads >= 3 && pc == linePollPC + 1 && next == linePollPC) {
+        if (probeYReconfigure && linePollReads >= 3 && pc == linePollPC + 1 && next == linePollPC && !bus.rxEventPending()) {
             printf("STOP step=%u pc=%06x polling Y:ffffee bit 23 (stub reads zero)\n", i, linePollPC);
             return 10;
         }
