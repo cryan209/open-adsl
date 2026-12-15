@@ -106,3 +106,42 @@ rest of the host transaction and trace the original small ARM boot payload.
 python -m tools.nokia.host_upload "$ROM" --strap 0x100 --variant 0
 python -m tools.nokia.host_upload "$ROM" --strap 0 --variant 0
 ```
+
+### Recovered FFT/IFFT program words
+
+The archived `itex1483-2.4.16.o` names two data objects `FFT` and `IFFT`, and
+its receive and transmit loaders reference them directly. The objects
+(`0x70` and `0x30` bytes including headers) match byte-for-byte in both slots of
+all eight Nokia updates. The Nokia Thumb references and native packers match too.
+
+| ARM image family | FFT table / loader | IFFT table / loader | Indirect-write entry |
+| --- | --- | --- | --- |
+| Earlier slot 1 | `0x3ac40` / `0x9748` | `0x3acb0` / `0xa588` | `0xb374` |
+| Later slot 1 | `0x3f558` / `0x102a0` | `0x3f5c8` / `0x11190` | `0x12044` |
+| Slot 2 | `0x28f94` / `0x794c` | `0x29004` / `0x8710` | `0x90e0` |
+
+Tables contain 26 FFT / 10 IFFT records. Each record occupies four bytes
+in software and holds 14 primary bits and four secondary bits. The loader
+pairs records into **13 FFT rows / 5 IFFT rows**, each emitted as three
+16-bit halfwords. The upper nine bits of the first halfword are zero, a
+middle bit is reserved, and one bit from each record is duplicated. For
+example the common first pair packs to `0074 0027 1002`. This is a verified
+program-RAM transfer format, not proof of the logical instruction width or
+the meaning of each opcode.
+
+The ARM bench runs the original packing and iteration code and intercepts the
+indirect-write calls; bank, row index, and all three supplied halfwords are
+verified. Static inspection of the R04 indirect writer confirms it consumes
+three halfwords on both paths. Separately, running ITeX's original x86
+`FftLoadBlock` on the same 18 pairs reproduced every halfword. No FFT engine
+was executed. Alcatel's [architecture paper](https://s3-us-west-1.amazonaws.com/ptab-filings%2FIPR2022-00665%2F1027#page=3)
+describes radix-2/radix-4 butterflies, resolve and multiply operations, but
+does not map them to these encodings. Next: distinguish operation bits from
+batch/address fields by tracing the FFT setup registers and comparing program
+variants or observing the engine against known input vectors.
+
+```sh
+llvm-objcopy --dump-section .data=/tmp/itex1483.data /path/to/itex1483-2.4.16.o /tmp/itex-copy.o
+python -m tools.nokia.fft_words "$ROM" --replay --itex-data /tmp/itex1483.data
+NOKIA_ROM_DIR=/path/to/mrouter NOKIA_ITEX_DATA=/tmp/itex1483.data python -m unittest -v test_nokia_fft_words
+```
