@@ -1,0 +1,63 @@
+# Nokia M-series: PowerPC wrapper and DynaMiTe/SACHEM ARM firmware
+
+The eight M-series ZIMG updates in the [NZDSL archive](https://web.archive.org/web/20040923130344/http://www.nzdsl.co.nz/software/nokia/private/)
+are not eight separate DSL implementations. Their big-endian PowerPC host images contain a
+descriptor for two little-endian ARM/Thumb modem executables.
+
+| Slot | Host application builds | Bytes | SHA-256 prefix |
+| --- | --- | ---: | --- |
+| 1 | 2210, 2211, 2220 | 249176 | `2e89cf5f8092306a` |
+| 1 | 2230 R02–R04 | 269084 | `3c3bbdebef7335a7` |
+| 2 | All eight | 176090 | `a49e7612f27bbe82` |
+
+In 2230 R04 the descriptor starts at expanded file offset `0x234af8`. Each
+image entry is an address, length, and repeated address; a zero separates the
+entries. The addresses are `0x234c14` and `0x276730`, corresponding to file
+offsets `0x234b14` and `0x276630` with the host installation bias of `0x100`.
+Each image has a marker word (different between slots), followed at `+4` by
+an ARM branch into startup. Both images contain SACHEM reset, RX/TX Showtime,
+and initialization diagnostic strings. Those strings are not evidence of a
+live link. Do not assign the two slots to particular Nokia models or Annexes
+without tracing the PowerPC selection and upload code.
+
+## Running the probes
+
+Use the original ZIMG path as `$ROM`. Only the extractor needs no optional dependencies;
+both trace probes use Unicorn 2.1 with PowerPC and ARM support.
+
+```sh
+python -m tools.nokia.sachem "$ROM"
+python -m tools.nokia.sachem "$ROM" --trace
+python -m tools.nokia.sachem "$ROM" --trace --accept-startup-writes
+python -m tools.nokia.wrapper "$ROM"   # inspected 2230 R04 wrapper only
+NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_zimg test_nokia_sachem
+```
+
+- **PowerPC wrapper**: preloads the image at its header address `0x270000`, with
+  `r3` pointing at the header and a bench stack. The original entry `0x270104`
+  relocates the wrapper to `0x300000`, and the original bzip2 routine expands
+  2,789,784 byte-exact bytes at staging address `0x1100`. The shim supplies
+  a candidate selector nibble `0x20` at `0x03000000` and tracks a small set of
+  MPC8xx SPRs without simulating their hardware effects (see the
+  [MPC850 user manual](https://www.nxp.com/docs/en/reference-manual/MPC850UM.pdf)).
+  It stops at `0x3005c8` before the first timer-wait read. The guest has copied
+  the decrementer handler to vector `0x900`; that handler clears the wait word
+  at `0x306e84`. Timer delivery, the post-decompression copy to `0x100`, and
+  entry into the host application are not verified by this probe. This is not
+  a flash reset test.
+- **ARM images**: a separate probe places one payload at zero with 1 MiB scratch
+  RAM and begins at `+4`. Native ARM/Thumb startup gets through the RAM
+  initialization and calls board setup. The strict control stops at the first
+  32-bit device write (`0xffff` to `0x8000000c`). The optional probe accepts
+  exactly five shared writes into scratch storage and stops before an unknown
+  read. All three distinct payloads reach `0x80000018`; native instructions
+  clear bit 5 of the read value and write it back. PCs: older slot 1 `0x314e4`,
+  newer slot 1 `0x14b4`, slot 2 `0x21614`. The register's reset value, identity
+  and side effects are still unknown; no read value is supplied. ARM926 is an
+  instruction execution surrogate, not an identification of the actual core.
+
+Next: identify register `0x80000018` and how the PPC host selects and starts the
+ARM images. The [archived ITeX Linux package](https://web.archive.org/web/20040801190814id_/http://www.nzdsl.co.nz/software/other/Kernel-2.4.16.tar.gz)
+contains named SACHEM routines that can help with comparison. No ARM/PPC mailbox,
+line handshake, Showtime, or data link has been demonstrated yet. Firmware
+binaries are not tracked in git.

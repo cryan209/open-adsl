@@ -1,0 +1,82 @@
+from hashlib import sha256
+from importlib.util import find_spec
+import os
+from pathlib import Path
+from struct import pack_into
+import unittest
+
+from tools.nokia.sachem import FIRST_VECTOR, SECOND_VECTOR, STARTUP_WRITES, modem_images, trace_arm
+from tools.nokia.wrapper import run_wrapper
+from tools.nokia.zimg import unpack_zimg
+
+ROM_DIR = os.environ.get("NOKIA_ROM_DIR")
+HAVE_UC = find_spec("unicorn") is not None
+
+
+def pair():
+    raw = bytearray(192)
+    pack_into(">7I", raw, 4, 288, 64, 288, 0, 352, 64, 352)
+    raw[32:40] = FIRST_VECTOR
+    raw[96:104] = SECOND_VECTOR
+    return raw
+
+
+class SachemTests(unittest.TestCase):
+    def test_descriptor(self):
+        first, second = modem_images(bytes(pair()))
+        self.assertEqual([(r.file_offset, r.host_address, len(r.data)) for r in (first, second)],
+                         [(32, 288, 64), (96, 352, 64)])
+
+    def test_bad_descriptor_ignores_bare_markers(self):
+        for index in (4, 8, 12, 16, 20, 24, 28, 100):
+            with self.subTest(index=index):
+                raw = pair()
+                raw[index] ^= 0x80
+                with self.assertRaises(ValueError):
+                    modem_images(bytes(raw))
+
+    def test_truncated_pair(self):
+        with self.assertRaises(ValueError):
+            modem_images(bytes(pair()[:100]))
+
+    @unittest.skipUnless(ROM_DIR, "archived fixtures not provided")
+    def test_all_eight_archives_have_only_three_unique_modem_images(self):
+        files = sorted(Path(ROM_DIR).glob("*Gx1x*"))
+        self.assertEqual(len(files), 8)
+        unique = {1: set(), 2: set()}
+        for file in files:
+            for m in modem_images(unpack_zimg(file.read_bytes()).payload):
+                unique[m.slot].add(sha256(m.data).hexdigest())
+        self.assertEqual({i: {s[:16] for s in hashes} for i, hashes in unique.items()},
+                         {1: {"2e89cf5f8092306a", "3c3bbdebef7335a7"}, 2: {"a49e7612f27bbe82"}})
+
+    @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
+    def test_all_three_arm_binaries_share_mmio_frontier(self):
+        images = {}
+        for file in Path(ROM_DIR).glob("*Gx1x*"):
+            for m in modem_images(unpack_zimg(file.read_bytes()).payload):
+                images[sha256(m.data).hexdigest()] = m
+        self.assertEqual(len(images), 3)
+        for key, m in images.items():
+            with self.subTest(sha=key):
+                strict = trace_arm(m)
+                self.assertEqual([(a.kind, a.address, a.width, a.value) for a in strict],
+                                 [("unmapped write", *STARTUP_WRITES[0])])
+                trace = trace_arm(m, accept_startup_writes=True)
+                self.assertEqual([(a.address, a.width, a.value) for a in trace[:-1]],
+                                 list(STARTUP_WRITES))
+                self.assertEqual((trace[-1].kind, trace[-1].address, trace[-1].width, trace[-1].value),
+                                 ("unmodelled read", 0x80000018, 4, None))
+                self.assertEqual(trace[-1].keep_mask, 0xffffffdf)
+
+    @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
+    def test_native_wrapper_decompression(self):
+        raw = (Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()
+        self.assertEqual(run_wrapper(raw), unpack_zimg(raw).payload)
+        wrong = (Path(ROM_DIR) / "1-Gx1x2230.R03").read_bytes()
+        with self.assertRaises(ValueError):
+            run_wrapper(wrong)
+
+
+if __name__ == "__main__":
+    unittest.main()
