@@ -707,8 +707,8 @@ What the Award OT image does, from static reading (addresses hexadecimal):
   and, if an OLR request is pending (X:31 bit 2 and Y:22 bit 2), sets bit 13.
   Otherwise it counts an unexpected flip in X:4095.
 - On bit 13 it loads the switch countdown X:3a59 from X:3a58 (10 once the
-  fixture request is sent). When the countdown expires, P:3834 toggles X:a and Y:a bits 6
-  and 7, the receive bank selects.
+  fixture request is sent). When the countdown expires, P:3836 toggles X:a
+  and Y:a bits 6 and 7, the receive bank selects.
 - P:7891 builds the staged tables X:406d onwards: the strongest tones from
   the receive bit table (Y:d00 when X:1b is 15, else X:183c), up to
   min(X:351c, 5) of them, and the polarity patterns X:4071 to X:4074.
