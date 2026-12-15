@@ -244,3 +244,24 @@ segmentation beyond one 64-octet segment are not exercised.
 python -m tools.nokia.ghs "$ROM" [--nsif]
 NOKIA_ROM_DIR=/path/to/mrouter python -m unittest -v test_nokia_ghs
 ```
+
+### Native message exchange over simulated A43 tones
+
+`python -m tools.nokia.ghs "$ROM" --pcm --nsif` keeps the same Nokia
+message code and runs the whole bench G.hs startup and cleardown over two
+continuous PCM streams. The bench wraps outgoing octets in HDLC-style flags,
+escapes and FCS, then sends them as DBPSK on A43 carriers. The Nokia parser
+receives only segments recovered and FCS-checked from the downstream samples;
+there is no parallel path that passes incoming message bytes directly.
+
+With unequal roughly 8-ms delays, inverted upstream gain, and noise, both
+sides select G.992.1 Annex A / R-ACK2 / ATM. The exchange closes in 1.878 s
+after the ATU-C detects actual R-GALF2 and both stop transmitting. A control
+flips one bit in the on-wire MS after FCS generation: the central side
+stays in `wait_ms` and the Nokia side times out waiting for the selection ACK.
+
+The bench still supplies the sequencer, frame codec, waveform and copper
+model. This is not a cold boot, native SACHEM signal processing, G.dmt
+training, Showtime or a live copper test. The ITeX names `HsCrc`,
+`HsTransmitSoc::convertToDPSK`, and `HsReceiveSoc::doBitByteSync` are leads
+for moving framing and signal handling into the guest.

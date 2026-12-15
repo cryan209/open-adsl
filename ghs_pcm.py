@@ -293,9 +293,10 @@ class Pair:
 
 
 class Modem:
-    def __init__(self, side, capabilities, recover_clock=False, annex="A"):
+    def __init__(self, side, capabilities, recover_clock=False, annex="A", *, transaction=None):
         self.startup = Startup(side)
-        self.negotiation = Negotiation(side, capabilities, annex)
+        self.negotiation = (Negotiation(side, capabilities, annex)
+                            if transaction is None else transaction)
         # Send and listen on the carrier sets of every mode on offer (§6.1).
         offered = "".join(self.negotiation.modes)
         self.tx = Transmitter(side, offered)
@@ -380,11 +381,13 @@ def _nominal_exchange(r, c, up, down, negotiate, limit):
 
 
 def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilities=None,
-              *, clock_ppm=0.0, recover_clock=True, mute_samples=None, annex="A"):
+              *, clock_ppm=0.0, recover_clock=True, mute_samples=None, annex="A",
+              remote_transaction=None):
     negotiate = capabilities is not None
     remote_caps, central_caps = capabilities or (DEFAULT_CAPABILITIES, DEFAULT_CAPABILITIES)
     track = bool(clock_ppm) and recover_clock
-    r, c = Modem("r", remote_caps, track, annex), Modem("c", central_caps, track, annex)
+    r = Modem("r", remote_caps, track, annex, transaction=remote_transaction)
+    c = Modem("c", central_caps, track, annex)
     up = Pair(delay_samples, gain, noise, 17)
     down = Pair(delay_samples if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 83)
@@ -426,16 +429,18 @@ def simulate(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_dela
 def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
                          *, remote_capabilities=DEFAULT_CAPABILITIES,
                          central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True,
-                         mute_samples=None, annex="A"):
+                         mute_samples=None, annex="A", remote_transaction=None):
     """Run startup, mode negotiation and cleardown over PCM in both directions.
 
     Each capabilities argument is AnnexA options for `annex`, or an ordered
     {annex: options} of modes to offer. The remote selects the first of its
-    modes that both ends offer and whose carrier set it heard.
+    modes that both ends offer and whose carrier set it heard. A supplied
+    remote_transaction replaces that message layer, not framing or PCM.
     """
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),
-                     clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples, annex=annex)
+                     clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples,
+                     annex=annex, remote_transaction=remote_transaction)
 
 
 def parse_modes(text):

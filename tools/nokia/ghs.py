@@ -6,9 +6,8 @@ standard and non-standard information fields. This probe constructs those
 objects with the image's own constructors, lets HsCapabilities read a
 synthetic modem configuration through the image's getters, and then composes
 and decomposes messages with the image's code. The host supplies only heap
-allocation, a segment pool and the configuration words below. No line, timer,
-transmitter or HDLC framing is involved: messages are passed as the octets
-between the flags, without FCS.
+allocation, a segment pool and the configuration words below. Firmware owns the message octets, not line timing or framing. The optional
+PCM bench adds startup, framing/FCS, DBPSK and cleardown outside the guest.
 """
 from __future__ import annotations
 from argparse import ArgumentParser
@@ -218,13 +217,94 @@ def transaction(image: bytes, capabilities=None, *, config: Configuration | None
     return trace, bench, nokia
 
 
+class PcmTransaction:
+    """Host transaction driver for the Nokia message layer on Annex A.
+
+    A firmware call is made only on a framing/FCS-checked incoming message.
+    The original software chooses MS; the host decodes it only to report and
+    cross-check the result. The modem PCM bench owns timing and cleardown.
+    """
+
+    def __init__(self, native):
+        from ghs_negotiation import AnnexA
+
+        self.native = native
+        self.annex = "A"
+        self.modes = {"A": AnnexA.R_ACK2 | AnnexA.ATM} if native.config.dmt else {"A": AnnexA(0)}
+        self.selection = AnnexA(0)
+        self.state = "idle"
+        self.trace = []
+        self.octets = []
+        self.heard = None
+
+    def _send(self, now, kind):
+        message = self.native.compose(kind)
+        self.trace.append((now, "queue", kind))
+        self.octets.append(("nokia", message))
+        return message
+
+    def start(self, now):
+        self.state = "wait_cl"
+        return (self._send(now, "CLR"),)
+
+    def receive(self, now, message):
+        from ghs_negotiation import AnnexA, Message, decode_modes
+
+        expected = {"wait_cl": "CL", "wait_selection_ack": "ACK1"}.get(self.state)
+        if expected is None:
+            return ()
+        kind, state = self.native.decompose(message)
+        if kind != expected or state != 0:
+            raise RuntimeError(f"Nokia decoded {kind}, result {state}; expected {expected}")
+        self.octets.append(("bench", message))
+        self.trace.append((now, "rx", kind))
+        if kind == "ACK1":
+            self.state = "send_cleardown"
+            return ()
+
+        ack, ms = self._send(now, "ACK1"), self._send(now, "MS")
+        msg_type, modes = decode_modes(ms)
+        if msg_type != Message.MS or modes.keys() - {"A"}:
+            raise RuntimeError("Nokia selected a mode outside the Annex A PCM probe")
+        self.selection = modes.get("A", AnnexA(0))
+        self.state = "wait_selection_ack"
+        return ack, ms
+
+
+def pcm_transaction(image: bytes, capabilities=None, *, config=None, **line):
+    """Exchange native Nokia G.hs octets as tones, no direct RX byte injection."""
+    from ghs_negotiation import DEFAULT_CAPABILITIES
+    from ghs_pcm import simulate_negotiation
+
+    transaction = PcmTransaction(NativeHandshake(image, config or Configuration()))
+    return simulate_negotiation(
+        central_capabilities=DEFAULT_CAPABILITIES if capabilities is None else capabilities,
+        remote_transaction=transaction, **line,
+    )
+
+
 def main():
     parser = ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("rom", type=Path, help="Gx1x2230 ZIMG (R02-R04)")
     parser.add_argument("--nsif", action="store_true", help="enable HsConfigSettings txNsif")
+    parser.add_argument("--pcm", action="store_true", help="exchange messages over the simulated A43 line")
     args = parser.parse_args()
-    trace, bench, nokia = transaction(late_slot1(args.rom.read_bytes()),
-                                      config=Configuration(tx_nsif=args.nsif))
+    image = late_slot1(args.rom.read_bytes())
+    config = Configuration(tx_nsif=args.nsif)
+    if args.pcm:
+        from ghs import FS
+
+        remote, central = pcm_transaction(image, config=config, delay_samples=8534,
+                                          reverse_delay=8645, gain=-0.33, reverse_gain=0.42,
+                                          noise=0.075)
+        bench, nokia = central.negotiation, remote.negotiation.native
+        trace = remote.negotiation.octets
+        print(f"PCM cleardown: {remote.epoch_samples * 1000 / FS:.1f} ms; {remote.mode}")
+        for side in (remote, central):
+            for now, direction, event in side.negotiation.trace:
+                print(f"{side.startup.side} {now:4d} ms {direction:5s} {event}")
+    else:
+        trace, bench, nokia = transaction(image, config=config)
     for sender, octets in trace:
         print(f"{sender:5} {octets.hex(' ')}")
     print(f"bench state={bench.state} annex={bench.annex} selection={bench.selection!r}")

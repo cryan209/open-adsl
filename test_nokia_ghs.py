@@ -2,6 +2,7 @@ from importlib.util import find_spec
 import os
 from pathlib import Path
 import unittest
+from unittest.mock import patch
 
 import ghs_negotiation as g
 
@@ -28,6 +29,49 @@ class NokiaNativeHandshakeTests(unittest.TestCase):
         ])
         self.assertEqual(bench.state, "wait_cleardown")
         self.assertEqual(bench.selection, g.AnnexA.R_ACK2 | g.AnnexA.ATM)
+
+    def test_native_messages_over_noisy_pcm_through_cleardown(self):
+        from ghs import FS
+        from tools.nokia.ghs import Configuration, pcm_transaction
+
+        remote, central = pcm_transaction(
+            self.image, config=Configuration(tx_nsif=True),
+            delay_samples=8534, reverse_delay=8645, gain=-0.33,
+            reverse_gain=0.42, noise=0.075,
+        )
+        self.assertEqual(remote.mode, "G.dmt Annex A")
+        self.assertEqual(remote.negotiation.selection, g.AnnexA.R_ACK2 | g.AnnexA.ATM)
+        self.assertEqual(remote.negotiation.selection, central.negotiation.selection)
+        self.assertEqual(remote.epoch_samples, central.epoch_samples)
+        self.assertLess(remote.epoch_samples, 2 * FS)
+        self.assertEqual([(side, msg.hex()) for side, msg in remote.negotiation.octets], [
+            ("nokia", "03010000000000000000c0808489d2ca010e0f00414c434281890103c00103c0"),
+            ("bench", "0201000000000000000080808481d3"),
+            ("nokia", "1001"),
+            ("nokia", "000180808081d2"),
+            ("bench", "1001"),
+        ])
+        self.assertEqual([(action, event) for _, action, event in central.negotiation.trace], [
+            ("rx", "CLR"), ("queue", "CL"), ("rx", "ACK(1)"), ("rx", "MS"),
+            ("queue", "ACK(1)"), ("rx", "R-GALF2"), ("local", "cleardown complete"),
+        ])
+        self.assertTrue(remote.tx.silent and central.tx.silent)
+
+    def test_wire_damage_prevents_native_pcm_selection(self):
+        from ghs import frame
+        from ghs_pcm import NegotiationTimeout
+        from tools.nokia.ghs import pcm_transaction
+
+        def damaged_ms(segment):
+            wire = bytearray(frame(segment))
+            if segment[0] == g.Message.MS:
+                wire[4] ^= 1  # Damage revision octet after FCS has been generated.
+            return bytes(wire)
+
+        with patch("ghs_pcm.frame", side_effect=damaged_ms):
+            with self.assertRaisesRegex(NegotiationTimeout,
+                                        "remote=wait_selection_ack, central=wait_ms"):
+                pcm_transaction(self.image)
 
     def test_non_standard_field_sets_identification_bit(self):
         from tools.nokia.ghs import Configuration, NativeHandshake
