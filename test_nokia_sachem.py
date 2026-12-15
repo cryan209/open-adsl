@@ -5,6 +5,7 @@ from pathlib import Path
 from struct import pack_into
 import unittest
 
+from tools.nokia.host_upload import trace_first_batch
 from tools.nokia.sachem import CONTROL, SELECTOR, FIRST_VECTOR, SECOND_VECTOR, STARTUP_WRITES, modem_images, trace_arm
 from tools.nokia.wrapper import run_wrapper
 from tools.nokia.zimg import unpack_zimg
@@ -87,6 +88,18 @@ class SachemTests(unittest.TestCase):
                                          [seed & ~0x20, seed & ~0x8020, seed & ~0xc020])
                         self.assertEqual((trace[-1].kind, trace[-1].address, trace[-1].value),
                                          ("unmodelled read", frontier, None))
+
+    @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
+    def test_ppc_selects_alternate_boot_and_modem_payloads(self):
+        raw = (Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()
+        for strap, variant in ((0, 0), (0, 1), (0x100, 0), (0x100, 1)):
+            selected = (strap, variant) == (0x100, 0)
+            boot = trace_first_batch(raw, stage=1, strap=strap, variant=variant)
+            modem = trace_first_batch(raw, stage=2, strap=strap, variant=variant)
+            self.assertEqual((boot.source, modem.source),
+                             (0x234408, 0x234c14) if selected else (0x23484c, 0x276730))
+            self.assertEqual((len(boot.data), len(modem.data)), (498, 498))
+            self.assertEqual((boot.first_read, modem.first_read), (0x05000002, 0x05000002))
 
     @unittest.skipUnless(ROM_DIR and HAVE_UC, "requires archived fixtures and Unicorn")
     def test_native_wrapper_decompression(self):

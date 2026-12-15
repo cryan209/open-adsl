@@ -82,3 +82,27 @@ providing any peripheral-completion event, and trace the PPC upload. The [archiv
 contains named SACHEM routines that can help with comparison. No ARM/PPC mailbox,
 line handshake, Showtime, or data link has been demonstrated yet. Firmware
 binaries are not tracked in git.
+
+### PowerPC upload handoff (2230 R04)
+
+The host has **two upload stages**. It first chooses a small boot payload and
+later chooses **one**, not both, of the larger modem binaries identified above.
+The new probe starts at the selection checkpoint of each stage independently,
+after the preceding initialization or handshakes would have happened.
+
+| PowerPC inputs (bench) | Boot payload source and length | Modem payload source and length |
+| --- | --- | --- |
+| Bit 8 set in halfword at `0x03000000`, byte at `0x00403a84` zero | `0x234408`, `0x444` | Slot 1, `0x234c14`, `0x41b1c` |
+| Bit 8 clear, or variant byte nonzero | `0x23484c`, `0x3a6` | Slot 2, `0x276730`, `0x2afda` |
+
+For all four combinations tested, native PPC writes the first 498 selected
+image bytes verbatim to `0x0500000e..0x050001ff` and reads `0x05000002` next.
+The probe stops before supplying that status. No later commands, boot
+acknowledgments, physical board strap, or relation between the two PPC inputs
+and the ARM byte at `0x0200001c` were verified. The next step is to decode the
+rest of the host transaction and trace the original small ARM boot payload.
+
+```sh
+python -m tools.nokia.host_upload "$ROM" --strap 0x100 --variant 0
+python -m tools.nokia.host_upload "$ROM" --strap 0 --variant 0
+```

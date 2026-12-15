@@ -60,3 +60,22 @@ No firmware is bundled.
 [au0]: https://files.dlink.com.au/DSL-502T-GenII/REV_C/Firmware/Firmware_V3.02B01T01.AU.20070306_EXE/DSL-502T_GenII_V3.02B01T01.AU.20070306.exe
 [au]: https://files.dlink.com.au/DSL-502T-GenII/REV_C/Firmware/Firmware_V3.02B01T01.AU.20081211_EXE/Firmware_V3.02B01T01.AU.20081211_EXE.zip
 [nz]: https://files.dlink.com.au/DSL-502T-GenII_NZ/REV_C/Firmware/Firmware_V3.02B01T01.NZ.20081204_EXE/Firmware_V3.02B01T01.NZ.20081204_EXE.zip
+
+## Version-matched TI reference package
+
+The [OpenWrt source mirror][sangam] has TI's `sangam_atm-D7.03.01.00-R2.tar.bz2`
+(690,732 bytes). Its MD5 is `bc6e9c6adb1be25820c7ee661de8ca7d`, matching the
+[historical OpenWrt recipe][owrt]. The extracted `ar0700mp.bin` is byte-for-byte
+identical to both December 2008 AU and NZ Gen II DSPs in the table above (all
+385,738 bytes, including every overlay). This means no additional DSP target
+is needed for that TI multiprofile reference. The alternate `ar0700db.bin`
+is distinct, 376,866 bytes and 209 sections, SHA-256
+`e6c70eed613b020d135ed427dabd9c161babb6826fc7fa7ddc495b9299ea8805`.
+The source package and extracted DSPs are kept in the ignored local comparison
+folder. The AU August 2008 and April 2009 web-upgrade directories listed their
+extensionless files but their direct links returned 404. The Xtra-branded
+package itself has still not been recovered, and the matching version string
+does not by itself establish binary identity with Xtra.
+
+[sangam]: https://mirror2.openwrt.org/sources/sangam_atm-D7.03.01.00-R2.tar.bz2
+[owrt]: https://dev.archive.openwrt.org/changeset/10118.html
