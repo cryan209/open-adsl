@@ -946,10 +946,26 @@ detector uses only signs, so its results do not change. Over the bit swap
 run the windows sum to about 0x1ab22. The baseline is set, X:3cd8 bit 7
 stays set and the error log stays empty.
 
-Open: in the replayed SHOWTIME state list the OT parks X:22 on 0x3c3 from
-6 symbols after each Sync symbol until the next superframe's callbacks
-(0x7763, 0x778a, 0x73ce). This happens with or without the ESAI service
-and has not been explained yet.
+The OT's receive callback X:22 sits on 0x3c3 (a bare `rts`) for most of
+each superframe. That is the guest's own design, not a fault. The SHOWTIME
+event schedule at P:4638 is a list of (handler, symbols to the next
+entry) pairs that the line service walks through X:2a and the countdown
+X:20 (P:337):
+
+| Entry | Handler | Next after | Effect |
+| --- | --- | --- | --- |
+| P:4638 | P:566f | 1 | X:22 = 0x7763 |
+| P:463a | P:5686 | 6 | X:22 = 0x778a |
+| P:463c | P:7db0 | 1 | superframe bookkeeping |
+| P:463e | P:5698 | 54 | X:22 = 0x3c3 (no receive work) |
+| P:4640 | P:af3f | 4 | stage a pending transmit table change (X:12 bits 14, 16) |
+| P:4642 | P:af52 | 1 | commit it: X:a bit 12, clear X:12 bits 14, 16 |
+| P:4644 | P:5698 | 190 | X:22 = 0x3c3 |
+| P:4646 | P:569c | 0 | restart at P:4638 |
+
+The delays add up to 257 symbols, one superframe. The per-symbol receive
+work at 0x7763 and 0x778a returns X:22 to 0x73ce, so X:22 cycles
+0x7763, 0x73ce, 0x778a, 0x73ce, then 0x3c3 until the next superframe.
 
 ### Native packet transport in SHOWTIME
 
