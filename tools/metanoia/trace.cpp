@@ -20,6 +20,9 @@ public:
     bool unsupported = false, probeTransfer = false, probePacked = false, probeFffd = false;
     bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false, probeYRxEvent = false;
     bool probeSymbolLatches = false;
+    unsigned counterFixture = 0, counterReads = 0;
+    bool counterArmed = false, probeLineCounters = false;
+    unsigned lineCounterReads = 0;
     unsigned fffdCount = 0, fffdUploadCount = 0;
     bool countSampleUsed = false;
     unsigned yBlocks = 0;
@@ -50,6 +53,15 @@ public:
             }
         }
         TWord value = 0;
+        if (area == MemArea_X && readCounters(addr, value)) return value;
+        if (area == MemArea_Y && probeLineCounters && counterReads == 6
+            && lineCounterReads < 2 && addr == 0xfffc30 + lineCounterReads) {
+            value = 7 + 4 * lineCounterReads++;
+            ++accesses;
+            printf("RX-LINE-COUNT step=%u pc=%06x Y:%06x = %06x (fixture)\n",
+                   step, cpu->getCurrentInstructionPC(), addr, value);
+            return value;
+        }
         if (area == MemArea_Y && symbolLatch(addr, 'R', value)) return value;
         if (area == MemArea_Y && accessFff0(addr, 'R', value)) return value;
         if (area == MemArea_Y && takeFff8(addr, 'R', value)) return value;
@@ -219,6 +231,19 @@ private:
     TWord fff828 = 0;
     struct Latch { TWord value = 0; bool read = false, written = false; };
     Latch latches[2], xControl[0x80], symbolRegisters[4];
+    bool readCounters(TWord addr, TWord& value) {
+        constexpr TWord addresses[] = {0xfff863, 0xfff864, 0xfff84c, 0xfff84d, 0xfff84e, 0xfff84f};
+        constexpr TWord samples[][6] = {{1, 63, 0, 2, 3, 4}, {65, 127, 64, 66, 67, 68}};
+        if (!counterFixture || !counterArmed || counterReads >= std::size(addresses)
+            || addr != addresses[counterReads]) return false;
+        value = samples[counterFixture - 1][counterReads];
+        const TWord prior = memory.get(MemArea_Y, 0x1eef + counterReads);
+        ++counterReads;
+        ++accesses;
+        printf("RX-COUNT step=%u pc=%06x X:%06x = %06x prior=%06x (fixture)\n",
+               step, cpu->getCurrentInstructionPC(), addr, value, prior);
+        return true;
+    }
     bool symbolLatch(TWord addr, char op, TWord& value) {
         if (!probeSymbolLatches || yReconfigureWrites != yReconfigureSize || !rxReported)
             return false;
@@ -494,6 +519,8 @@ int main(int argc, char** argv) {
     bool probeTransfer = false, probePacked = false, probeFffd = false;
     bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false, probeYRxEvent = false;
     bool probeFirstSymbol = false, probeSymbolLatches = false, probeRxMailbox = false;
+    unsigned counterFixture = 0;
+    bool probeLineCounters = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
     if (argc >= 4) {
         if (strcmp(argv[3], "--probe-y-zero") == 0) yBlocks = 1;
@@ -521,6 +548,9 @@ int main(int argc, char** argv) {
         else if (!probeFirstSymbol && strcmp(argv[i], "--probe-first-symbol") == 0) probeFirstSymbol = true;
         else if (!probeSymbolLatches && strcmp(argv[i], "--probe-symbol-latches") == 0) probeSymbolLatches = true;
         else if (!probeRxMailbox && strcmp(argv[i], "--probe-rx-mailbox") == 0) probeRxMailbox = true;
+        else if (!counterFixture && strcmp(argv[i], "--probe-rx-counters=low") == 0) counterFixture = 1;
+        else if (!counterFixture && strcmp(argv[i], "--probe-rx-counters=high") == 0) counterFixture = 2;
+        else if (!probeLineCounters && strcmp(argv[i], "--probe-rx-line-counters") == 0) probeLineCounters = true;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -533,7 +563,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady) || (probeYRxEvent && !probeYReconfigure) || (probeFirstSymbol && !probeYRxEvent) || (probeSymbolLatches && !probeFirstSymbol) || (probeRxMailbox && !probeSymbolLatches)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady) || (probeYRxEvent && !probeYReconfigure) || (probeFirstSymbol && !probeYRxEvent) || (probeSymbolLatches && !probeFirstSymbol) || (probeRxMailbox && !probeSymbolLatches) || (counterFixture && !probeRxMailbox) || (probeLineCounters && !counterFixture)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -551,6 +581,8 @@ int main(int argc, char** argv) {
                         "       --probe-first-symbol requires --probe-y-rx-event\n"
                         "       --probe-symbol-latches requires --probe-first-symbol\n"
                         "       --probe-rx-mailbox requires --probe-symbol-latches\n"
+                        "       --probe-rx-counters=low|high requires --probe-rx-mailbox\n"
+                        "       --probe-rx-line-counters requires --probe-rx-counters\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -585,6 +617,8 @@ int main(int argc, char** argv) {
         bus.probeYReconfigure = probeYReconfigure;
         bus.probeYRxEvent = probeYRxEvent;
         bus.probeSymbolLatches = probeSymbolLatches;
+        bus.counterFixture = counterFixture;
+        bus.probeLineCounters = probeLineCounters;
         bus.fffdCount = fffdCount;
         bus.fffdUploadCount = fffdUploadCount;
         bus.cpu = &cpu;
@@ -602,7 +636,7 @@ int main(int argc, char** argv) {
     bool dispatcherReported = false;
     constexpr TWord vectors[] = {0x36, 0x18};
     unsigned dispatcherPC = 0, irqIndex = 0, irqAt = 0;
-    bool irqActive = false, irqHandlerSeen = false;
+    bool irqActive = false, irqHandlerSeen = false, countersReported = false;
     TWord irqSP = 0, irqFrame = 0;
     for (unsigned i = 1; i <= steps; ++i) {
         auto pc = cpu.getPC().toWord();
@@ -626,6 +660,7 @@ int main(int argc, char** argv) {
                     // Isolate the guest's DMA-completion path without inventing
                     // the line samples or forcing a training callback.
                     mem.set(MemArea_Y, 0x3ee9, 1);
+                    bus.counterArmed = true;
                     printf("LINE-DMA-POST step=%u Y:003ee9 = 000001 (synthetic completion)\n", i);
                 }
                 irqSP = cpu.regs().sp.var;
@@ -654,6 +689,15 @@ int main(int argc, char** argv) {
         bus.step = i;
         cpu.execInterpreter();
         auto next = cpu.getPC().toWord();
+        if (!countersReported && bus.counterReads == 6) {
+            countersReported = true;
+            printf("RX-TOTALS step=%u OT=%06x,%06x RT=%06x,%06x\n", i,
+                   mem.get(MemArea_X, 0x7e8e), mem.get(MemArea_X, 0x7e8f),
+                   mem.get(MemArea_X, 0x7ec1), mem.get(MemArea_X, 0x7ec2));
+        }
+        if (irqActive && irqIndex == 1 && bus.lineCounterReads == 2 && op == 0x0be080)
+            printf("RX-CALLBACK step=%u pc=%06x target=%06x entry=%06x\n",
+                   i, pc, next, mem.get(MemArea_P, next));
         if (irqActive && !irqHandlerSeen && next == mem.get(MemArea_P, vectors[irqIndex] + 1) + 1) {
             irqHandlerSeen = true;
             printf("LINE-IRQ-ENTER step=%u vector=%02x target=%06x\n", i, vectors[irqIndex], next);

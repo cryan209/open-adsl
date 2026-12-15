@@ -349,10 +349,33 @@ enter the receive work and stop on unmapped `X:fff863` (OT
 `P:001092`; RT `P:001049`). In the OT code the next routine reads two
 words starting there and four starting at `X:fff84c`, subtracts
 saved readings, masks each difference to six bits, and accumulates it.
-These look like wrapping counters. What they count and when the board
-updates them are not established, so the probe does not return
-invented values. Neither this run nor the interrupt-only control
+These look like wrapping counters. What they count and when the board updates them are not established.
+Without an explicit counter fixture, the probe still stops at the
+first read. Neither this run nor the interrupt-only control
 demonstrates line acquisition.
+
+### Counter snapshots and the inactive receive callbacks
+
+The opt-in `--probe-rx-counters=low|high` supplies only the observed
+two-plus-four reads in order after the posted DMA completion. Low
+supplies six test inputs; high adds 64 to each. The guest
+produces the same totals (64 and 9) on both samples and both roles,
+confirming the six-bit differencing behavior without assuming that the
+values are physical counters or modelling their ticking rules. The
+next untouched read is `Y:fffc30` (OT `P:00133f`; RT `P:0012f6`).
+The OT code reads that register and `Y:fffc31`, saves the last
+readings, and accumulates differences in a separate pair of totals.
+
+A further isolated probe, `--probe-rx-line-counters`, provides the
+two nonzero sample readings once. Both guests now consume the DMA
+completion and return to the dispatcher with their stack restored.
+The eight OT and nine RT indirect receive calls reach bare `RTS`
+stubs (OT `P:0003c3`; RT `P:0003c5`), then the dispatcher calls
+its normal service routine. Thus the next blocker is not another
+immediate register read: the cold-boot training callbacks have not
+been installed. Trace the guest's activation path and its inputs before
+trying to feed real symbols. This diagnostic only supplies counter
+samples and IRQs; it does not start training or pass line samples.
 
 ### Reproduce from the checkout on macOS
 
@@ -396,6 +419,8 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
 #   --probe-first-symbol
 #   --probe-first-symbol --probe-symbol-latches
 #   --probe-first-symbol --probe-symbol-latches --probe-rx-mailbox
+# Then optionally append --probe-rx-counters=low (or high),
+# and --probe-rx-line-counters to trace the complete first RX handler.
 ```
 
 An `unsupported external` stop intentionally returns exit status 6 and

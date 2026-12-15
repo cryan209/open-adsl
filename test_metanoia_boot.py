@@ -24,7 +24,8 @@ class BootTraceTests(unittest.TestCase):
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
                                     'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH ', 'LINE-IRQ ', 'LINE-IRQ-ENTER ',
-                                    'LINE-IRQ-RETURN ', 'LINE-REG ', 'LINE-DMA-POST '))]
+                                    'LINE-IRQ-RETURN ', 'LINE-REG ', 'LINE-DMA-POST ',
+                                    'RX-COUNT ', 'RX-TOTALS ', 'RX-LINE-COUNT ', 'RX-CALLBACK '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -314,6 +315,42 @@ class BootTraceTests(unittest.TestCase):
                 self.assertEqual(sum(e.startswith('LINE-DMA-POST ') for e in events), 1)
                 self.assertIn(f'pc={rx_pc:06x} unsupported external R X:fff863', events[-2])
                 self.assertEqual(sum(e.startswith('LINE-IRQ-RETURN ') for e in events), 1)
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_cold_rx_consumes_counter_snapshots_without_arming_training(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol', '--probe-symbol-latches', '--probe-rx-mailbox')
+        package = AWARD.read_bytes()
+        for role, pc, active, idle, count, service in (
+            ('ot', 0x133f, 'OT', 0x3c3, 8, 0x643b), ('rt', 0x12f6, 'RT', 0x3c5, 9, 0x694d),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                for fixture, offset in (('low', 0), ('high', 64)):
+                    events = self.trace(memory, *flags, f'--probe-rx-counters={fixture}', steps=8000)
+                    reads = [e.split(' X:')[1] for e in events if e.startswith('RX-COUNT ')]
+                    addresses = (0xfff863, 0xfff864, *range(0xfff84c, 0xfff850))
+                    self.assertEqual(reads, [
+                        f'{addr:06x} = {value+offset:06x} prior=000000 (fixture)'
+                        for addr, value in zip(addresses, (1, 63, 0, 2, 3, 4))
+                    ])
+                    totals = [e for e in events if e.startswith('RX-TOTALS ')]
+                    self.assertEqual(len(totals), 1)
+                    self.assertIn(f'{active}=000040,000009', totals[0])
+                    self.assertIn(f'pc={pc:06x} unsupported external R Y:fffc30', events[-2])
+
+                events = self.trace(memory, *flags, '--probe-rx-counters=low',
+                                    '--probe-rx-line-counters', steps=8000, status=5)
+                self.assertEqual([e.split(' Y:')[1] for e in events if e.startswith('RX-LINE-COUNT ')],
+                                 ['fffc30 = 000007 (fixture)', 'fffc31 = 00000b (fixture)'])
+                callbacks = [e for e in events if e.startswith('RX-CALLBACK ')]
+                self.assertEqual(len(callbacks), count + 1)
+                self.assertTrue(all(e.endswith(f'target={idle:06x} entry=00000c') for e in callbacks[:-1]))
+                self.assertTrue(callbacks[-1].endswith(f'target={service:06x} entry=0bf080'))
+                self.assertTrue(any(e.endswith('vector=18 Y:003ee9=000000 Y:000018=800000')
+                                    for e in events if e.startswith('LINE-IRQ-RETURN ')))
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):
