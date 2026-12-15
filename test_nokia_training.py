@@ -165,3 +165,62 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertEqual(result.remote_reason, "Nokia firmware rejected C-RATES1/C-MSG1 CRC")
         self.assertEqual([(c.accepted, c.parameters) for c in pilot.messages.checks],
                          [(False, None)])
+
+    def test_native_medley_logger_calculates_mean_and_residual_power(self):
+        from gdmt_init import MedleyMeter
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training import ADC_SCALE
+        from tools.nokia.training_medley import NativeMedley
+        from tools.nokia.training_messages import NativeMessages1
+
+        window = MedleyMeter("down", (63, 65), annex="A")
+        window.count = 128
+        # Two tones with equal amplitude and 4x different residual power.
+        for tone, variance in ((63, 1000), (65, 4000)):
+            window.sum[tone] = 100 * window.count / ADC_SCALE
+            window.square[tone] = (100**2 + variance) * window.count / ADC_SCALE**2
+        medley = NativeMedley(NativeMessages1(NativeHandshake(self.image)))
+        snr, power = medley.measure(window)
+        self.assertEqual(medley.means, {63: complex(100/ADC_SCALE), 65: complex(100/ADC_SCALE)})
+        self.assertEqual(power, 2 * (100/ADC_SCALE)**2)
+        self.assertAlmostEqual(snr[63], 9.965, places=2)
+        self.assertAlmostEqual(snr[65], 3.971, places=2)
+
+    def test_nokia_chooses_lower_rate_on_attenuated_downstream_and_still_links(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+        profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,))
+        observations = []
+        for gain, variance in ((0.8, 0), (0.16, 0), (0.8, 1e-5), (0.8, 1e-4)):
+            line_noise = {"down": {k: variance for k in range(33, 256) if k != PILOT_BIN}}
+            result, pilot = run(self.image, monitor=True, native_reverb=True, native_medley=True,
+                                reverse_gain=gain, line_noise=line_noise, profile=profile)
+            if variance == 1e-4:
+                self.assertFalse(result.showtime)
+                self.assertEqual([s.option for s in pilot.medley.selections], [None, None])
+                continue
+            self.assertTrue(result.link_up, result.trace[-20:])
+            self.assertEqual(result.downstream["aal5_packets"], (down,))
+            self.assertEqual(result.upstream["aal5_packets"], (up,))
+            self.assertEqual(len(pilot.medley.adaptive_payload), 130)
+            self.assertEqual(pilot.medley.symbols, 512)
+            first, adaptive = pilot.medley.selections
+            self.assertEqual(first.option, adaptive.option)
+            self.assertEqual(result.rates["down_option"], adaptive.option)
+            observations.append((result.rates["down_kbps"], result.rates["up_kbps"],
+                                 adaptive.option, adaptive.capacity))
+        self.assertEqual([o[:3] for o in observations], [(6144, 256, 1), (4096, 256, 2), (2048, 256, 3)])
+        self.assertGreater(observations[0][3], observations[1][3])
+
+    def test_native_rejection_of_corrupt_adaptive_rate_message_blocks_showtime(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        result, pilot = run(self.image, native_medley=True,
+                            profile=Profile(faults=frozenset({"C-RATES-RA"})))
+        self.assertFalse(result.showtime)
+        self.assertEqual(result.remote_reason, "Nokia firmware rejected C-RATES-RA/C-MSG-RA CRC")
+        self.assertIsNone(pilot.medley.adaptive_payload)
+        self.assertEqual([s.exchange for s in pilot.medley.selections], ["first"])

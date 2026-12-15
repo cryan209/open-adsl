@@ -1429,6 +1429,9 @@ class Remote(Endpoint):
         self.pilot_detector = None
         self.first_reverb = None
         self.c_messages1_decoder = None
+        self.c_adaptive_decoder = None
+        self.medley_readout = None
+        self.rate_selector = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1493,7 +1496,8 @@ class Remote(Endpoint):
         data = 8 * (max(0, data) // 8)
         bmax = data + (bitloading.trellis_overhead(loaded) if self.coded else 0)
         rsi = self.c_rates1[0].down.rsi
-        choice = self.best_down(self.c_rates1, data)
+        choice = (self.best_down(self.c_rates1, data) if self.rate_selector is None
+                  else self.rate_selector("first", data))
         selected = 0
         if choice:
             selected = round(bitloading.margin_for(
@@ -1521,7 +1525,8 @@ class Remote(Endpoint):
 
         margin = self.c_msg_ra["margin"]
         bmax, _, data = self.loading(margin)
-        choice = self.best_down(self.c_rates_ra, data)
+        choice = (self.best_down(self.c_rates_ra, data) if self.rate_selector is None
+                  else self.rate_selector("adaptive", data))
         selected = 0
         if choice:
             down_bits = self.c_rates_ra[choice - 1].bits("down", self.mode)
@@ -1701,7 +1706,8 @@ class Remote(Endpoint):
         meter = MedleyMeter("down", range(low if self.isdn else 1, 256), low, self.annex)
         for i in range(MEDLEY_WINDOW):
             meter.push(eq, (yield ("read", SYMBOL)), i)
-        self.snr_down, self.power_down = meter.result()
+        self.snr_down, self.power_down = (meter.result() if self.medley_readout is None
+                                         else self.medley_readout(meter))
         # C-REVERB1 arrived under our own R-REVERB1 echo, so tones below the
         # FDM edge take their equalizer gain from C-MEDLEY, after R-ECT.
         for k in range(low, self.down_bins[0]):
@@ -1713,8 +1719,10 @@ class Remote(Endpoint):
         if (yield from self.watch_segue(eq, "C-SEGUE2")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(130)), self.c_msg_bins)
+        symbols = yield from self.read_symbols(130)
         try:
+            bits = (self.bytes_8(eq, symbols, self.c_msg_bins) if self.c_adaptive_decoder is None
+                    else self.c_adaptive_decoder(eq, symbols, self.c_msg_bins))
             rates = decode_c_rates(bits_to_bytes(check_crc(bits[:976], "C-CRC-RA1")),
                                    extended=True)
             msg_ra = C_MSG_RA.decode(check_crc(bits[976:], "C-CRC-RA2"), "C-MSG-RA")
@@ -1877,14 +1885,15 @@ def _simulate(c, r, stop, limit):
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
                clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
-               remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None):
+               remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None,
+               remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
     reverse_ values the downstream path. With until="training" the run stops
     at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
-    Optional remote hooks supply a pilot detector, R-REVERB1 PCM, or a first
-    training-message decoder. Other protocol stages are unchanged.
+    Optional remote hooks supply training-signal or message functions, a
+    MEDLEY measurement adapter, and the downstream rate selector.
     """
     if profile.annex not in ("A", "B"):
         raise ValueError("initialization supports Annex A or B")
@@ -1932,6 +1941,9 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         raise ValueError("R-REVERB1 override requires one DMT symbol")
     r.first_reverb = remote_first_reverb
     r.c_messages1_decoder = remote_c_messages1
+    r.c_adaptive_decoder = remote_c_adaptive
+    r.medley_readout = remote_medley_readout
+    r.rate_selector = remote_rate_selector
     if up.clock_training and profile.clock_recovery and clock_rates:
         for end in (c, r):
             end.training_rate = clock_rates[end.side]

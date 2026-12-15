@@ -355,3 +355,43 @@ byte-exact AAL5 bytes each way, but the later channel analysis and the rate
 choice are software results. Full Nokia-controlled training needs the
 remaining interrupt/timer-driven receiver/transmitter integration, then
 firmware-owned parameter application and rate exchanges through Showtime.
+
+### MEDLEY measurements and firmware-selected rates
+
+```sh
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-medley
+```
+
+The useful comparison here is **the same four offered rates over different
+simulated lines**, not just a successful link:
+
+| Fixed-rate fixture | Firmware downstream option | Simulated payload rate |
+| --- | --- | --- |
+| Downstream gain 0.8, background noise 0.002 | 1 | 6,144 / 256 kbit/s |
+| Downstream gain 0.16, same upstream | 2 | 4,096 / 256 kbit/s |
+| Added per-tone downstream variance `1e-5`, same upstream | 3 | 2,048 / 256 kbit/s |
+| Added per-tone downstream variance `1e-4`, same upstream | none | No Showtime |
+
+The optional adapter takes 512 received C-MEDLEY symbols. The software FFT
+and known transmitted symbols yield unaveraged per-tone complex sums and
+energy sums. The adapter quantizes these into the SACHEM logger aperture
+(signed 24-bit sums, 40-bit accumulated squared magnitude in units of eight).
+The native channel analysis (`0x2e6b8`) calls its own logger reader
+(`0x12cc0`) and computes the mean, residual noise and SNR in dB per tone,
+including its DMT band masking. A single interworking veneer at `0x3aaea`
+requires word-aligning the ARM branch target in Unicorn to execute the
+firmware’s own logarithm. The bench still converts the resulting SNR table
+to the aggregate bit budget.
+
+The original C-MESSAGES-RA receiver (`0x2a8e0`) reads both real simulated
+carrier banks, verifies both CRCs, and loads the refreshed offers. The
+original option chooser (`0x16560`) then chooses among options validated by
+the firmware at both the initial and adaptive exchanges. The selected
+options drive the transmitted R-RATES-RA and R-RATES2 messages, and the
+simulated ATU-C agrees to the selected downstream option. A corrupted
+C-RATES-RA in both banks stops before Showtime, with no adaptive choice.
+
+This still is not autonomous firmware training. The ATU-R's aggregate
+bit-budget calculation, response framing, later B&G allocation, and data
+pump are software. The next native target is firmware-owned bit loading (`0x9b8c`) so the
+firmware computes the bit budget as well as selecting the rate.
