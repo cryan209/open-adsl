@@ -30,26 +30,51 @@ For independent instruction decoding, use GNU binutils configured with
 
 The [TI hardware bulletin][ti] identifies the C62x PHY. The [Sangam
 driver source archive][openwrt] has the TIDSL header, host loader, and
-Annex A/B DSP fixtures. The later archive's MD5 matched OpenWrt's
-[build record][recipe]. Resident code/data, host profiles, and overlays
-are classified separately. The strict interpreter loads resident sections
-and does not install overlays, run the host driver, or supply hardware
-responses. Unspecified register saves remain unknown.
+Annex A/B DSP fixtures. The MD5 matched OpenWrt's [build record][recipe].
+Resident code/data, host profiles, and overlays are classified separately.
 
-| Input | TIDSL sections | Native reset target | Words executed | Strict stop |
-| --- | ---: | ---: | ---: | --- |
-| DSL-502T AU V1.00B05 (197,338 bytes) | 81 | `0x1b000` | 36 | `0xdf68`, `030008c2` |
-| Sangam 07.01.00.10 Annex A | 199 | `0xd580` | 34 | `0x2a9c`, `0204e26e` |
+| Input | TIDSL sections | Native reset target | Strict frontier |
+| --- | ---: | ---: | --- |
+| DSL-502T AU V1.00B05 (197,338 bytes) | 81 | `0x1b000` | 38 words; first ADSL subsystem reset write, `0x02000600` |
+| Sangam 07.01.00.10 Annex A | 199 | `0xd580` | 66 words; unimplemented instruction at `0x2b1c` |
 
-The D-Link build initializes its stack, branches through its own startup
-code, and reads the original resident word at `0x800115f8` (zero).
-Its own conditional branch then calls `0xdf60`; return addresses are
-written by the guest, not the harness. The next stops above are
-**instruction coverage**, not proven hardware waits. GNU disassembly
-independently confirms the reset vector, branches, and delay slots.
+The 502T builds its own stack and computes the reset write from native
+code. The archived TI HAL identifies this address as `ADSLSS_PRCR`.
+The emulator now runs the parallel execute packets of the image's memory
+clearing routines. Each lane sees the pre-packet registers; supported
+writes commit together. Delay slots are counted in execute cycles.
+Unspecified register saves remain unknown.
 
-Next: extend the strict prefix, model the AR7 host/shared-memory startup,
-and identify the first real hardware dependency without inventing status.
+### Board and mailbox probe
+
+```sh
+python3 -m tools.ar7.reset ar0700xx.bin --steps 40000 --trace-mmio \
+    --probe-0300 0 --probe-308c 0 --host-actreq
+```
+
+The board probe logs guest writes in startup windows without implementing
+their hardware effects. Two explicit **hypothetical configuration inputs**
+bypass read-modify-write stops at `0x02000300` and `0x0203008c`; a short list
+of later configuration reads reuses the guest's last write. None supplies
+ready status, an event, or RX samples. With either a zero pair or the
+independent pair `0xa5a5ffff` / `0x5a5a00ff`, the guest reaches foreground
+code at `0xf9b8` after 349 logged MMIO writes, including loading a 64-word
+coefficient table. GIE is set and IER is `0x72`. In the strict controls,
+no configuration input stops at `0xe1b4`; only the first input stops at
+`0x199d0`. This does not prove full board initialization.
+
+The matched D-Link MIPS driver is the `tiatm.o` in the same SquashFS.
+Its `dslhal_support_writeHostMailbox` reads the interface pointer table,
+mailbox control pointer at offset `0x3c`, and command ring pointer at
+control offset `0x18`. The DSP image resolves these to `0x800108cc`,
+`0x800106a8`, and `0x80010628`. The host writes a four-byte message then
+updates the producer byte; the old MIPS function does not directly raise
+an interrupt. The optional probe queues `HOST_ACTREQ` once with that
+ordering. The command stays queued, producer/consumer `1/0`; no DSP
+reply or waveform is produced. The foreground repeatedly scans a lookup
+table against zero at `0x800035cc`. Next: determine which native hardware
+event or board service advances the DSP and consumes the host command,
+rather than forcing the index or the firmware state.
 
 [au]: https://files.dlink.com.au/DSL-502T/REV_A/Firmware/v1.00B05.AU/DSL-502T_V1.00B05.AU.bin
 [nz]: https://files.dlink.com.au/DSL-502T_NZ/REV_A/Firmware/Firmware_3.00B02.NZ.20060710_EXE/DSL-502T_V3.00B02.NZ.20060710.exe
