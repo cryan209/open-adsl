@@ -447,6 +447,25 @@ def synchronize(line, decisions, tones):
     return recovered
 
 
+def enable_olr(endpoint):
+    _, host, receive = endpoint
+    host.sendall(b"OLR\n")
+    if receive().split() != ["OLR", "READY"]:
+        raise RuntimeError("runner did not enable the OLR clock")
+
+
+def publish_olr_plan(endpoint, changes):
+    """Supply two candidate rows to the Award OT guest, not an EOC message."""
+    rows = sorted(changes)
+    if len(rows) != 2:
+        raise ValueError("the Award planner fixture requires two candidate rows")
+    _, host, receive = endpoint
+    words = " ".join(str(word) for row in rows for word in row)
+    host.sendall(f"OLR PLAN {words}\n".encode())
+    if receive().split() != ["OLR", "PLAN", "READY"]:
+        raise RuntimeError("runner did not accept the OLR plan")
+
+
 class FirmwareTxSwap:
     """One bit-only Type 1 request, with separate firmware TX and model RX state."""
 
@@ -456,10 +475,7 @@ class FirmwareTxSwap:
             raise ValueError("expected an unsegmented Type 1 request")
         _, self.changes, _ = message
         self.endpoint, self.profile = endpoint, profile
-        _, host, receive = endpoint
-        host.sendall(b"OLR\n")
-        if receive().split() != ["OLR", "READY"]:
-            raise RuntimeError("runner did not enable the OLR clock")
+        enable_olr(endpoint)
         # G.993.2 initializes SHOWTIME Sync frames to the all-ones polarity.
         self.frame = 3
         self.bank = self.syncflag = self.tx_switch = self.rx_switch = None

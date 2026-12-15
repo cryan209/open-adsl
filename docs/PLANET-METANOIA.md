@@ -657,21 +657,27 @@ bits-and-gains RAM. The test reads that RAM and checks that no other entry
 changed.
 
 `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_firmware_bit_swap_over_sample_line`
-also sends the request through the downstream PMS-TC/DMT sample path. The
-runner observes the firmware's PHY transmit command, tone table uploads,
+also runs the Award OT EOC requester. The fixture supplies two candidate
+rows at the guest planner's result hand-off. The OT guest serializes the
+Type 1 request and generates the HDLC frame and FCS; the bench checks those
+bytes and forwards them through the downstream PMS-TC/DMT sample path. The
+runner observes the RT firmware's PHY transmit command, tone table uploads,
 and bank-select register. The upstream sample model renders the Sync
 polarity and takes its bit counts from the selected firmware bank; the
 receiver independently correlates the received Sync samples and activates
 its requested map at data symbol count 9 (counting from zero). The test
 requires the maps and switch times to agree and checks delivery of three
-1,518-byte Ethernet frames: queued before the request, just before the
-switch, and after the switch.
+1,518-byte Ethernet frames: queued at startup, just before the switch, and
+after the switch.
 
-This is an Award RT firmware transmitter interoperating with the software
-PHY receiver for one upstream bit-only swap. The OT firmware and simulated
-PTM peripheral consume the recovered bearer, but the OT firmware does not
-run the OLR requester or detect Syncflag itself. Modulation, demodulation,
-and the unchanged gain coefficients are still modelled; this is not a
+Both Award guests now handle the EOC exchange, but the OT firmware does
+not yet choose the candidate tones or detect Syncflag. Its detector at
+P:3675 is gated off in the replayed SHOWTIME state, the correlation table
+at X:4060 is uninitialized, and the receive coefficient port at Y:ffffcd/cc
+is not modelled. The software PHY still detects Syncflag and applies the
+requested receive map before handing the recovered bearer to the OT PTM
+peripheral. Modulation, demodulation, and the unchanged gain coefficients
+are still modelled; this is not a
 physical-hardware test. The opt-in DMA clock also runs an RT training
 callback left pending by the replay, so the fixture's first upstream Sync
 is at harness tick 1009 and the switch at tick 1019. Those are fixture

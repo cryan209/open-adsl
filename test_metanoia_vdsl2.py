@@ -233,8 +233,11 @@ class NativeSelection(unittest.TestCase):
         loop = native.g9961.Loop("500 m", [("section", 26, 500)])
         down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
                     for direction, seed in (("down", 19), ("up", 93))]
-        request = olr.request_type1([(870, 0x200, 13), (871, 0x200, 15)])
+        changes = [(870, 0x200, 13), (871, 0x200, 15)]
+        request = olr.request_type1(changes)
         with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            native.enable_olr(ot)
+            native.publish_olr_plan(ot, changes)
             ports = native.PacketPort(), native.PacketPort()
             for port in ports:
                 port.ethernet.enabled = True
@@ -243,23 +246,25 @@ class NativeSelection(unittest.TestCase):
             paths = (native.payload(down, ot[0], range(33, 161), None, *ports),
                      native.payload(up, rt[0], range(870, 998), None, *reversed(ports), swap=swap))
             before, across, after = [native.ethernet_frame(1518, 1, seq) for seq in range(3)]
+            request_wire = bytearray()
             for n in range(1, 1300):
-                if n == 10:
+                if n == 1:
                     ports[1].ethernet.send(before)
                 if swap.syncflag is not None and n == swap.syncflag + 7:
                     ports[1].ethernet.send(across)
                 if swap.rx_switch is not None and n == swap.rx_switch + 16:
                     ports[1].ethernet.send(after)
                 next(clock)
+                request_wire.extend(ports[0].wire)
                 if n == 40:
                     self.assertEqual(ports[0].ethernet.delivered, [before])
-                    ports[0].wire += eoc_frame(request, priority="high")
                 for path in paths:
                     next(path)
                 if swap.tx_switch is None:
                     self.assertLess(len(ports[0].ethernet.delivered), 2)
                 if len(ports[0].ethernet.delivered) == 3:
                     break
+            self.assertIn(eoc_frame(request, priority="high"), request_wire)
             rt[1].sendall(b"EOC\n")
             self.assertEqual(rt[2]().split()[-1], (b"\0\0" + request).hex())
             # The opt-in DMA clock also retires an outstanding RT training

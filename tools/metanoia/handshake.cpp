@@ -201,21 +201,14 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
 #endif
         }
 #ifdef META_PTM_RTL
-        if (strcmp(line,"OLRDEBUG\n")==0) {
-            printf("OLRDEBUG");
-            for (unsigned a : {0x31,0x32,0x3f5a,0x3f5b,0x3f5c,0x3f68,0x3f69,0x3f6a,0x3f64,0x3f7a,0x6c85,0x6c89,0x6d46,0x3a67})
-                printf(" %x",mem.get(MemArea_X,a));
-            for (unsigned a : {0x16,0x17,0x20,0x22,0x23}) printf(" %x",mem.get(MemArea_Y,a));
-            puts(""); fflush(stdout);
-            continue;
-        }
-        if (olrClock && awardOt && strncmp(line,"PLAN ",5)==0) {
+        if (!now && olrClock && awardOt && strncmp(line,"OLR PLAN ",9)==0) {
             unsigned k0,g0,b0,k1,g1,b1;
-            if (sscanf(line+5,"%u %u %u %u %u %u",&k0,&g0,&b0,&k1,&g1,&b1)!=6 ||
+            if (sscanf(line+9,"%u %u %u %u %u %u",&k0,&g0,&b0,&k1,&g1,&b1)!=6 ||
                 k0>=k1 || k1>=4096 || g0>=4096 || g1>=4096 || b0>=16 || b1>=16 ||
                 (mem.get(MemArea_Y,0x20)&4) || (mem.get(MemArea_X,0x31)&4)) return 76;
-            // Publish a completed two-tone result at the guest planner's
-            // hand-off to EOC scheduling; do not prebuild an EOC message.
+            // Emulate the Award OT planner's result hand-off (P:a92c–a953):
+            // X:1100 holds tone/bit-gain pairs, X:4157 selects Type 1, and
+            // Y:20 bit 2 posts the result. The guest builds and frames EOC.
             mem.set(MemArea_X,0x1100,k0);
             mem.set(MemArea_X,0x1101,g0<<4|b0);
             mem.set(MemArea_X,0x1102,k1);
@@ -224,7 +217,7 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             mem.set(MemArea_X,0x4157,4);
             mem.set(MemArea_X,0x3f69,0);
             mem.set(MemArea_Y,0x20,mem.get(MemArea_Y,0x20)|4);
-            puts("PLAN READY");
+            puts("OLR PLAN READY");
             fflush(stdout);
             continue;
         }
