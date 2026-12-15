@@ -768,44 +768,71 @@ and 155 at X:406d onwards. Nothing commits them to X:4060: the commit
 (P:7964, P:7993) belongs to the SHOWTIME entry at P:7541, which the replay
 skips. Y:d00 stays zero in this run.
 
-### Sync slots, Y:a and the remaining detector inputs
+### Sync slots, Y:a and the Sync detector on received Sync symbols
 
-Findings from static reading and clocked probes (addresses hexadecimal):
+Findings from static reading and clocked probes (addresses hexadecimal),
+and how the runner now models them:
 
 - **Y:a is the latched copy of X:a.** The firmware sets request bits in
   X:a (and likewise X:8). Its interrupt handlers act on the matching Y:a
   (Y:8) bits and then clear both, for example P:3a11–3a12. No code or DMA
   setup copies X:a into Y:a, so the line engine is taken to latch it at a
-  symbol boundary. The runner does not model that latch. In the replayed
-  state X:a is D00 and Y:a is 0.
+  symbol boundary. In OLR clock mode the runner copies X:a into Y:a before
+  each symbol's interrupts.
 - **The firmware schedules its own Sync symbols.** The SHOWTIME state
   table at P:4636 counts FD data symbols and then calls P:566f, which
   installs P:7763 as the symbol callback. P:7763 sets X:a bits 1 and 9,
   the symbol-type words X:5/X:6, and the superframe counter X:3b87; P:778a
   restores the data-symbol settings. Both Award images raise X:a bit 1 at
-  harness ticks 254, 511, 768 and 1025 in the bit-swap fixture.
-- **The bench does not render Sync at those slots.** On the upstream path
-  the RT's PHY command is 0xb on every symbol. The only Sync command (0xf,
-  frame 0) is the Syncflag at tick 1009, which is 16 symbols before the
-  RT's own slot at 1025. The fixture's bank switch is likewise at 1019.
-  Shifting both by 16 would put the Syncflag on the firmware slot and the
-  switch at slot + 10, as G.993.2 requires. That would hold if TX commands
-  are issued 16 symbols ahead of the line, but nothing here confirms that
-  latency. Without the bit-swap model the upstream bench inserts Sync at
-  multiples of 257, three symbols after the firmware slots.
-- **The tone map comes from boot line init.** P:3246–3251 fills Y:900 with
-  an identity map (i<<8) and uploads it to line memory 0x120000 through job
-  P:3426. P:3253–325c uploads Y:100 to 0x120c00 through P:33fe and clears
-  Y:a bit 8. The runner enters after boot, so both banks are empty. Readers
-  disagree on the polarity of bit 8. P:330c treats bit 8 clear as bank
-  0x120000, and the detector reads X:408b. P:7964 and P:797c treat it as
-  0x120c00 and write X:4090. So the coefficient fetch seems to prepare the
-  bank used after the next toggle (P:5ddf–5de0).
+  harness ticks 254, 511, 768 and 1025.
+- **The bench puts Sync on the line at those slots.** `payload(...,
+  slots=endpoint)` inserts a Sync symbol whenever the transmitter flags
+  its slot (X:a bit 1). Its polarity is the one from the transmitter's
+  latest Sync command. In the bit-swap fixture the RT commands the flipped
+  frame (PHY command 0xf, frame 0) at 1009 and writes its new bank select
+  at 1019. Both are 16 symbols before the line events. The Syncflag goes
+  out at the RT's slot, 1025, and the bit-swap model applies the new bank
+  at Syncflag + 1 + 10 (G.993.2 13.3).
+- **The line service is timer 2 compare, vector 2C (P:37cc).** It runs
+  the detector P:3675 when X:17 bit 4 is set. It then copies Y:a bit 1
+  into X:17 bit 4 for the next symbol, writes the symbol-type registers,
+  counts down the receive switch (X:3a59 → P:3836) and runs the line
+  memory jobs. The runner raises it each symbol in OLR mode, but only once
+  the detector tables are committed. With X:4060 zero, the detector
+  accepts any symbol as a Syncflag.
+- **Detector tables.** Allocation runs the builder P:7891. It picks the
+  five tones with the most bits (positions 10, 12–15, which are upstream
+  tones 886 and 888–891) and computes their expected 4-QAM bit pairs.
+  X:10 bit 2 is the quadrant scrambler flag. It selects the reset-mode
+  scrambler (P:9a8, seed 7FF) for those pairs, the scrambled Sync symbol
+  type (X:5/X:6 = 66) and Y:ffffcf bit 12. The replay skips the training
+  step P:3ffb that sets it (RT P:6484). Without it the OT expects
+  unscrambled Sync symbols, while G.993.2 10.5.1 requires reset-mode
+  scrambling. With the bit set before allocation, P:23da recomputes the
+  framing; the bench supplies that framing instead. So the runner sets the
+  bit after allocation, reruns P:7891, and commits as the SHOWTIME entry
+  does (P:7964 then P:7993). P:7964 waits at P:797a for the line service
+  to run job P:349c, and the runner calls that job in place of the wait.
+- **Tone map.** Boot line init (P:3246–3251) uploads an identity map
+  (i<<8) to line memory 0x120000, and P:3253–3259 uploads Y:100 to
+  0x120c00. The runner enters after boot and writes the identity map into
+  both banks. P:349c reads the map with dual X/Y moves. Those reach the
+  line port only through the memory bus, so the commit widens the
+  external bus range as OLR mode does. The commit runs with Y:a bit 8
+  clear and fills X:4090 from bank 0x120c00. P:739e then sets X:a bit 8,
+  and from then on the detector reads X:4090. So the fetch prepares the
+  table for the bank state after the next toggle.
+- **FFT and FEQ words.** `LINESET` stores words in line memory.
+  `publish_feq` writes one coefficient conj(H)/|H|/2 per upstream position
+  into both FEQ banks (0x101700 and 0x106a00, selected by Y:a bit 7).
+  `payload(..., fft=endpoint)` writes each Sync symbol's received FFT
+  output at 0x100000 + 2·position, normalized to a peak of 1/2. Data
+  symbols are not written, since the detector reads only Sync symbols.
 
-Still needed before P:3675 can run on a received Syncflag: the X:a→Y:a
-latch, Sync symbols on the line at the transmitter's slots, the tone map
-and committed detector tables, and FFT samples plus FEQ coefficients in
-line memory.
+Result: on every upstream Sync symbol, all five tones match the all-ones
+pattern (X:407b = 5, threshold 5). X:14 bits 16 and 17 are set, and X:14
+bit 18 (the expected polarity) is unchanged. X:4095 stays zero. So the
+OT firmware's own detector accepts the bench's G.993.2 Sync symbol.
 
 ### Native packet transport in SHOWTIME
 

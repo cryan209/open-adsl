@@ -271,16 +271,59 @@ class NativeSelection(unittest.TestCase):
             # The allocator's counts now exist for the Sync detector builder.
             self.assertEqual(native.peek(ot, "X", 0x7f50), [128])
             self.assertEqual(native.peek(ot, "X", 0x351c), [sum(1 for b in bits if b)])
-            # The allocation task also runs the detector table builder
-            # (P:7891): five tones, threshold 5, and the two polarity
-            # patterns are staged at X:406d but not yet committed to X:4060.
-            self.assertEqual(native.peek(ot, "X", 0x406d, 8),
-                             [5, 5, 0xfffeaa, 0x155, 0x155, 0xfffeaa, 0x155, 0xfffeaa])
-            self.assertEqual(native.peek(ot, "X", 0x4060), [0])
-            # The firmware schedules its own Sync slots in X:a bit 1; nothing
-            # yet latches X:a into the Y:a word its interrupt handlers read.
-            self.assertEqual(native.peek(ot, "Y", 0xa), [0])
-            self.assertNotEqual(native.peek(ot, "X", 0xa), [0])
+            # The allocation task also runs the Sync detector table builder
+            # (P:7891). The runner then sets the quadrant scrambler flag that
+            # the replay skipped, rebuilds the patterns and commits them as
+            # the SHOWTIME entry does: five tones, threshold 5, the expected
+            # bit pairs for all-ones and all-zeros Sync frames, and the tone
+            # positions (upstream tones 886, 888-891).
+            self.assertEqual(native.peek(ot, "X", 0x4060, 13),
+                             [5, 5, 0x4c, 0xffffb3, 0x4c, 0xffffb3, 0x373, 0xfffc8c,
+                              0x10, 0x12, 0x13, 0x14, 0x15])
+            # The commit fetched each tone's hardware index from the line
+            # engine's tone map (identity, as boot line init writes it).
+            self.assertEqual(native.peek(ot, "X", 0x4090, 5), [16, 18, 19, 20, 21])
+
+    def test_award_ot_detects_upstream_sync_symbols(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        histories = native.discover(central, remote, showtime=True, clock_symbols=32,
+                                    ptm_only=True, guest_loading=True)
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        us = range(870, 998)
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            native.enable_olr(ot)
+            native.publish_feq(ot, up, us)
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            # Sync symbols go out at each transmitter's own slot. The OT's
+            # line memory receives the upstream Sync symbol's FFT output.
+            paths = (native.payload(down, ot[0], range(33, 161), None, *ports, slots=ot),
+                     native.payload(up, rt[0], us, None, *reversed(ports), slots=rt, fft=ot))
+            detections = []
+            for n in range(1, 520):
+                next(clock)
+                for path in paths:
+                    next(path)
+                if n in (255, 256, 512, 513):
+                    detections.append((n, native.peek(ot, "Y", 0xa)[0] & 2,
+                                       native.peek(ot, "X", 0x407a, 2),
+                                       native.peek(ot, "X", 0x14)[0] & 0xf0000))
+            # The OT latches its Sync slot (X:a bit 1) into Y:a, its line
+            # service arms the detector (X:17 bit 4), and on the next symbol
+            # P:3675 equalizes the five tones: all five match the all-ones
+            # pattern (X:407b), Sync is present (X:14 bit 16), the polarity
+            # is ones (bit 17) and equals the expected one (bit 18): no
+            # Syncflag (bit 19) and no polarity error count (X:4095).
+            self.assertEqual(detections, [(255, 2, [0, 0], 0x40000), (256, 0, [0, 5], 0x70000),
+                                          (512, 2, [0, 5], 0x70000), (513, 0, [0, 5], 0x70000)])
+            self.assertEqual(native.peek(ot, "X", 0x4095), [0])
 
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()
@@ -300,9 +343,10 @@ class NativeSelection(unittest.TestCase):
             for port in ports:
                 port.ethernet.enabled = True
             clock = native.symbol_clock((ot, rt), profile, ports)
-            swap = native.FirmwareTxSwap(rt, request, profile)
-            paths = (native.payload(down, ot[0], range(33, 161), None, *ports),
-                     native.payload(up, rt[0], range(870, 998), None, *reversed(ports), swap=swap))
+            swap = native.FirmwareTxSwap(rt, request, profile, slot_driven=True)
+            paths = (native.payload(down, ot[0], range(33, 161), None, *ports, slots=ot),
+                     native.payload(up, rt[0], range(870, 998), None, *reversed(ports), swap=swap,
+                                    slots=rt))
             before, across, after = [native.ethernet_frame(1518, 1, seq) for seq in range(3)]
             request_wire = bytearray()
             for n in range(1, 1300):
@@ -325,9 +369,14 @@ class NativeSelection(unittest.TestCase):
             self.assertIn(eoc_frame(request, priority="high"), request_wire)
             rt[1].sendall(b"EOC\n")
             self.assertEqual(rt[2]().split()[-1], (b"\0\0" + request).hex())
-            # The opt-in DMA clock also retires an outstanding RT training
-            # callback. It delays the fixture's first upstream Sync to tick 1009.
-            self.assertEqual(swap.syncflag, 1009)
+            # Slot-driven line: Sync goes out at the RT firmware's own slot
+            # (X:a bit 1, every 257 symbols from tick 254) with the polarity of
+            # its latest Sync command. The RT commands the flip at 1009 and
+            # writes its bank select at 1019, each 16 symbols before the
+            # line event; the line engine applies the bank at the switch point.
+            self.assertEqual(swap.commands, [(1009, 0)])
+            self.assertEqual(swap.syncflag, 1025)
+            self.assertEqual(swap.bank_write, 1019)
             self.assertEqual(swap.tx_switch, swap.syncflag + 1 + olr.SWITCH_SYMBOL)
             self.assertEqual(swap.rx_switch, swap.tx_switch)
             self.assertEqual(swap._tx_table, swap._rx_table)

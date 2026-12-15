@@ -513,6 +513,44 @@ def line_words(endpoint, address, count=1):
     return [int(word, 16) for word in words]
 
 
+FFT_BASE = 0x100000          # Receive FFT output, two words per tone position.
+FEQ_BANKS = 0x101700, 0x106a00  # FEQ coefficients, banked by Y:a bit 7.
+
+
+def set_line(endpoint, address, words):
+    """Store words in the line memory the guest reads through Y:ffffcd/cc."""
+    _, host, receive = endpoint
+    host.sendall(("LINESET %x %s\n" % (address, " ".join("%x" % w for w in words))).encode())
+    if receive().split() != ["LINESET"]:
+        raise RuntimeError("runner did not answer LINESET")
+
+
+def fraction(x):
+    """A 24-bit signed fraction, saturated."""
+    return round(max(-1.0, min(x, 1 - 2**-23)) * 2**23) & 0xffffff
+
+
+def complex_words(values):
+    return [w for z in values for w in (fraction(z.real), fraction(z.imag))]
+
+
+def publish_feq(endpoint, line, tones):
+    """The receiver's frequency-domain equalizer: one phase-correcting
+    coefficient conj(H)/|H|/2 per tone position, in both FEQ banks. The
+    hardware index is the identity tone map's (position)."""
+    words = complex_words(
+        (line.scale * line.gain[k]).conjugate() / abs(line.scale * line.gain[k]) / 2
+        for k in tones)
+    for bank in FEQ_BANKS:
+        set_line(endpoint, bank, words)
+
+
+def publish_fft(endpoint, bins, tones):
+    """The receive FFT output of one symbol, normalized to a peak of 1/2."""
+    peak = max(abs(bins[k]) for k in tones) or 1.0
+    set_line(endpoint, FFT_BASE, complex_words(bins[k] / peak / 2 for k in tones))
+
+
 def enable_olr(endpoint):
     _, host, receive = endpoint
     host.sendall(b"OLR\n")
@@ -535,7 +573,7 @@ def publish_olr_plan(endpoint, changes):
 class FirmwareTxSwap:
     """One bit-only Type 1 request, with separate firmware TX and model RX state."""
 
-    def __init__(self, endpoint, request, profile):
+    def __init__(self, endpoint, request, profile, *, slot_driven=False):
         message = olr.parse(request)
         if message is None or message[0] != "request1" or message[2] != olr.LAST_SEGMENT:
             raise ValueError("expected an unsegmented Type 1 request")
@@ -544,6 +582,13 @@ class FirmwareTxSwap:
         enable_olr(endpoint)
         # G.993.2 initializes SHOWTIME Sync frames to the all-ones polarity.
         self.frame = 3
+        self.polarity = 3  # Latest commanded Sync polarity (transmitter side).
+        self.commands = []  # (index, polarity) of explicit Sync commands.
+        # Slot-driven line engine: Sync goes out at the firmware's slot, and a
+        # bank select written by the firmware takes effect on the line at the
+        # G.993.2 switch point after the flagged Sync.
+        self.slot_driven = slot_driven
+        self.bank_write = None
         self.bank = self.syncflag = self.tx_switch = self.rx_switch = None
         self._tx_words = self._tx_table = self._rx_table = None
 
@@ -558,7 +603,11 @@ class FirmwareTxSwap:
         if bank == self.bank:
             table = initial  # The initial bank is represented by the negotiated PMD.
         else:
-            if self.tx_switch is None:
+            if self.bank_write is None:
+                self.bank_write = index
+            pending = self.slot_driven and (self.syncflag is None or
+                                            index <= self.syncflag + olr.SWITCH_SYMBOL)
+            if not pending and self.tx_switch is None:
                 self.tx_switch = index
             # The guest PHY table stores the bit count in the high nibble and
             # the physical tone number in the next twelve bits. The separate
@@ -573,12 +622,19 @@ class FirmwareTxSwap:
                 gains = [(bits, initial[k-1].gain) for bits, k in pairs]
                 self._tx_table = v.table_from(v.msg.OPmd(bits_gains=gains), tones, self.profile)
                 self._tx_words = words
-            table = self._tx_table
+            table = initial if pending else self._tx_table
         command = int(command, 16)
         frame = (command >> 4) & 0xff if (command & 0xf) in (0xe, 0xf) else None
         if frame not in (None, 0, 3):
             raise RuntimeError("unexpected guest Sync symbol command")
+        if frame is not None:
+            self.polarity = frame
+            self.commands.append((index, frame))
         return table, frame
+
+    def slot_frame(self, slot):
+        """Slot-driven Sync: polarity of the latest command at the transmitter's slot."""
+        return self.polarity if slot else None
 
     def observe_sync(self, line, index, table, tones, frame):
         p = line.profile
@@ -612,8 +668,24 @@ class FirmwareTxSwap:
         return self._rx_table
 
 
-def payload(line, output, tones, choice, source, destination, *, swap=None):
-    """Drive the sample model from the transmitting DSP's decoded peer RAM."""
+def sync_slot(endpoint):
+    """Whether the firmware marked this symbol as its Sync slot (X:a bit 1).
+
+    The line engine is modelled as inserting Sync at the transmitter's own
+    slot; the polarity comes from its latest Sync command.
+    """
+    return bool(peek(endpoint, "X", 0xa)[0] & 2)
+
+
+def payload(line, output, tones, choice, source, destination, *, swap=None, slots=None,
+            fft=None):
+    """Drive the sample model from the transmitting DSP's decoded peer RAM.
+
+    With slots (the transmitting endpoint) Sync symbols follow its X:a slot
+    flag; otherwise they fall after every 256 data symbols of the bench.
+    With fft (the receiving endpoint) each Sync symbol's received FFT output
+    is stored in its line memory for the firmware's Sync detector.
+    """
     b0, b1, t, g, f, m, length, rs, block, depth = (int(x, 16) for x in field(output, "PATH"))
     nfec = m * (-(-g // t) + b0 + b1) + rs
     path = v.vdsl2_pmstc.Path((b0, b1), rs, m, t, g, f, length, depth, nfec // block)
@@ -646,19 +718,27 @@ def payload(line, output, tones, choice, source, destination, *, swap=None):
         framer.overhead.messages.extend(source.wire)
         index += 1
         if swap is None:
-            frame = 3 if index % (v.SUPERFRAME+1) == 0 else None
+            if slots is not None:
+                frame = 3 if sync_slot(slots) else None
+            else:
+                frame = 3 if index % (v.SUPERFRAME+1) == 0 else None
         else:
             new_tx, frame = swap.tx(index, tones, table)
+            if slots is not None:
+                frame = swap.slot_frame(sync_slot(slots))
             new_rx = swap.rx(index, tones, table)
             if new_tx != tx_table:
                 tx_table, encode = new_tx, transmitter(new_tx)
             if new_rx != rx_table:
                 rx_table, decode = new_rx, receiver(new_rx)
         if frame is not None:
+            start = line.end
             if swap is None:
                 line.symbol(v.sync_points(tx_table, tones, p.size//2, frame))
             else:
                 swap.observe_sync(line, index, tx_table, tones, frame)
+            if fft is not None:
+                publish_fft(fft, dmt.spectrum(line.window(start + p.prefix, p.size)), tones)
             line.discard(line.end)
         else:
             value = framer.symbol()

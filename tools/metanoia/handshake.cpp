@@ -158,18 +158,20 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
                        unsigned transmitTones=0, bool awardOt=false) {
     auto& mem = cpu.memory();
     constexpr unsigned idle = 0x0a; // JMP to self in all three vector tables
-    constexpr unsigned tx = 0x36, rx = 0x18, dma = 0x1a, esai = 0x78;
+    constexpr unsigned tx = 0x36, rx = 0x18, dma = 0x1a, esai = 0x78, lineVector = 0x2c;
     cpu.setPC(idle);
     cpu.regs().sr.var &= ~0x300; // unmask interrupts
     cpu.setInterruptLevel(tx,2);
     cpu.setInterruptLevel(rx,2);
     cpu.setInterruptLevel(dma,2);
     cpu.setInterruptLevel(esai,2);
+    cpu.setInterruptLevel(lineVector,2);
     // Channel zero is the only active slot in the external DMA scheduler.
     mem.set(MemArea_Y,0x3ee0,mem.get(MemArea_Y,0x3ee0)|0x10);
     if (status) cpu.setInterruptLevel(0x28,2);
     unsigned long long now = 0, deadline;
     bool olrClock = false;
+    const bool lineTimerVector = awardOt && mem.get(MemArea_P,lineVector)==0x0bf080;
     auto interrupt = [&](unsigned vector, unsigned dispatch) {
         const auto resume=cpu.getPC().toWord();
         const auto sp=cpu.regs().sp.var, frame=cpu.regs().r[7].var;
@@ -271,6 +273,24 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             fflush(stdout);
             continue;
         }
+        if (strncmp(line,"LINESET ",8)==0) {
+            // The line engine's receive path: LINESET <hex addr> <hex words...>
+            // stores words (FFT output, FEQ coefficients) behind Y:ffffcd/cc.
+            char* cursor=line+8;
+            unsigned addr=0;
+            int used=0;
+            if (sscanf(cursor,"%x%n",&addr,&used)!=1) return 77;
+            cursor+=used;
+            unsigned value=0, count=0;
+            while (sscanf(cursor,"%x%n",&value,&used)==1) {
+                lineMemory.words[(addr+count++)&0xffffff]=value&0xffffff;
+                cursor+=used;
+            }
+            if (!count) return 77;
+            puts("LINESET");
+            fflush(stdout);
+            continue;
+        }
 #endif
         if (strcmp(line,"EOC\n")==0 || strcmp(line,"TXMAP\n")==0) {
             if (line[0]=='E') link.reportEoc();
@@ -306,6 +326,9 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         if (deadline!=now+250) return 56;
         // The TX latch was drained by the line. Queue RX channel zero.
         mem.set(MemArea_Y,0x18,mem.get(MemArea_Y,0x18)&0x7fffff);
+        // The line engine latches the DSP's symbol control word X:a into
+        // Y:a at the symbol boundary; handlers act on Y:a and clear both.
+        if (olrClock) mem.set(MemArea_Y,0xa,mem.get(MemArea_X,0xa));
         if (timerDispatch && !interrupt(0x28,timerDispatch)) return 70;
         if (!interrupt(tx,txTick)) return 57;
 #ifdef META_PTM_RTL
@@ -330,10 +353,22 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             unsigned callback=mem.get(MemArea_Y,0x17);
             if (callback && (!interrupt(dma,callback) || mem.get(MemArea_Y,0x17))) return 73;
             if (!link.runOlrWork(cpu,idle)) return 74;
+            // Timer 2 compare (vector 2C): the per-symbol line-control
+            // service. It runs the Sync detector, the receive switch
+            // countdown, and copies Y:a bit 1 into X:17 bit 4.
+            // Only once the Sync detector tables are committed: with
+            // X:4060 zero the detector would accept any symbol as Sync.
+            const bool lineTimer = lineTimerVector && mem.get(MemArea_X,0x4060);
+            if (lineTimer && !interrupt(lineVector,mem.get(MemArea_P,lineVector+1)+1)) {
+                std::fprintf(stderr,"line timer service: pc=%x\n",cpu.getPC().toWord());
+                return 78;
+            }
         }
         // OLR updates the training flags; the persistent SHOWTIME mode
         // and both line-lock checks must still hold.
-        const auto showtimeFlags=link.handledOlr() ? 0x40000 : 0x44000;
+        // X:14 bit 18 is the received Sync polarity once the detector runs.
+        const auto showtimeFlags=lineTimerVector && mem.get(MemArea_X,0x4060) ? 0x4000 :
+            link.handledOlr() ? 0x40000 : 0x44000;
         if ((mem.get(MemArea_X,0x6c6c)&10)!=10 ||
             (mem.get(MemArea_X,0x6c35)&0x300)!=0x300 ||
             (mem.get(MemArea_X,0x14)&showtimeFlags)!=showtimeFlags ||
@@ -703,11 +738,59 @@ int main(int argc, char** argv) {
                     puts("");
                     return true;
                 };
+                // Commit the Sync detector tables the allocation staged at
+                // X:406d, as the SHOWTIME entry does (P:755c-755e).
+                auto commitDetector = [&]() {
+                    // Boot line init (P:3246-3251) uploads an identity tone map
+                    // (i<<8) to 0x120000 and Y:100 to 0x120c00. The runner
+                    // enters after boot, so both banks get the identity map.
+                    for (TWord k=0;k<0xc00;++k) {
+                        lineMemory.words[0x120000+k]=k<<8;
+                        lineMemory.words[0x120c00+k]=k<<8;
+                    }
+                    // P:7964 waits at P:797a for the line service to run job
+                    // P:349c (X:17 bit 11); call the job in its place.
+                    constexpr unsigned scratch = 0x1ff00, spin = 0x797a;
+                    if (program.count(scratch) || mem.get(MemArea_P,spin)!=0x0c97ab ||
+                        mem.get(MemArea_P,spin+1)!=0) return false;
+                    const TWord saved[] = {0x0c97ab,0};
+                    // The replay skips the state step P:3ffb that sets X:10
+                    // bit 2, the quadrant scrambler, used by Sync symbols in
+                    // reset mode (G.993.2 10.5.1). Set it after allocation,
+                    // whose framing branch (P:23da) the host's L stands in
+                    // for, and rebuild the Sync patterns (P:7891) with it.
+                    mem.set(MemArea_X,0x10,mem.get(MemArea_X,0x10)|4);
+                    const TWord code[] = {0x0bf080,0x7891,0x0bf080,0x7964,0x0bf080,0x7993};
+                    mem.set(MemArea_P,spin,0x0bf080);
+                    mem.set(MemArea_P,spin+1,0x349c);
+                    for (unsigned k=0;k<6;++k) {
+                        mem.set(MemArea_P,scratch+k,code[k]);
+                        program.insert(scratch+k);
+                    }
+                    program.insert(scratch+6);
+                    // P:349c reads the map with dual X/Y moves, which reach
+                    // the line port through the memory bus (as in OLR mode).
+                    const auto busConfig=cpu.getJit().getConfig();
+                    auto wide=busConfig;
+                    wide.externalBusEnd=0xfffffe;
+                    cpu.getJit().setConfig(wide);
+                    const bool done = runTo(scratch,scratch+6);
+                    cpu.getJit().setConfig(busConfig);
+                    for (unsigned k=0;k<7;++k) program.erase(scratch+k);
+                    mem.set(MemArea_P,spin,saved[0]);
+                    mem.set(MemArea_P,spin+1,saved[1]);
+                    if (!done || !mem.get(MemArea_X,0x4060))
+                        fprintf(stderr,"detector commit: done=%d X:4060=%x X:406d=%x X:17=%x\n",done,
+                                mem.get(MemArea_X,0x4060),mem.get(MemArea_X,0x406d),mem.get(MemArea_X,0x17));
+                    return done && mem.get(MemArea_X,0x4060) &&
+                        mem.get(MemArea_X,0x4060)==mem.get(MemArea_X,0x406d) &&
+                        !(mem.get(MemArea_X,0x17)&0x800);
+                };
                 const bool guestLoading = !remote && !xenos && mem.get(MemArea_X,0x7f50);
                 size_t next = 1;
                 for (unsigned i=0; i<sizeof(award)/sizeof(Job); ++i) {
                     const auto& job = jobs[i];
-                    if (guestLoading && i==5 && !allocate()) return 53;
+                    if (guestLoading && i==5 && (!allocate() || !commitDetector())) return 53;
                     if ((remote && i==2) || (!remote && i==3)) {
                         if (inputs.size()==next) return 0;
                         if (int error=receive(inputs[next++])) return error;
