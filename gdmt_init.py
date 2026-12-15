@@ -1430,6 +1430,7 @@ class Remote(Endpoint):
         self.first_reverb = None
         self.c_messages1_decoder = None
         self.c_adaptive_decoder = None
+        self.c_final_decoder = None
         self.medley_readout = None
         self.rate_selector = None
         self.down_capacity = None
@@ -1743,25 +1744,41 @@ class Remote(Endpoint):
         if (yield from self.watch_segue(eq, "C-SEGUE-RA")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(9)), self.c_msg_bins)
+        if self.c_final_decoder is not None:
+            try:
+                msg2, table = self.c_final_decoder(
+                    eq, (yield from self.read_symbols(73)), self.c_msg_bins, self.down_option)
+            except MessageError as exc:
+                self.reset(str(exc))
+                return
+            if msg2["option"] is None:
+                self.fail = "C-RATES2 reports that all options fail"
+                return
+            self.c_msg2 = msg2
+        else:
+            bits = self.bytes_8(eq, (yield from self.read_symbols(9)), self.c_msg_bins)
+            try:
+                msg2 = C_MSG2.decode(check_crc(bits[:48], "C-CRC3"), "C-MSG2")
+                msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "C-CRC4")),
+                                               combined=True)
+            except MessageError as exc:
+                self.reset(str(exc))
+                return
+            if msg2["option"] is None:
+                self.fail = "C-RATES2 reports that all options fail"
+                self.log(self.rx_pos, "received C-RATES2: all options fail")
+                return
+            if msg2["option"][0] != self.down_option:
+                self.reset("C-RATES2 changed the downstream option")
+                return
+            self.c_msg2 = msg2
+            bits = self.bytes_8(eq, (yield from self.read_symbols(128 if self.isdn else 64)), self.c_msg_bins)
+            try:
+                table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")), annex=self.annex)
+            except (MessageError, ValueError) as exc:
+                self.reset(str(exc))
+                return
         try:
-            msg2 = C_MSG2.decode(check_crc(bits[:48], "C-CRC3"), "C-MSG2")
-            msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "C-CRC4")),
-                                           combined=True)
-        except MessageError as exc:
-            self.reset(str(exc))
-            return
-        if msg2["option"] is None:
-            self.fail = "C-RATES2 reports that all options fail"
-            self.log(self.rx_pos, "received C-RATES2: all options fail")
-            return
-        if msg2["option"][0] != self.down_option:
-            self.reset("C-RATES2 changed the downstream option")
-            return
-        self.c_msg2 = msg2
-        bits = self.bytes_8(eq, (yield from self.read_symbols(128 if self.isdn else 64)), self.c_msg_bins)
-        try:
-            table = bitloading.decode("c", bits_to_bytes(check_crc(bits, "C-CRC5")), annex=self.annex)
             up = self.c_rates_ra[msg2["option"][1] - 1].bits("up", self.mode)
             if table_data_bits(table, self.coded) != up:
                 raise MessageError("C-B&G does not carry the selected upstream rate")
@@ -1894,7 +1911,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
                remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None,
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
-               remote_down_capacity=None, remote_down_allocate=None):
+               remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -1950,6 +1967,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r.first_reverb = remote_first_reverb
     r.c_messages1_decoder = remote_c_messages1
     r.c_adaptive_decoder = remote_c_adaptive
+    r.c_final_decoder = remote_c_final
     r.medley_readout = remote_medley_readout
     r.rate_selector = remote_rate_selector
     r.down_capacity = remote_down_capacity

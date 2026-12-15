@@ -421,9 +421,34 @@ passed 256 byte-exact AAL5 payload bytes in each direction at 6144/256,
 4096/256, and 2048/256 kbps. A noisier line produced a 308-bit gross budget
 and was rejected rather than entering Showtime.
 
-The bench still handles message framing (including R-B&G and its CRC),
-C-B&G parsing, timers, and the data pump. The waveform exchange and packet
-checks are simulated, not a commercial DSLAM or copper sync. This remains
-a staged harness, not autonomous firmware training from cold boot. The
-next target is the firmware's final training message machinery, including
-the native C-MSG2/C-RATES2/C-B&G receiver (`0x2a3d8`).
+### Final DSLAM messages and the Nokia’s R-B&G reply
+
+```sh
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-final
+```
+
+`--native-final` feeds 73 sampled C-MSG2, C-RATES2 and C-B&G symbols to
+the original receiver (`0x2a3d8`). The bench demaps both carrier banks,
+preserving their independent hard decisions. The firmware checks all
+three CRCs, tries the backup bank per block, verifies the DSLAM did not
+change the downstream choice, and loads the upstream bit/gain rows.
+The bench consumes those native rows on carriers 7–29; other entries come
+from the CRC-validated wire payload. Corrupting any of the three blocks on
+both banks in the waveform prevents Showtime.
+
+The same run captures the firmware's R-B&G builder (`0x2dc80`) before the
+scheduler sends its 512 symbols. Its data-tone bits and gains match the
+working bench output and its CRC validates. The current checkpoint still
+has a pilot-gain discrepancy, so the native buffer is not transmitted.
+In a 6144/256 kbps run it emitted pilot gain 483, while the data-tone
+gains imply 529 by the RMS definition in
+[G.992.1 Annex A.1.2.3.4](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.1-199907-I%21%21PDF-E&lang=e&type=items#page=141).
+A write trace shows the idle-tone gain routine at `0x9abc` writes
+−0.5 dB to the pilot row at `0x9b4a`; the builder simply packs the result.
+Check how the real startup configures the pilot before substituting this
+buffer for the bench's outbound reply.
+
+The bench still sends R-B&G, schedules timers, and carries the data. The
+waveform exchange is simulated, not a commercial DSLAM or copper sync.
+This remains a staged harness, not autonomous firmware training from
+cold boot.

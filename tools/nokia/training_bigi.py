@@ -44,7 +44,7 @@ class BigiProbe:
     SACHEM data pump.
     """
 
-    def __init__(self, messages, margin=None):
+    def __init__(self, messages, margin=None, *, capture_rbg=False):
         from unicorn import UC_HOOK_CODE
         if not messages.checks or not messages.checks[-1].accepted:
             raise ValueError("need accepted native C-MESSAGES1 parameters")
@@ -76,6 +76,8 @@ class BigiProbe:
         if not 0 <= margin <= 31:
             raise ValueError("invalid G.dmt target margin")
         n.cpu.mem_write(self.channel + 0x5A, bytes([margin]))
+        self.capture_rbg = capture_rbg
+        self.reply = None
         self._used = False
         self.supported = None
         self.stopped = False
@@ -214,7 +216,11 @@ class BigiProbe:
                         q9 = round(UNITY * 10 ** (gain / 320))
                         result[tone - 1] = Entry(bits, q9)
                 result[pilot - 1] = Entry(0, round(sum(e.gain for e in result if e.bits) / loaded))
-                return tuple(result)
+                result = tuple(result)
+                if self.capture_rbg:
+                    from .training_reply import capture_reply
+                    self.reply = capture_reply(self, result, pilot)
+                return result
             target = needed
         raise RuntimeError("native Bigi did not fit the selected downstream bit count")
 
@@ -222,15 +228,16 @@ class BigiProbe:
 class NativeCapacity:
     """Validate the native gross budget before the external framing step."""
 
-    def __init__(self, messages):
+    def __init__(self, messages, *, capture_rbg=False):
         self.messages = messages
+        self.capture_rbg = capture_rbg
         self.results = {}
         self.probes = {}
 
     def __call__(self, snr, margin, coded):
         from bitloading import trellis_overhead
         if margin not in self.results:
-            self.probes[margin] = BigiProbe(self.messages, margin)
+            self.probes[margin] = BigiProbe(self.messages, margin, capture_rbg=self.capture_rbg)
             self.results[margin] = self.probes[margin].probe(snr)
         result = self.results[margin]
         bits = result.supported_bits

@@ -286,3 +286,66 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertEqual(cpe_table[PILOT_BIN - 1].gain, round(sum(loaded) / len(loaded)))
         self.assertEqual(result.downstream["aal5_packets"], (down,))
         self.assertEqual(result.upstream["aal5_packets"], (up,))
+
+    def test_final_firmware_checks_each_crc_and_uses_backup_bank(self):
+        from bitloading import Entry, encode
+        from gdmt_messages import (C_MSG2, MessageError, bits_of, bits_to_bytes,
+                                   bytes_to_bits, select_pattern, with_crc)
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_final import NativeFinalMessages
+        from tools.nokia.training_medley import NativeMedley
+        from tools.nokia.training_messages import NativeMessages1
+
+        parser = NativeFinalMessages(NativeMessages1(NativeHandshake(self.image)))
+        table = tuple(Entry(2, g) for g in (0,)*6 + (256, 512, 1024) + (512,)*22)
+        table = tuple(e if e.gain else Entry() for e in table)
+        header = C_MSG2.encode(attenuation=5, margin=6, bmax=130)
+        bits = (with_crc(header) + with_crc(bits_of(select_pattern(1, 1), 8))
+                + with_crc(bytes_to_bits(encode("c", table))))
+        payload = bits_to_bytes(bits)
+        pair = NativeMedley._pair_swap
+        full = [pair(b) * 0x101 for b in payload]
+        msg, tone_table = parser.decode(full, 1)
+        self.assertEqual(msg, dict(option=(1, 1), attenuation=5, margin=6, bmax=130))
+        self.assertEqual(tone_table, table)
+        self.assertEqual(parser.checks[-1].native_tones, (7, 29))
+        for index, block in ((0, "C-MSG2"), (6, "C-RATES2"), (15, "C-B&G")):
+            corrupt = full.copy()
+            corrupt[index] ^= 1
+            self.assertEqual(parser.decode(corrupt, 1), (msg, table))
+            self.assertEqual(parser.checks[-1].backup_blocks, (block,))
+            corrupt[index] ^= 0x100
+            with self.assertRaisesRegex(MessageError, "CRC error"):
+                parser.decode(corrupt, 1)
+        with self.assertRaisesRegex(MessageError, "Nokia rejected"):
+            parser.decode(full, 2)
+
+    def test_native_final_receive_blocks_bad_waveforms_and_exchanges_exact_packets(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+        for failure in (None, "C-MSG2", "C-RATES2", "C-B&G"):
+            profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,),
+                              faults=frozenset({failure}) if failure else frozenset())
+            result, pilot = run(self.image, monitor=True, native_reverb=True, native_final=True,
+                                profile=profile)
+            seen = pilot.final_messages.checks[-1]
+            if failure:
+                self.assertFalse(result.showtime)
+                self.assertEqual(seen.outcome, ("CRC error for C_BIGI" if failure == "C-B&G"
+                                                else "CRC error for C_MESSAGES2"))
+                self.assertIsNone(seen.payload)
+            else:
+                self.assertTrue(result.link_up, result.trace[-20:])
+                self.assertEqual(seen.outcome, "accepted")
+                self.assertEqual(seen.native_tones, (7, 29))
+                self.assertEqual(result.downstream["aal5_packets"], (down,))
+                self.assertEqual(result.upstream["aal5_packets"], (up,))
+                self.assertEqual(result.up_table[0], result.up_table[1])
+                reply = pilot.bigi.probes[6].reply
+                self.assertIsNotNone(reply)
+                self.assertEqual(len(reply.wire), 512)
+                self.assertTrue(reply.data_tones_match)
+                self.assertEqual(reply.pilot_gain, 483)
+                self.assertGreater(reply.rms_gain, reply.pilot_gain)
