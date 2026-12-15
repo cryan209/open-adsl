@@ -429,24 +429,31 @@ def loading(endpoint, line, snr, tones, direction, pilots=()):
     return choice, fields, gains + order
 
 
-def estimate(endpoint, snr, tones):
-    """Emulate the Award OT channel estimator's result RAM for the guest allocator.
+# Band-plan blocks by direction, the same on both Award endpoints:
+# (start, tone count, totals) for upstream and downstream.
+BAND_PLAN = {"up": (0x7f42, 0x7f4c, 0x7f50), "down": (0x7f52, 0x7f5a, 0x7f5e)}
 
-    P:25fd reads one SNR word per receive tone from Y:100 and compares it with
-    the bit thresholds at X:3ce6, which rise by 0x10000 per bit (3.01 dB) at
-    high bit counts. So the word is taken to be log2 of the power ratio with
-    16 fractional bits. Also supply the upstream receive band plan at X:7f42
-    that sizes the allocator's loops.
+
+def estimate(endpoint, snr, tones, direction="up"):
+    """Emulate an Award channel estimator's result RAM for the guest allocator.
+
+    The allocator (OT P:25fd, RT P:2595) reads one SNR word per receive tone
+    from Y:100 and compares it with the bit thresholds at X:3ce6, which rise
+    by 0x10000 per bit (3.01 dB) at high bit counts. So the word is taken to
+    be log2 of the power ratio with 16 fractional bits. Also supply the
+    receive band plan that sizes the allocator's loops.
     """
-    write(endpoint, 0x7f42, tones[0], tones[-1])
-    write(endpoint, 0x7f4c, len(tones))
-    write(endpoint, 0x7f50, len(tones), 1)
+    start, count, totals = BAND_PLAN[direction]
+    write(endpoint, start, tones[0], tones[-1])
+    write(endpoint, count, len(tones))
+    write(endpoint, totals, len(tones), 1)
     words = [min(0x7fffff, max(0, round(snr[k] / (10 * math.log10(2)) * 65536))) for k in tones]
     endpoint.image += ''.join(f'{0x800100+i:x} {w:x}\n' for i, w in enumerate(words))
 
 
 def guest_loading(output, line, tones):
-    """The framing, bit table, gains and order the Award OT allocator chose.
+    """The framing, bit table, gains and order an Award allocator chose (the
+    OT's P:25fd upstream, the RT's P:2595 downstream).
 
     With the quadrant scrambler flag set the allocator runs its own framing
     search (P:23da, P:2285) and then spreads that L over the tones.
@@ -566,6 +573,12 @@ def publish_fft(endpoint, bins, tones):
     set_line(endpoint, FFT_BASE, complex_words(bins[k] * gain for k in tones))
 
 
+def meter_count(endpoint):
+    """Where the loss monitor's thresholds routine (OT P:799c, RT P:7ec2)
+    stores the power meter's tone count: the RT's words sit three below."""
+    return 0x3b25 if callbacks(endpoint[0]) == STATE_HANDLERS["8d11"] else 0x3b28
+
+
 def publish_power(endpoint, bins, tones, count):
     """The line engine's per-symbol received power meter, read by the OT's
     loss-of-signal monitor (P:3989). P:799c sizes it to count = X:3b28
@@ -597,7 +610,8 @@ def enable_olr(endpoint):
 
 
 def publish_olr_plan(endpoint, changes):
-    """Supply two candidate rows to the Award OT guest, not an EOC message."""
+    """Supply two candidate rows to an Award guest's planner hand-off (OT or
+    RT), not an EOC message: the guest serializes and frames the request."""
     rows = sorted(changes)
     if len(rows) != 2:
         raise ValueError("the Award planner fixture requires two candidate rows")
@@ -754,7 +768,7 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
                                             order, divide=True)
 
     encode, decode = transmitter(table), receiver(table)
-    meter = peek(fft, "X", 0x3b28)[0] if fft is not None else 0
+    meter = peek(fft, "X", meter_count(fft))[0] if fft is not None else 0
     index = 0
     while True:
         framer.overhead.messages.extend(source.wire)
@@ -801,9 +815,18 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
         yield
 
 
+# SHOWTIME tick and symbol callbacks per image entry (OT 848a/850a, RT 8d11).
+STATE_HANDLERS = {"848a": (0x5658, 0x73ce), "850a": (0x5838, 0x748b), "8d11": (0x5dc7, 0x78ef)}
+
+
+def callbacks(output):
+    """The SHOWTIME tick and symbol callbacks from a clocked runner's STATE."""
+    return tuple(int(x, 16) for x in field(output, "STATE")[5:])
+
+
 def state(output, peer):
     flags, status, mode, phase, timer, tick, symbol = (int(x, 16) for x in field(output, "STATE"))
-    handlers = {"848a": (0x5658, 0x73ce), "850a": (0x5838, 0x748b), "8d11": (0x5dc7, 0x78ef)}
+    handlers = STATE_HANDLERS
     if (flags & 10 != 10 or status & 0x300 != 0x300 or mode & 0x44000 != 0x44000
             or phase != 6 or timer != 0xfd or (tick, symbol) != handlers[peer.command[1]]):
         raise ValueError(f"unexpected DSP state {field(output, 'STATE')}")
@@ -835,14 +858,20 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
     write(r, 0x308a, 2, level << 12 | us[0], level << 12 | us[-1])
     write(r, 0x30ab, 1, us[-1] << 12 | us[0])
     write(r, 0x31a8, 1, pilot)
-    if guest:
-        # The Award OT chooses the upstream framing and spreads its L over
-        # the tones itself from the estimate.
-        estimate(o, us_snr, us)
-        loads = [loading(r, down, ds_snr, ds, "down", (pilot,)), None]
+    # guest_loading: True or "up" lets the Award OT allocate upstream,
+    # "down" the RT downstream, "both" both. Each receiver then chooses its
+    # framing and spreads its L over the tones itself from the estimate.
+    guest = {False: (), True: ("up",), "up": ("up",), "down": ("down",),
+             "both": ("up", "down")}[guest]
+    loads = [None, None]
+    if "down" in guest:
+        estimate(r, ds_snr, ds, "down")
     else:
-        loads = [loading(r, down, ds_snr, ds, "down", (pilot,)),
-                 loading(o, up, us_snr, us, "up")]
+        loads[0] = loading(r, down, ds_snr, ds, "down", (pilot,))
+    if "up" in guest:
+        estimate(o, us_snr, us, "up")
+    else:
+        loads[1] = loading(o, up, us_snr, us, "up")
     signature, reply, request, response = initial
     history = [[reply.hex(), response.hex()], [signature.hex(), request.hex()]]
     peers = (o, r)
@@ -853,8 +882,10 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
 
     def send(side, label, code, index):
         out = run(side)
-        if guest and label == "OPMS":
+        if "up" in guest and label == "OPMS":
             loads[1] = guest_loading(out, up, us)
+        if "down" in guest and label == "RPMS":
+            loads[0] = guest_loading(out, down, ds)
         wire = bytes.fromhex(field(out, label)[1])
         other = 1 - side
         received = transfer(lines[side], wire, code, index=index, tones=(ds, us)[side])

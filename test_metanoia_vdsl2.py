@@ -528,6 +528,87 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(ports[1].ethernet.delivered, frames)
             self.assertEqual(ports[1].ethernet.rejected, 0)
 
+    def test_award_rt_follows_downstream_bit_swap(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        # The RT allocates the downstream bits itself (P:2595) and builds and
+        # commits its Sync detector tables from them.
+        histories = native.discover(central, remote, showtime=True, clock_symbols=256,
+                                    ptm_only=True, guest_loading="down")
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        ds, us = range(33, 161), range(870, 998)
+        # Move one bit from detector tone 47 (15 bits) to tone 34 (11 bits).
+        changes = [(34, 0x80, 12), (47, 0x80, 14)]
+        request = olr.request_type1(changes)
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            table = native.peek(rt, "X", 0x18bc, 128)
+            self.assertEqual([table[k - 33] for k in (34, 47)], [0xb080, 0xf080])
+            self.assertEqual(native.peek(rt, "X", 0x4061, 2), [5, 5])
+            self.assertEqual(native.peek(rt, "X", 0x4069, 5), [14, 15, 16, 17, 18])
+            native.enable_olr(rt)
+            native.publish_olr_plan(rt, changes)
+            native.publish_feq(rt, down, ds)
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            swap = native.FirmwareTxSwap(ot, request, profile, slot_driven=True)
+            paths = (native.payload(down, ot[0], ds, None, *ports, swap=swap, slots=ot, fft=rt),
+                     native.payload(up, rt[0], us, None, *reversed(ports), slots=rt))
+            frames = [native.ethernet_frame(1518, 0, seq) for seq in range(3)]
+            request_wire = bytearray()
+            seen = {}
+            for n in range(1, 800):
+                if n == 1:
+                    ports[0].ethernet.send(frames[0])
+                if swap.syncflag is not None and n == swap.syncflag + 7:
+                    ports[0].ethernet.send(frames[1])
+                if swap.rx_switch is not None and n == swap.rx_switch + 16:
+                    ports[0].ethernet.send(frames[2])
+                next(clock)
+                request_wire.extend(ports[1].wire)
+                for path in paths:
+                    next(path)
+                if n in (512, 513, 521, 522, 770):
+                    seen[n] = (native.peek(rt, "Y", 0xa)[0] & 0x1c0,
+                               native.peek(rt, "X", 0x407b, 2),
+                               native.peek(rt, "X", 0x14)[0] & 0xf8000)
+                if n >= 770 and len(ports[1].ethernet.delivered) == 3:
+                    break
+            # The RT guest serialized and framed the request itself; the OT
+            # accepted it, so its Syncflag below is the only reply.
+            self.assertIn(eoc_frame(request, priority="high"), request_wire)
+            # The OT transmits the Syncflag at its slot 511 and switches at 521.
+            self.assertEqual(swap.commands, [(256, 0), (513, 0), (770, 0)])
+            self.assertEqual((swap.syncflag, swap.tx_switch, swap.rx_switch), (511, 521, 521))
+            # The RT detector sees all five tones flip to the zeros pattern
+            # two ticks later. With its own request pending it flags the
+            # Syncflag (X:14 bit 19) and flips its expected polarity (bit 18)
+            # instead of counting an unexpected flip. Its receive bank
+            # (Y:a bits 6 and 7) toggles at tick 522, line symbol 521. The
+            # next Sync keeps the zeros polarity: no second flag.
+            self.assertEqual(seen, {
+                512: (0x100, [0, 5], 0x70000),
+                513: (0x100, [5, 0], 0x98000),
+                521: (0x100, [5, 0], 0x98000),
+                522: (0xc0, [5, 0], 0x90000),
+                770: (0xc0, [5, 0], 0x10000)})
+            self.assertEqual(native.peek(rt, "X", 0x4096), [0])
+            # The post-switch task P:b09b rebuilt the RT's receive bit table.
+            table = native.peek(rt, "X", 0x18bc, 128)
+            self.assertEqual([table[k - 33] for k in (34, 47)], [0xc080, 0xe080])
+            self.assertEqual(native.peek(rt, "X", 0x2d, 2), [0x694d, 0x694d])
+            # The RT's loss-of-signal monitor ran without a fatal error.
+            self.assertEqual(native.peek(rt, "X", 0x3b2f), [40000])
+            self.assertTrue(native.peek(rt, "X", 0x3cd9)[0] & 0x80)
+            self.assertEqual(native.peek(rt, "X", 0x6d52), [0])
+            self.assertEqual(ports[1].ethernet.delivered, frames)
+            self.assertEqual(ports[1].ethernet.rejected, 0)
+
     def test_two_dsp_discovery(self):
         for image in (AWARD, XENOS):
             with self.subTest(image=image.name):

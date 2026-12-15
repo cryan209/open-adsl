@@ -144,6 +144,13 @@ public:
             if (!pc || pc>=0x20000) break;
             observe(pc);
             cpu.execInterpreter();
+            // Background tasks that read line memory in blocks (OT P:a0f4,
+            // RT P:a7fc) post line-service jobs as X:16 bits and poll each
+            // with "nop; brset #n,x:$16,nop" until the line service clears it.
+            const unsigned word=mem.get(dsp56k::MemArea_P,pc);
+            if ((word&0xffffe0)==0x0c96a0 && cpu.getPC().toWord()==pc-1 &&
+                mem.get(dsp56k::MemArea_P,pc-1)==0 && (x(0x16)>>(word&31)&1))
+                return true;
             // These guest polling loops wait for the symbol interrupt. Leave
             // the interpreter and call stack live at the wait instruction.
             if (cpu.getPC().toWord()==pc)

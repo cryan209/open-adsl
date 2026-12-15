@@ -155,7 +155,7 @@ static bool boardFcs(DSP& cpu, unsigned call, const std::string& hex) {
 template<class Port=Ptm>
 static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& link, Port* ptm, unsigned crcCall=0,
                        unsigned status=0, unsigned timerDispatch=0, unsigned priorityInit=0,
-                       unsigned transmitTones=0, bool awardOt=false) {
+                       unsigned transmitTones=0, bool awardOt=false, unsigned detectorTones=0) {
     auto& mem = cpu.memory();
     constexpr unsigned idle = 0x0a; // JMP to self in all three vector tables
     constexpr unsigned tx = 0x36, rx = 0x18, dma = 0x1a, esai = 0x78, lineVector = 0x2c;
@@ -171,7 +171,11 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
     if (status) cpu.setInterruptLevel(0x28,2);
     unsigned long long now = 0, deadline;
     bool olrClock = false;
-    const bool lineTimerVector = awardOt && mem.get(MemArea_P,lineVector)==0x0bf080;
+    // Award endpoints: the Sync detector's tone count (OT X:4060, RT X:4061)
+    // is nonzero once its tables are committed.
+    const bool lineTimerVector = detectorTones && mem.get(MemArea_P,lineVector)==0x0bf080;
+    auto detectorLive = [&]() { return lineTimerVector && mem.get(MemArea_X,detectorTones); };
+    const bool awardRt = detectorTones==0x4061;
     auto interrupt = [&](unsigned vector, unsigned dispatch) {
         const auto resume=cpu.getPC().toWord();
         const auto sp=cpu.regs().sp.var, frame=cpu.regs().r[7].var;
@@ -224,21 +228,22 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
 #endif
         }
 #ifdef META_PTM_RTL
-        if (!now && olrClock && awardOt && strncmp(line,"OLR PLAN ",9)==0) {
+        if (!now && olrClock && (awardOt || awardRt) && strncmp(line,"OLR PLAN ",9)==0) {
             unsigned k0,g0,b0,k1,g1,b1;
             if (sscanf(line+9,"%u %u %u %u %u %u",&k0,&g0,&b0,&k1,&g1,&b1)!=6 ||
                 k0>=k1 || k1>=4096 || g0>=4096 || g1>=4096 || b0>=16 || b1>=16 ||
                 (mem.get(MemArea_Y,0x20)&4) || (mem.get(MemArea_X,0x31)&4)) return 76;
-            // Emulate the Award OT planner's result hand-off (P:a92c–a953):
-            // X:1100 holds tone/bit-gain pairs, X:4157 selects Type 1, and
-            // Y:20 bit 2 posts the result. The guest builds and frames EOC.
+            // Emulate the Award planner's result hand-off (OT P:a92c–a953,
+            // RT P:acc4–acec): X:1100 holds tone/bit-gain pairs, the row
+            // count (OT X:3a67, RT X:3a64), Type 1 in OT X:4157 / RT X:4166,
+            // and Y:20 bit 2 posts the result. The guest builds and frames EOC.
             mem.set(MemArea_X,0x1100,k0);
             mem.set(MemArea_X,0x1101,g0<<4|b0);
             mem.set(MemArea_X,0x1102,k1);
             mem.set(MemArea_X,0x1103,g1<<4|b1);
-            mem.set(MemArea_X,0x3a67,2);
-            mem.set(MemArea_X,0x4157,4);
-            mem.set(MemArea_X,0x3f69,0);
+            mem.set(MemArea_X,awardRt ? 0x3a64 : 0x3a67,2);
+            mem.set(MemArea_X,awardRt ? 0x4166 : 0x4157,4);
+            mem.set(MemArea_X,awardRt ? 0x3f6a : 0x3f69,0);
             mem.set(MemArea_Y,0x20,mem.get(MemArea_Y,0x20)|4);
             puts("OLR PLAN READY");
             fflush(stdout);
@@ -348,12 +353,12 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             }
         }
 #endif
-        // ESAI (vector 78, OT P:5d78) is the per-symbol receive service:
-        // pilot tracking, the tone map bank countdown X:3a5a and the symbol
-        // handshake Y:3ee9 that the RX service consumes. Once the Sync
-        // detector runs, clock it on the Award OT with the masks reset
-        // (P:6180-618a) seeds; otherwise post the handshake directly.
-        const bool esaiSymbol = olrClock && lineTimerVector && mem.get(MemArea_X,0x4060)
+        // ESAI (vector 78, OT P:5d78, RT P:46b7) is the per-symbol receive
+        // service: pilot tracking, the tone map bank countdown X:3a5a and
+        // the symbol handshake Y:3ee9 that the RX service consumes. Once the
+        // Sync detector runs, clock it on the Award endpoint with the masks
+        // reset (OT P:6180-618a) seeds; otherwise post the handshake directly.
+        const bool esaiSymbol = olrClock && detectorLive()
 #ifdef META_PTM_RTL
             && !link.coefficientTick()
 #endif
@@ -382,13 +387,18 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         if (olrClock) {
             unsigned callback=mem.get(MemArea_Y,0x17);
             if (callback && (!interrupt(dma,callback) || mem.get(MemArea_Y,0x17))) return 73;
-            if (!link.runOlrWork(cpu,idle)) return 74;
+            if (!link.runOlrWork(cpu,idle)) {
+                std::fprintf(stderr,"background task: pc=%x x:2d=%x x:2e=%x x:16=%x sp=%x\n",
+                             cpu.getPC().toWord(),mem.get(MemArea_X,0x2d),mem.get(MemArea_X,0x2e),
+                             mem.get(MemArea_X,0x16),cpu.regs().sp.var);
+                return 74;
+            }
             // Timer 2 compare (vector 2C): the per-symbol line-control
             // service. It runs the Sync detector, the receive switch
             // countdown, and copies Y:a bit 1 into X:17 bit 4.
-            // Only once the Sync detector tables are committed: with
-            // X:4060 zero the detector would accept any symbol as Sync.
-            const bool lineTimer = lineTimerVector && mem.get(MemArea_X,0x4060);
+            // Only once the Sync detector tables are committed: with no
+            // tones the detector would accept any symbol as Sync.
+            const bool lineTimer = detectorLive();
             if (lineTimer && !interrupt(lineVector,mem.get(MemArea_P,lineVector+1)+1)) {
                 std::fprintf(stderr,"line timer service: pc=%x\n",cpu.getPC().toWord());
                 return 78;
@@ -400,7 +410,7 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         // toggles (OT P:68d4); bit 18 is the received Sync polarity once
         // the detector runs.
         const auto showtimeFlags=(link.handledOlr() ? 0 : 0x4000) |
-            (lineTimerVector && mem.get(MemArea_X,0x4060) ? 0 : 0x40000);
+            (detectorLive() ? 0 : 0x40000);
         if ((mem.get(MemArea_X,0x6c6c)&10)!=10 ||
             (mem.get(MemArea_X,0x6c35)&0x300)!=0x300 ||
             (mem.get(MemArea_X,0x14)&showtimeFlags)!=showtimeFlags ||
@@ -745,11 +755,13 @@ int main(int argc, char** argv) {
                     return mem.get(MemArea_Y,0x1907)==index &&
                            mem.get(MemArea_Y,0x1908)==0x11 && mem.get(MemArea_Y,0x1909)==code;
                 };
-                // Award OT receive allocation (P:25fd). The MEDLEY job at
-                // P:53ca posts it once the channel estimate is complete; the
-                // replay skips that job, so service the task before O-PMS when
-                // the bench has supplied the estimator's SNR at Y:100 and the
-                // upstream receive band plan at X:7f42.
+                // Award receive allocation: OT P:25fd (upstream), RT P:2595
+                // (downstream). The MEDLEY job (OT P:53ca, RT P:5b3d) posts it
+                // once the channel estimate is complete; the replay skips that
+                // job, so service the task before the endpoint sends its PMS
+                // when the bench has supplied the estimator's SNR at Y:100 and
+                // the receive band plan (upstream block X:7f42 on the OT,
+                // downstream block X:7f52 on the RT).
                 auto allocate = [&]() {
                     constexpr unsigned scratch = 0x1ff00;
                     if (program.count(scratch) || program.count(scratch+1)) return false;
@@ -760,19 +772,26 @@ int main(int argc, char** argv) {
                     // patterns (P:7891).
                     mem.set(MemArea_X,0x10,mem.get(MemArea_X,0x10)|4);
                     mem.set(MemArea_P,scratch,0x0bf080);
-                    mem.set(MemArea_P,scratch+1,0x25fd);
+                    mem.set(MemArea_P,scratch+1,remote ? 0x2595 : 0x25fd);
                     program.insert(scratch);
                     program.insert(scratch+1);
                     program.insert(scratch+2);
                     const bool done = runTo(scratch,scratch+2);
                     for (unsigned k=0;k<3;++k) program.erase(scratch+k);
                     if (!done) return false;
-                    const unsigned count = mem.get(MemArea_X,0x3287);
-                    if (mem.get(MemArea_X,0x183a)!=0x183c || !count || count>284 ||
-                        mem.get(MemArea_X,0x7f50)!=count) return false;
-                    printf("LOADED %x %x",mem.get(MemArea_X,0x428b),mem.get(MemArea_X,0x428c));
-                    for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,0x183c+k));
-                    for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,0x283d+k));
+                    // The RT keeps its receive table after the upstream one
+                    // (0x183c + X:3287) and its order after the upstream
+                    // order (X:283c = 0x283d + (X:3287+1)/2).
+                    const unsigned count = mem.get(MemArea_X,remote ? 0x3295 : 0x3287);
+                    const unsigned table = remote ? 0x183c+mem.get(MemArea_X,0x3287) : 0x183c;
+                    const unsigned order = remote ? mem.get(MemArea_X,0x283c) : 0x283d;
+                    const unsigned loaded = remote ? 0x430b : 0x428b;
+                    if (mem.get(MemArea_X,0x183a)!=table || !count || count>284 ||
+                        mem.get(MemArea_X,remote ? 0x7f5e : 0x7f50)!=count ||
+                        order!=0x283d+(remote ? (mem.get(MemArea_X,0x3287)+1)/2 : 0)) return false;
+                    printf("LOADED %x %x",mem.get(MemArea_X,loaded),mem.get(MemArea_X,loaded+1));
+                    for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,table+k));
+                    for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,order+k));
                     puts("");
                     // The framing the allocator chose (P:23da/P:2285) in
                     // the record at X:3461: B0 B1 T G F M L R block D.
@@ -794,16 +813,22 @@ int main(int argc, char** argv) {
                         lineMemory.words[0x120000+k]=k<<8;
                         lineMemory.words[0x120c00+k]=k<<8;
                     }
-                    // P:7964 waits at P:797a for the line service to run job
-                    // P:349c (X:17 bit 11); call the job in its place.
-                    constexpr unsigned scratch = 0x1ff00, spin = 0x797a;
+                    // The tone map fetch (OT P:7964, RT P:7e8a) waits (OT
+                    // P:797a, RT P:7ea0) for the line service to run its job
+                    // (OT P:349c, RT P:34f1; X:17 bit 11); call the job there.
+                    // The RT's tables sit one word above the OT's: count
+                    // X:4061 staged at X:406e, thresholds via P:7ec2.
+                    constexpr unsigned scratch = 0x1ff00;
+                    const unsigned spin = remote ? 0x7ea0 : 0x797a;
                     if (program.count(scratch) || mem.get(MemArea_P,spin)!=0x0c97ab ||
                         mem.get(MemArea_P,spin+1)!=0) return false;
                     const TWord saved[] = {0x0c97ab,0};
-                    const TWord code[] = {0x0bf080,0x799c,0x0bf080,0x7964,0x0bf080,0x7993};
+                    const TWord code[] = {0x0bf080,remote ? 0x7ec2u : 0x799cu,
+                                          0x0bf080,remote ? 0x7e8au : 0x7964u,
+                                          0x0bf080,remote ? 0x7eb9u : 0x7993u};
                     constexpr unsigned words = sizeof(code)/sizeof(code[0]);
                     mem.set(MemArea_P,spin,0x0bf080);
-                    mem.set(MemArea_P,spin+1,0x349c);
+                    mem.set(MemArea_P,spin+1,remote ? 0x34f1 : 0x349c);
                     for (unsigned k=0;k<words;++k) {
                         mem.set(MemArea_P,scratch+k,code[k]);
                         program.insert(scratch+k);
@@ -820,15 +845,17 @@ int main(int argc, char** argv) {
                     for (unsigned k=0;k<=words;++k) program.erase(scratch+k);
                     mem.set(MemArea_P,spin,saved[0]);
                     mem.set(MemArea_P,spin+1,saved[1]);
-                    return done && mem.get(MemArea_X,0x3b32) && mem.get(MemArea_X,0x4060) &&
-                        mem.get(MemArea_X,0x4060)==mem.get(MemArea_X,0x406d) &&
+                    const unsigned tones = remote ? 0x4061 : 0x4060;
+                    return done && mem.get(MemArea_X,remote ? 0x3b2f : 0x3b32) &&
+                        mem.get(MemArea_X,tones) &&
+                        mem.get(MemArea_X,tones)==mem.get(MemArea_X,tones+0xd) &&
                         !(mem.get(MemArea_X,0x17)&0x800);
                 };
-                const bool guestLoading = !remote && !xenos && mem.get(MemArea_X,0x7f50);
+                const bool guestLoading = !xenos && mem.get(MemArea_X,remote ? 0x7f5e : 0x7f50);
                 size_t next = 1;
                 for (unsigned i=0; i<sizeof(award)/sizeof(Job); ++i) {
                     const auto& job = jobs[i];
-                    if (guestLoading && i==5 && (!allocate() || !commitDetector())) return 53;
+                    if (guestLoading && !remote && i==5 && (!allocate() || !commitDetector())) return 53;
                     if ((remote && i==2) || (!remote && i==3)) {
                         if (inputs.size()==next) return 0;
                         if (int error=receive(inputs[next++])) return error;
@@ -880,7 +907,13 @@ int main(int argc, char** argv) {
                         if (task!=0x5127 || !runTo(task,job.end) || !runTo(rxTick+2,rxTick+4) ||
                             !runTo(txTick,txTick+8) || mem.get(MemArea_Y,0x16)!=0xbc1e || !runTo(0xbc1e,0xbc26) ||
                             !emit(job.name,task) || !runTo(0xbc2a,0xbc35)) return 52;
-                    } else if (!firstSender && !sendJob(job)) return 31;
+                    } else {
+                        // The RT allocates after parsing O-PMS, which also
+                        // writes the framing record at X:3461.
+                        if (guestLoading && remote && i==5 && (!allocate() || !commitDetector()))
+                            return 53;
+                        if (!firstSender && !sendJob(job)) return 31;
+                    }
                     if (i==1 && !remote && !ack(false)) return 41;
                     if (i==2 && remote && !ack(true)) return 42;
                     if (inputs.size()==next && !advance) return 0;
@@ -977,7 +1010,7 @@ int main(int argc, char** argv) {
                         // Monitor the JSR following the register-save call in vector 28.
                         return symbolClock(cpu,txTick,rxTick,link,board.port,0,
                                            base+(remote ? 28 : 0)+13,xenos ? 0x28b : 0x2a9,priorityInit,count,
-                                           !remote && !xenos);
+                                           !remote && !xenos,xenos ? 0 : remote ? 0x4061 : 0x4060);
                     }
 #endif
                     if (!extension) {

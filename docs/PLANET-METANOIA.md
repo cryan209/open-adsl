@@ -1005,6 +1005,57 @@ its Sync detector ran, so the OT's own Syncflag stopped the clock (exit 59).
 The guard now drops bit 14 once an OLR has been handled and bit 18 once the
 detector runs.
 
+### Award RT following a downstream bit swap
+
+`test_award_rt_follows_downstream_bit_swap` puts both firmware endpoints on
+both sides of the same swap. The RT guest computes the downstream loading,
+sends the request and detects the OT's Syncflag with its own detector.
+
+- With `guest_loading="down"`, the bench writes the downstream band-plan
+  block (start X:7f52, count X:7f5a, totals X:7f5e) and SNR words into the RT.
+  The runner then calls the RT allocator P:2595 between O-PMS and R-PMS. The
+  table goes to X:183a = X:183b = 0x183c + the upstream count (0x18bc). The
+  allocator places 114 tones at 15 bits, 2 at 12, 4 at 11 and leaves eight
+  unloaded, for L = 1778. R-PMS carries the guest's table.
+- Before R-PMS, the runner also runs the RT's detector builder: thresholds
+  P:7ec2, mapping P:7e8a (the job P:34f1, waited on at P:7ea0) and commit
+  P:7eb9. The RT's tables sit one word above the OT's:
+
+  | Field | Address |
+  | --- | --- |
+  | Count | X:4061 |
+  | Threshold | X:4062 |
+  | Patterns | X:4063/4064 |
+  | Positions | X:4069 (tones 47–51, positions 14–18) |
+  | Results | X:407b/407c |
+  | Unexpected-flip counter | X:4096 |
+
+  The RT's X:4060 is a mode word, not the count. Its power-meter count is at
+  X:3b25 (`native.meter_count`) and its persistence at X:3b2f.
+- Once X:4061 is nonzero, the RT gets the same per-symbol services as the
+  OT: the line timer (vector 2C, P:3821) and the ESAI symbol service
+  (vector 78, P:46b7, the same structure as OT P:5d78). The downstream
+  payload publishes the FFT, FEQ and power meter to it on Sync symbols.
+- The `OLR PLAN` fixture fills the RT planner's hand-off (P:acc4–acec):
+  pairs at X:1100, row count X:3a64, Type 1 in X:4166, X:3f6a cleared, then
+  Y:20 bit 2. The RT guest serializes and frames the Type 1 request. It
+  moves one bit from detector tone 47 (15 bits) to tone 34 (11 bits).
+- The OT stages the change and sends the Syncflag at 511, as in the previous
+  section. Two ticks later the RT detector sees all five tones in the zeros
+  pattern (X:407b = 5, X:407c = 0). Because its own request is pending, it
+  sets X:14 bit 19 and toggles its expected polarity (bit 18), and counts no
+  unexpected flip. The RT switches its receive bank (Y:a bits 6 and 7) at
+  tick 522, which is line symbol 521, the same symbol as the OT's transmit
+  switch. Its post-switch task P:b09b rewrites X:18bc, so tone 34 has 12 bits
+  and tone 47 has 14. Three 1,518-byte frames cross the switch intact.
+
+Background tasks that read line memory in blocks post a line-service job as
+an X:16 bit and poll it with `nop; brset #n,x:$16`. Examples are the RT's
+P:a7fc, which the RT starts on its own once the loss monitor runs, and OT
+P:a0f4. The runner's background-task service now suspends at any such poll
+while its bit is set, as it already did for the OLR waits. Before, it
+stopped with exit 74, which now also prints the task's state.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets
