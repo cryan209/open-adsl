@@ -329,6 +329,8 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
         mem.set(MemArea_Y,0x18,mem.get(MemArea_Y,0x18)&0x7fffff);
         // The line engine latches the DSP's symbol control word X:a into
         // Y:a at the symbol boundary; handlers act on Y:a and clear both.
+        // On the Award OT with ESAI clocked, the guest's own latch (P:49a,
+        // X:1..b to Y:1..b) does this inside the ESAI service.
         if (olrClock) mem.set(MemArea_Y,0xa,mem.get(MemArea_X,0xa));
         if (timerDispatch && !interrupt(0x28,timerDispatch)) return 70;
         if (!interrupt(tx,txTick)) return 57;
@@ -346,7 +348,30 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
             }
         }
 #endif
-        mem.set(MemArea_Y,0x3ee9,1);
+        // ESAI (vector 78, OT P:5d78) is the per-symbol receive service:
+        // pilot tracking, the tone map bank countdown X:3a5a and the symbol
+        // handshake Y:3ee9 that the RX service consumes. Once the Sync
+        // detector runs, clock it on the Award OT with the masks reset
+        // (P:6180-618a) seeds; otherwise post the handshake directly.
+        const bool esaiSymbol = olrClock && lineTimerVector && mem.get(MemArea_X,0x4060)
+#ifdef META_PTM_RTL
+            && !link.coefficientTick()
+#endif
+            ;
+        if (esaiSymbol) {
+            if (!mem.get(MemArea_Y,0x3ee5)) {
+                mem.set(MemArea_Y,0x3ee0,mem.get(MemArea_Y,0x3ee0)|1);
+                mem.set(MemArea_Y,0x3ee1,0x8421);
+                mem.set(MemArea_Y,0x3ee5,0x111);
+            }
+            if (!interrupt(esai,mem.get(MemArea_P,esai+1)+1) || !mem.get(MemArea_Y,0x3ee9)) {
+                std::fprintf(stderr,"ESAI symbol service: pc=%x y:3ee9=%x\n",cpu.getPC().toWord(),
+                             mem.get(MemArea_Y,0x3ee9));
+                return 79;
+            }
+        } else {
+            mem.set(MemArea_Y,0x3ee9,1);
+        }
         if (!interrupt(rx,rxTick) || mem.get(MemArea_Y,0x3ee9)) {
             std::fprintf(stderr,"RX service: pc=%x sp=%x y:3ee9=%x\n",cpu.getPC().toWord(),
                          cpu.regs().sp.var,mem.get(MemArea_Y,0x3ee9));
@@ -756,7 +781,9 @@ int main(int argc, char** argv) {
                     return true;
                 };
                 // Commit the Sync detector tables the allocation staged at
-                // X:406d, as the SHOWTIME entry does (P:755c-755e).
+                // X:406d, as the SHOWTIME entry does (P:755c-755e), after
+                // its loss-of-signal thresholds (P:7545 -> P:799c: energy
+                // X:3b2b and persistence X:3b32 for the P:3989 monitor).
                 auto commitDetector = [&]() {
                     // Boot line init (P:3246-3251) uploads an identity tone map
                     // (i<<8) to 0x120000 and Y:100 to 0x120c00. The runner
@@ -771,26 +798,27 @@ int main(int argc, char** argv) {
                     if (program.count(scratch) || mem.get(MemArea_P,spin)!=0x0c97ab ||
                         mem.get(MemArea_P,spin+1)!=0) return false;
                     const TWord saved[] = {0x0c97ab,0};
-                    const TWord code[] = {0x0bf080,0x7964,0x0bf080,0x7993};
+                    const TWord code[] = {0x0bf080,0x799c,0x0bf080,0x7964,0x0bf080,0x7993};
+                    constexpr unsigned words = sizeof(code)/sizeof(code[0]);
                     mem.set(MemArea_P,spin,0x0bf080);
                     mem.set(MemArea_P,spin+1,0x349c);
-                    for (unsigned k=0;k<4;++k) {
+                    for (unsigned k=0;k<words;++k) {
                         mem.set(MemArea_P,scratch+k,code[k]);
                         program.insert(scratch+k);
                     }
-                    program.insert(scratch+4);
+                    program.insert(scratch+words);
                     // P:349c reads the map with dual X/Y moves, which reach
                     // the line port through the memory bus (as in OLR mode).
                     const auto busConfig=cpu.getJit().getConfig();
                     auto wide=busConfig;
                     wide.externalBusEnd=0xfffffe;
                     cpu.getJit().setConfig(wide);
-                    const bool done = runTo(scratch,scratch+4);
+                    const bool done = runTo(scratch,scratch+words);
                     cpu.getJit().setConfig(busConfig);
-                    for (unsigned k=0;k<5;++k) program.erase(scratch+k);
+                    for (unsigned k=0;k<=words;++k) program.erase(scratch+k);
                     mem.set(MemArea_P,spin,saved[0]);
                     mem.set(MemArea_P,spin+1,saved[1]);
-                    return done && mem.get(MemArea_X,0x4060) &&
+                    return done && mem.get(MemArea_X,0x3b32) && mem.get(MemArea_X,0x4060) &&
                         mem.get(MemArea_X,0x4060)==mem.get(MemArea_X,0x406d) &&
                         !(mem.get(MemArea_X,0x17)&0x800);
                 };

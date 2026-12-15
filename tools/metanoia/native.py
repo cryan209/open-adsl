@@ -518,6 +518,12 @@ def line_words(endpoint, address, count=1):
 
 FFT_BASE = 0x100000          # Receive FFT output, two words per tone position.
 FEQ_BANKS = 0x101700, 0x106a00  # FEQ coefficients, banked by Y:a bit 7.
+POWER_BASE = 0x108230        # Received power meter accumulators.
+# Receive level at the FFT output: RMS tone amplitude over the band, as a
+# fraction of full scale. The OT's loss monitor accepts 400-symbol meter sums
+# from 144 to 2^23 (tone amplitudes of roughly 0.0006 to 0.14 of full scale);
+# 1/32 sits inside that range with headroom for the strongest tones.
+RECEIVE_RMS = 2**-5
 
 
 def set_line(endpoint, address, words):
@@ -548,10 +554,39 @@ def publish_feq(endpoint, line, tones):
         set_line(endpoint, bank, words)
 
 
+def receive_scale(bins, tones):
+    """The gain that brings one symbol's FFT output to RECEIVE_RMS."""
+    rms = (sum(abs(bins[k])**2 for k in tones) / len(tones)) ** 0.5
+    return RECEIVE_RMS / rms if rms else 0.0
+
+
 def publish_fft(endpoint, bins, tones):
-    """The receive FFT output of one symbol, normalized to a peak of 1/2."""
-    peak = max(abs(bins[k]) for k in tones) or 1.0
-    set_line(endpoint, FFT_BASE, complex_words(bins[k] / peak / 2 for k in tones))
+    """The receive FFT output of one symbol, at the receive level RECEIVE_RMS."""
+    gain = receive_scale(bins, tones)
+    set_line(endpoint, FFT_BASE, complex_words(bins[k] * gain for k in tones))
+
+
+def publish_power(endpoint, bins, tones, count):
+    """The line engine's per-symbol received power meter, read by the OT's
+    loss-of-signal monitor (P:3989). P:799c sizes it to count = X:3b28
+    tones (the loaded tone count X:351c, as a power of two up to 16) and
+    boot programs (count+3)//4 tones per accumulator (0x108238, the format
+    of the RT's tone-group block at 0x108200); with no start position
+    written, the tones are FFT positions 0 onwards. Each of the
+    min(count, 4) accumulators holds the sum of re^2 + im^2 of its tones'
+    FFT output (at RECEIVE_RMS) as 16-bit integers, high and low halves in
+    two port words."""
+    per = (count + 3) // 4
+    gain = receive_scale(bins, tones) * 2**15
+    words = []
+    for group in range(min(count, 4)):
+        power = 0
+        for position in range(group * per, (group + 1) * per):
+            z = bins[tones[position]] * gain
+            power += round(z.real**2 + z.imag**2)
+        power = min(power, 2**32 - 1)
+        words += [(power >> 16) << 8, (power & 0xffff) << 8]
+    set_line(endpoint, POWER_BASE, words)
 
 
 def enable_olr(endpoint):
@@ -689,7 +724,8 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
     With slots (the transmitting endpoint) Sync symbols follow its X:a slot
     flag; otherwise they fall after every 256 data symbols of the bench.
     With fft (the receiving endpoint) each Sync symbol's received FFT output
-    is stored in its line memory for the firmware's Sync detector.
+    is stored in its line memory for the firmware's Sync detector, and every
+    symbol's received power meter for its loss monitor.
     """
     b0, b1, t, g, f, m, length, rs, block, depth = (int(x, 16) for x in field(output, "PATH"))
     nfec = m * (-(-g // t) + b0 + b1) + rs
@@ -718,6 +754,7 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
                                             order, divide=True)
 
     encode, decode = transmitter(table), receiver(table)
+    meter = peek(fft, "X", 0x3b28)[0] if fft is not None else 0
     index = 0
     while True:
         framer.overhead.messages.extend(source.wire)
@@ -743,14 +780,20 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
             else:
                 swap.observe_sync(line, index, tx_table, tones, frame)
             if fft is not None:
-                publish_fft(fft, dmt.spectrum(line.window(start + p.prefix, p.size)), tones)
+                bins = dmt.spectrum(line.window(start + p.prefix, p.size))
+                publish_fft(fft, bins, tones)
+                if meter:
+                    publish_power(fft, bins, tones, meter)
             line.discard(line.end)
         else:
             value = framer.symbol()
             filler = v.fill_points(prbs, tx_table, order, pilots)
             start = line.end
             line.prefixed(encode(value, filler))
-            value = decode(line.window(start + p.prefix, p.size))
+            window = line.window(start + p.prefix, p.size)
+            value = decode(window)
+            if meter:
+                publish_power(fft, dmt.spectrum(window), tones, meter)
             line.discard(line.end)
             deframer.symbol(value)
         if deframer.report.uncorrectable or deframer.report.crc_errors or deframer.report.sync_errors:

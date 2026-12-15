@@ -841,8 +841,10 @@ and how the runner now models them:
   `publish_feq` writes one coefficient conj(H)/|H|/2 per upstream position
   into both FEQ banks (0x101700 and 0x106a00, selected by Y:a bit 7).
   `payload(..., fft=endpoint)` writes each Sync symbol's received FFT
-  output at 0x100000 + 2·position, normalized to a peak of 1/2. Data
-  symbols are not written, since the detector reads only Sync symbols.
+  output at 0x100000 + 2·position, at the receive level `RECEIVE_RMS`
+  (an RMS tone amplitude of 1/32 of full scale; see the loss-of-signal
+  monitor below). Data symbols' FFT output is not written, since the
+  detector reads only Sync symbols.
 
 Result: on every upstream Sync symbol, all five tones match the all-ones
 pattern (X:407b = 5, threshold 5). X:14 bits 16 and 17 are set, and X:14
@@ -879,6 +881,75 @@ OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
   the main loop's dispatch (OT P:6268) for any task the guest promotes
   into X:2d, not only the RT's OLR task. With both in place, X:183c holds
   881 at 11 bits and 886 at 14 bits, and the task slots return to idle.
+
+### Award OT symbol service and loss-of-signal monitor
+
+Once the Sync detector tables are committed, the runner raises the OT's
+ESAI interrupt (vector 78, P:5d78) on every symbol before the RX service.
+This is the guest's per-symbol receive service:
+
+- P:49a is the guest's own symbol latch. It copies X:1–X:b into Y:1–Y:b.
+  The runner's Y:a = X:a copy stood in for this; on the Award OT the guest
+  now does it. Y:8 then carries X:8's line-service requests (0x36 after
+  training), so job P:3989 (bit 5) runs for the first time.
+- P:5daa posts the symbol handshake Y:3ee9 that the RX service consumes.
+  The runner seeds the slot masks as reset does (P:6180–618a: Y:3ee0 bit 0,
+  Y:3ee1 0x8421, Y:3ee5 0x111) and no longer writes Y:3ee9 itself.
+- P:5dd7 counts down X:3a5a, which the Sync detector loads at a Syncflag
+  (P:3705). When the count expires the OT toggles X:a/Y:a bit 8 (which
+  detector table set is live: X:4090 or X:408b), X:8 bit 14, X:10 bit 22
+  and Y:fffffb bit 19, and runs job P:6132 (X:13 bit 11). In the bit swap
+  it counts 9 to 0 from tick 1027 and expires at 1036, the same tick as the
+  receive countdown X:3a59.
+- P:6042 reads the pilot tone's FFT output (X:3a30, which stays 0) and
+  takes its phase (P:854, an atan2). The timing loop (P:2e7) only uses it
+  when X:18 bit 5 is set. On the OT, the loop-timing master, it never is:
+  G.993.2 pilot tones serve the VTU-R's timing recovery.
+
+P:3989 is a loss-of-signal monitor. Every symbol it adds the line engine's
+received power meter (up to four 48-bit accumulators at line memory
+0x108230, each a pair of 16-bit halves) into X:3b2e. After X:3b2b symbols
+it closes a window (X:3b2d). The first window must exceed 8 << 4 or it
+raises fatal error 0x12 through P:513. Fatal errors log `0xee0000 | code`
+at X:6d53, park the receive callback X:22 on 0x3c3 and stop logging. The
+first window also sets the baseline X:3b2f (a quarter of the window). A
+later window below the baseline clears X:3cd8 bit 7 (signal lost). X:3b33
+counts symbols without signal and raises 0x12 once it reaches X:3b32.
+The window sum passes through a signed 24-bit register, so a sum of 2^23
+or more also reads as a failure.
+
+Two inputs were missing:
+
+- The thresholds come from P:799c, which the SHOWTIME entry calls
+  (P:7545) and the replay skipped. It sets X:3b2b = 400, X:3b32 = 40000
+  (both doubled when X:10 bit 21 is set) and sizes the meter from X:351c,
+  the number of loaded receive tones: X:3b28 is the largest power of two
+  up to min(X:351c, 16), X:3b29 is the matching shift, and X:3b2a
+  (written to 0x108238 at boot) is (X:3b28 + 3) / 4 − 1, the tones per
+  accumulator minus one. With X:3b32 left at 0, the first symbol raised
+  0x12. The runner now calls P:799c before the detector commit.
+- The meter itself. The RT programs the same register format for its
+  tone-group block (count / 4 − 1 at 0x108200, then a start position and
+  a tone map address). The OT writes no start position, so the bench
+  models the meter as re² + im² of the FFT output at positions 0 onwards:
+  X:3b28 tones (16 here), (X:3b28 + 3) / 4 per accumulator. `payload(...,
+  fft=ot)` writes it every symbol. This is a model, not a documented
+  register map.
+
+The meter's scale matters. The window sum must stay between 144 and 2^23,
+which means tone amplitudes of roughly 0.0006 to 0.14 of full scale. The
+earlier FFT feed normalized each Sync symbol to a peak of 1/2, so typical
+tones sat near 0.14 and the first window overflowed at symbol 401. The
+bench now sets one receive level for both the FFT output and the meter
+(`RECEIVE_RMS`): an RMS tone amplitude of 1/32 of full scale. The Sync
+detector uses only signs, so its results do not change. Over the bit swap
+run the windows sum to about 0x1ab22. The baseline is set, X:3cd8 bit 7
+stays set and the error log stays empty.
+
+Open: in the replayed SHOWTIME state list the OT parks X:22 on 0x3c3 from
+6 symbols after each Sync symbol until the next superframe's callbacks
+(0x7763, 0x778a, 0x73ce). This happens with or without the ESAI service
+and has not been explained yet.
 
 ### Native packet transport in SHOWTIME
 

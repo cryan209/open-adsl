@@ -366,10 +366,11 @@ class NativeSelection(unittest.TestCase):
                 for path in paths:
                     next(path)
                 if n in (1026, 1027, 1035, 1036, 1284):
-                    seen[n] = (native.peek(ot, "Y", 0xa)[0] & 0xc0,
+                    seen[n] = (native.peek(ot, "Y", 0xa)[0] & 0x1c0,
                                native.peek(ot, "X", 0x407a, 2),
                                native.peek(ot, "X", 0x14)[0] & 0xf8000,
-                               native.peek(ot, "X", 0x3a59)[0])
+                               native.peek(ot, "X", 0x3a59)[0],
+                               native.peek(ot, "X", 0x3a5a)[0])
             # The RT answers the OT guest's request with a Syncflag at its
             # slot (1025) and switches at Syncflag + 10 (1035).
             self.assertEqual(swap.commands, [(1009, 0), (1266, 0)])
@@ -378,21 +379,31 @@ class NativeSelection(unittest.TestCase):
             # The OT's detector sees all five tones flip to the all-zeros
             # pattern two ticks later. It flags the Syncflag (X:14 bit 19),
             # flips its expected polarity (bit 18) and starts its receive
-            # switch countdown (X:3a59). On the tick its count expires,
-            # P:3836 toggles Y:a bits 6 and 7, the receive bank selects;
-            # with the same two-tick pipeline that is line symbol 1035.
-            # The next Sync keeps the zeros polarity: no second flag.
+            # switch countdowns: X:3a59 in the line service and X:3a5a in
+            # the ESAI symbol service. On the tick they expire, P:3836
+            # toggles Y:a bits 6 and 7 (receive bank) and P:5ddf toggles
+            # bit 8 (detector table set); with the same two-tick pipeline
+            # that is line symbol 1035. The next Sync keeps the zeros
+            # polarity: no second flag.
             self.assertEqual(seen, {
-                1026: (0, [0, 5], 0x70000, 0),
-                1027: (0, [5, 0], 0x98000, 9),
-                1035: (0, [5, 0], 0x98000, 1),
-                1036: (0xc0, [5, 0], 0x90000, 0),
-                1284: (0xc0, [5, 0], 0x10000, 0)})
+                1026: (0x100, [0, 5], 0x70000, 0, 0),
+                1027: (0x100, [5, 0], 0x98000, 9, 9),
+                1035: (0x100, [5, 0], 0x98000, 1, 1),
+                1036: (0xc0, [5, 0], 0x90000, 0, 0),
+                1284: (0xc0, [5, 0], 0x10000, 0, 0)})
             self.assertEqual(native.peek(ot, "X", 0x4095), [0])
             # The post-switch task P:ad03 rebuilt the OT's receive bit table.
             table = native.peek(ot, "X", 0x183c, 128)
             self.assertEqual([table[k - 870] for k in (886, 881)], [0xe080, 0xb211])
             self.assertEqual(native.peek(ot, "X", 0x2d, 2), [0x643b, 0x643b])
+            # The loss-of-signal monitor (P:3989) ran on every symbol from
+            # the power meter: three 400-symbol windows, a baseline from the
+            # first (X:3b2f), signal present (X:3cd8 bit 7) and no fatal
+            # error in the log (X:6d52).
+            self.assertEqual(native.peek(ot, "X", 0x3b32), [40000])
+            self.assertGreater(native.peek(ot, "X", 0x3b2f)[0], 0)
+            self.assertTrue(native.peek(ot, "X", 0x3cd8)[0] & 0x80)
+            self.assertEqual(native.peek(ot, "X", 0x6d52), [0])
 
     def test_award_firmware_bit_swap_over_sample_line(self):
         image = AWARD.read_bytes()
