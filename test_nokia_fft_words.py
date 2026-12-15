@@ -58,3 +58,35 @@ class FftWordsTests(unittest.TestCase):
         for image in unique:
             self.assertEqual(len(replay_arm(image, 0)), 13)
             self.assertEqual(len(replay_arm(image, 1)), 5)
+
+    @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived firmware and Unicorn")
+    def test_native_bus_transactions_and_busy_gate(self):
+        from tools.nokia.fft_bus import trace_init
+
+        image = modem_images(unpack_zimg((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()).payload)[0].data
+        profile = profile_for(image)
+        for bank in (0, 1):
+            expected = rows(program_table(image, profile.tables[bank]))
+            data_offsets = (0, 2, 4) if bank == 0 else (8, 10, 12)
+            ctl = (6, 14)[bank]
+            stage = (0x1800, 0x1000)[bank]
+            with self.subTest(bank=bank):
+                pending = trace_init(image, bank)
+                self.assertFalse(pending.completed)
+                self.assertEqual([a.value for a in pending.accesses if a.mode == "write" and a.offset in data_offsets],
+                                 list(expected[0]))
+                self.assertEqual([a.value for a in pending.accesses[-4:]], [stage | 0x8000] * 4)
+                for delay in (1, 3):
+                    run = trace_init(image, bank, clear_after=delay)
+                    self.assertTrue(run.completed)
+                    self.assertEqual([(a.offset, a.value) for a in run.accesses
+                                      if a.mode == "write" and a.offset in data_offsets],
+                                     [(off, word) for triple in expected for off, word in zip(data_offsets, triple)])
+                    self.assertEqual([a.value for a in run.accesses if a.mode == "write"
+                                      and a.offset == ctl and a.value & 0x8000],
+                                     [0x8000 | stage | i for i in range(len(expected))])
+                    self.assertEqual(sum(a.mode == "read" and a.offset == ctl and bool(a.value & 0x8000)
+                                         for a in run.accesses), (delay - 1) * len(expected))
+                    high = [(a.offset, a.value) for a in run.accesses if a.mode == "write" and a.offset >= 0x700]
+                    self.assertEqual(high, [(0x700, 13), (0x706, 8)] if bank == 0
+                                     else [(0x806, 2), (0x800, 1), (0x800, 1)])

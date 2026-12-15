@@ -145,3 +145,38 @@ llvm-objcopy --dump-section .data=/tmp/itex1483.data /path/to/itex1483-2.4.16.o 
 python -m tools.nokia.fft_words "$ROM" --replay --itex-data /tmp/itex1483.data
 NOKIA_ROM_DIR=/path/to/mrouter NOKIA_ITEX_DATA=/tmp/itex1483.data python -m unittest -v test_nokia_fft_words
 ```
+
+### Native FFT control-port transactions
+
+`python -m tools.nokia.fft_bus "$ROM" --bank fft` runs both the constructor and
+initialization from the R04 slot 1 ARM image, including the indirect writer
+that the earlier probe intercepted. It traces the actual halfword accesses
+against a scratch register aperture. Offsets are relative to that aperture,
+not a claim about a physical Nokia address.
+
+| | Receive FFT | Transmit IFFT |
+| --- | --- | --- |
+| Three staging writes per row | `0x000 / 0x002 / 0x004` | `0x008 / 0x00a / 0x00c` |
+| Commit and busy register | `0x006` | `0x00e` |
+| Commit value in a zeroed aperture | `0x9800 \| row` | `0x9000 \| row` |
+| Writes after final row | `0x700 = 13`, `0x706 = 8` | `0x806 = 2`, set bit 0 then clear bit 1 at `0x800` |
+
+The native writer stages all three halfwords in both paths. It places
+the row index in bits 0–8 and the loader's transfer-count argument (3 or 2)
+in bits 11–13 of the separate control register, then sets and polls bit 15.
+The count and row index are therefore **not** fields in the packed
+microprogram. The receive `0x700` write also uses 13, the number of packed
+rows, but the hardware meaning of that register value is not established.
+The ITeX symbol `getFSC__3Fft` reads the low nibble of the receive scaling
+register `0x706` as exponent `e` and returns `2^-e`. This is host-side
+interpretation, not evidence of the engine's per-stage scaling or rounding.
+
+Without synthetic completion both banks stop polling row 0. With
+`--clear-after 1` or `--clear-after 3`, the ARM uploads every row in order
+and completes the firmware initialization; delaying it does not change the
+data or destination. This flag only supplies a simulated write acknowledgement.
+It doesn't produce FFT output or imply a physical device has been tested.
+The [related ST70235A datasheet](https://www.manuallib.com/download/pdf13/ST-ST70235A-HANDBOOK.PDF#page=10)
+describes the program-RAM DSP design but does not publish an opcode table.
+A hardware trace or a genuinely different program with identifiable operations
+is still needed to pin down the arithmetic instructions.
