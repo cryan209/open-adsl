@@ -727,9 +727,15 @@ regions are empty. The test above pins that default.
 runs the OT's own receive allocator during training (`discover(...,
 guest_loading=True)`). The division of work:
 
-- The bench still chooses PMS-TC framing with its usual policy and writes
-  it to the framing RAM at X:3461. The allocator's target rate is
-  X:3520 = X:3490 + X:34e7, and X:3490 is the framing L field (X:3461+2f).
+- The OT chooses the PMS-TC framing itself. The runner sets X:10 bit 2
+  (the quadrant scrambler flag, see below) before allocation. P:25fd then
+  takes the branch P:23da, which runs the framing search P:2285 over the
+  negotiated limits in the record at X:3461: once with the rate cap at
+  X:3461+49 raised to 61A80, and once with it restored. The allocator's
+  target rate is X:3520 = X:3490 + X:34e7, and X:3490 is the framing L
+  field (X:3461+2f). The runner reports the chosen record as `FRAMING`.
+  `guest_loading` builds the PMS-TC path from it and checks that the table
+  carries exactly L bits.
 - The bench emulates the channel estimator's result. It writes the upstream
   receive band plan at X:7f42 (count X:7f4c, totals X:7f50/7f51) and one
   SNR word per tone at Y:100. It no longer writes X:183c or the tone order.
@@ -741,20 +747,29 @@ guest_loading=True)`). The division of work:
 - P:26e9 binary-searches the margin X:3512 between F60A00 and 13EC00. Each
   pass reruns P:2859 until the achieved rate X:3524 matches the target.
 
-With the 500 m fixture the guest loads exactly L = 1,724 bits on 117 of
-128 tones: 107 at 15 bits, 5 at 14, 4 at 11 and one at 5. Its gains are
-not unity (0x80 on unloaded tones, 0x174 to 0x20e on loaded ones, 0x200
-being unity), and its tone order interleaves the band with a stride of 12
-(870, 882, 894 and so on).
-The OT's O-PMD carries this table. The RT parses it, its transmit map
-matches X:183c, and Ethernet crosses the upstream sample model using
-those bits and gains. The bench's own policy would have put 13 or 14 bits on
-every tone.
+With the 500 m fixture the firmware picks B0 = 112, B1 = 0, T = 2, G = 1,
+F = 10, M = 1, R = 16, I = N = 129 and D = 40, so L = 1,265 bits. The
+bench's own policy chose L = 1,724 with D = 1. R comes from the
+negotiation: the record gives the same framing whether or not the host
+writes anything there. The guest loads exactly L bits on 117 of 128
+tones: 99 at 11 bits, 16 at 10, one at 15 (tone 886) and one at 1 bit
+(tone 870). G.993.2 defines the 1-bit constellation (10.3.3.2.2.1): the
+4-QAM points labelled 00 and 11. The bench's mapper now supports it.
+Its gains are not unity (0x80 to 0x21c, 0x200 being unity), and its tone
+order interleaves the band with a stride of 12 (870, 882, 894 and so on).
+The OT's O-PMS and O-PMD carry this framing and table. The RT parses
+them, its transmit map matches X:183c, and Ethernet crosses the upstream
+sample model through the 40-deep interleaver. The SHOWTIME traffic loop
+allows (D − 1)(I − 1) octets of interleaver delay per path on top of its
+32-symbol window, so these runs clock 256 symbols.
+
+An earlier run with host framing (L = 1,724) loaded 107 tones at 15 bits,
+5 at 14, 4 at 11 and one at 5.
 
 The SNR word format is inferred, not confirmed. The thresholds at X:3ce6
 (copied to X:3cf7 by P:2614) rise by close to 0x10000 per bit at high
 bit counts, as log2(2^b − 1) does, so the bench writes log2 of the SNR power
-ratio with 16 fractional bits. The guest's result is not consistent with
+ratio with 16 fractional bits. The host-framing run was not consistent with
 a single margin over these words. Eleven tones near 61 dB carry no bits,
 and the final X:3512 is slightly negative (FDEB17). Either a final trim
 pass in P:2859 (the running total X:428c reaches 1,740 before the table
@@ -801,17 +816,17 @@ and how the runner now models them:
   the detector tables are committed. With X:4060 zero, the detector
   accepts any symbol as a Syncflag.
 - **Detector tables.** Allocation runs the builder P:7891. It picks the
-  five tones with the most bits (positions 10, 12–15, which are upstream
-  tones 886 and 888–891) and computes their expected 4-QAM bit pairs.
+  five tones with the most bits (positions 1, 2, 5, 8 and 10, which are
+  upstream tones 871, 872, 875, 878 and 886) and computes their expected
+  4-QAM bit pairs.
   X:10 bit 2 is the quadrant scrambler flag. It selects the reset-mode
   scrambler (P:9a8, seed 7FF) for those pairs, the scrambled Sync symbol
   type (X:5/X:6 = 66) and Y:ffffcf bit 12. The replay skips the training
   step P:3ffb that sets it (RT P:6484). Without it the OT expects
   unscrambled Sync symbols, while G.993.2 10.5.1 requires reset-mode
-  scrambling. With the bit set before allocation, P:23da recomputes the
-  framing; the bench supplies that framing instead. So the runner sets the
-  bit after allocation, reruns P:7891, and commits as the SHOWTIME entry
-  does (P:7964 then P:7993). P:7964 waits at P:797a for the line service
+  scrambling. The runner sets it before allocation, so the allocator also
+  chooses the framing (above), and commits the tables as the SHOWTIME
+  entry does (P:7964 then P:7993). P:7964 waits at P:797a for the line service
   to run job P:349c, and the runner calls that job in place of the wait.
 - **Tone map.** Boot line init (P:3246–3251) uploads an identity map
   (i<<8) to line memory 0x120000, and P:3253–3259 uploads Y:100 to
@@ -838,7 +853,7 @@ OT firmware's own detector accepts the bench's G.993.2 Sync symbol.
 
 `test_award_ot_follows_upstream_bit_swap` combines guest loading with the
 OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
-881 (14 bits).
+881 (10 bits).
 
 - The RT commands the flipped Sync frame at 1009 and the bench sends it at
   the RT's slot, 1025. The RT's transmit table changes at 1035, which is
@@ -863,7 +878,7 @@ OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
   The runner now parks X:2e on the idle task as boot does. It also runs
   the main loop's dispatch (OT P:6268) for any task the guest promotes
   into X:2d, not only the RT's OLR task. With both in place, X:183c holds
-  881 at 15 bits and 886 at 14 bits, and the task slots return to idle.
+  881 at 11 bits and 886 at 14 bits, and the task slots return to idle.
 
 ### Native packet transport in SHOWTIME
 

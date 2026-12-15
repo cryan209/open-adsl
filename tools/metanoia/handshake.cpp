@@ -726,6 +726,12 @@ int main(int argc, char** argv) {
                 auto allocate = [&]() {
                     constexpr unsigned scratch = 0x1ff00;
                     if (program.count(scratch) || program.count(scratch+1)) return false;
+                    // The replay skips the state step P:3ffb that sets X:10
+                    // bit 2, the quadrant scrambler (G.993.2 10.5.1, reset
+                    // mode for Sync). With it the allocator also chooses the
+                    // framing itself (P:23da) and builds the scrambled Sync
+                    // patterns (P:7891).
+                    mem.set(MemArea_X,0x10,mem.get(MemArea_X,0x10)|4);
                     mem.set(MemArea_P,scratch,0x0bf080);
                     mem.set(MemArea_P,scratch+1,0x25fd);
                     program.insert(scratch);
@@ -740,6 +746,12 @@ int main(int argc, char** argv) {
                     printf("LOADED %x %x",mem.get(MemArea_X,0x428b),mem.get(MemArea_X,0x428c));
                     for (unsigned k=0;k<count;++k) printf(" %x",mem.get(MemArea_X,0x183c+k));
                     for (unsigned k=0;k<(count+1)/2;++k) printf(" %x",mem.get(MemArea_X,0x283d+k));
+                    puts("");
+                    // The framing the allocator chose (P:23da/P:2285) in
+                    // the record at X:3461: B0 B1 T G F M L R block D.
+                    printf("FRAMING");
+                    for (unsigned offset : {30,31,22,23,58,24,47,27,32,33})
+                        printf(" %x",mem.get(MemArea_X,0x3461+offset));
                     puts("");
                     return true;
                 };
@@ -759,29 +771,23 @@ int main(int argc, char** argv) {
                     if (program.count(scratch) || mem.get(MemArea_P,spin)!=0x0c97ab ||
                         mem.get(MemArea_P,spin+1)!=0) return false;
                     const TWord saved[] = {0x0c97ab,0};
-                    // The replay skips the state step P:3ffb that sets X:10
-                    // bit 2, the quadrant scrambler, used by Sync symbols in
-                    // reset mode (G.993.2 10.5.1). Set it after allocation,
-                    // whose framing branch (P:23da) the host's L stands in
-                    // for, and rebuild the Sync patterns (P:7891) with it.
-                    mem.set(MemArea_X,0x10,mem.get(MemArea_X,0x10)|4);
-                    const TWord code[] = {0x0bf080,0x7891,0x0bf080,0x7964,0x0bf080,0x7993};
+                    const TWord code[] = {0x0bf080,0x7964,0x0bf080,0x7993};
                     mem.set(MemArea_P,spin,0x0bf080);
                     mem.set(MemArea_P,spin+1,0x349c);
-                    for (unsigned k=0;k<6;++k) {
+                    for (unsigned k=0;k<4;++k) {
                         mem.set(MemArea_P,scratch+k,code[k]);
                         program.insert(scratch+k);
                     }
-                    program.insert(scratch+6);
+                    program.insert(scratch+4);
                     // P:349c reads the map with dual X/Y moves, which reach
                     // the line port through the memory bus (as in OLR mode).
                     const auto busConfig=cpu.getJit().getConfig();
                     auto wide=busConfig;
                     wide.externalBusEnd=0xfffffe;
                     cpu.getJit().setConfig(wide);
-                    const bool done = runTo(scratch,scratch+6);
+                    const bool done = runTo(scratch,scratch+4);
                     cpu.getJit().setConfig(busConfig);
-                    for (unsigned k=0;k<7;++k) program.erase(scratch+k);
+                    for (unsigned k=0;k<5;++k) program.erase(scratch+k);
                     mem.set(MemArea_P,spin,saved[0]);
                     mem.set(MemArea_P,spin+1,saved[1]);
                     return done && mem.get(MemArea_X,0x4060) &&

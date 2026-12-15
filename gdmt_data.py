@@ -47,9 +47,16 @@ def _signed(bits):
 
 
 def point(label, b):
-    """Odd-integer (X, Y) for a b-bit label {v(b-1)..v0}."""
+    """Odd-integer (X, Y) for a b-bit label {v(b-1)..v0}.
+
+    b = 1 is VDSL2's (G.993.2 10.3.3.2.2.1): label v0 takes the 4-QAM point
+    labelled v0v0, the labelling G.993.2 uses when trellis pairs two such
+    subcarriers. ADSL tables never load one bit.
+    """
+    if b == 1 and label in (0, 1):
+        return point(label * 3, 2)
     if not 2 <= b <= 15 or not 0 <= label < 1 << b:
-        raise ValueError("label outside a 2..15-bit constellation")
+        raise ValueError("label outside a 1..15-bit constellation")
     v = [(label >> i) & 1 for i in range(b)]
     if b % 2 == 0:
         x = [v[i] for i in range(b - 1, 0, -2)] + [1]       # v(b-1), v(b-3), ..., v1, 1

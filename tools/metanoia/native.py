@@ -412,12 +412,8 @@ def discover(o, r, *, showtime=False, clock_symbols=4000, ptm_only=False, mode="
     return wire, reply, request, response
 
 
-def loading(endpoint, line, snr, tones, direction, pilots=(), *, tables=True):
-    """Emulate the channel estimator and loading accelerator's result RAM.
-
-    With tables=False only the framing RAM is written; the guest allocator
-    then distributes L (X:3490) over the tones itself.
-    """
+def loading(endpoint, line, snr, tones, direction, pilots=()):
+    """Emulate the channel estimator and loading accelerator's result RAM."""
     choice = v.choose(snr, tones, line.profile, 9, False, 1, direction, pilots)
     path = choice.path
     if path is None:
@@ -426,8 +422,6 @@ def loading(endpoint, line, snr, tones, direction, pilots=(), *, tables=True):
               path.l, path.r, path.block, path.d)
     for offset, value in zip((30, 31, 22, 23, 58, 24, 47, 27, 32, 33), fields):
         write(endpoint, 0x3461 + offset, value)
-    if not tables:
-        return choice, fields, None
     gains = [b << 12 | g for b, g in v.msg.tables(choice.table, tones)]
     order = [a | b << 12 for a, b in zip(choice.order[::2], choice.order[1::2])]
     write(endpoint, 0x183c if direction == "up" else 0x2000, *gains)
@@ -451,8 +445,18 @@ def estimate(endpoint, snr, tones):
     endpoint.image += ''.join(f'{0x800100+i:x} {w:x}\n' for i, w in enumerate(words))
 
 
-def guest_loading(output, line, tones, host):
-    """The bit table, gains and order the Award OT allocator wrote for host framing."""
+def guest_loading(output, line, tones):
+    """The framing, bit table, gains and order the Award OT allocator chose.
+
+    With the quadrant scrambler flag set the allocator runs its own framing
+    search (P:23da, P:2285) and then spreads that L over the tones.
+    """
+    fields = tuple(int(x, 16) for x in field(output, "FRAMING"))
+    b0, b1, t, g, f, m, length, rs, block, depth = fields
+    nfec = m * (-(-g // t) + b0 + b1) + rs
+    if not block or nfec % block:
+        raise ValueError("guest framing has an inconsistent interleaver block")
+    path = v.vdsl2_pmstc.Path((b0, b1), rs, m, t, g, f, length, depth, nfec // block)
     words = [int(x, 16) for x in field(output, "LOADED")]
     count, total, rows = words[0], words[1], words[2:]
     if len(rows) != len(tones) + (len(tones)+1)//2:
@@ -463,14 +467,13 @@ def guest_loading(output, line, tones, host):
     # allocator's final trim, so only the table itself is checked against L.
     if sum(1 for b, _ in pairs if b) != count:
         raise ValueError("guest allocator tone count disagrees with its table")
-    choice, fields, _ = host
-    if sum(b for b, _ in pairs) != choice.path.l:
-        raise ValueError(f"guest loaded {sum(b for b, _ in pairs)} bits for L = {choice.path.l}")
+    if sum(b for b, _ in pairs) != length:
+        raise ValueError(f"guest loaded {sum(b for b, _ in pairs)} bits for its L = {length}")
     table = v.table_from(v.msg.OPmd(bits_gains=pairs), tones, line.profile)
     order = tuple(k for w in order_words for k in (w & 4095, w >> 12))
     if sorted(order) != list(tones):
         raise ValueError("guest tone order is not a permutation of the receive tones")
-    guest = v.Choice(table, order, False, choice.path, 0.0, (), choice.margin)
+    guest = v.Choice(table, order, False, path, 0.0, ())
     return guest, fields, gains + order_words
 
 
@@ -790,10 +793,9 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
     write(r, 0x30ab, 1, us[-1] << 12 | us[0])
     write(r, 0x31a8, 1, pilot)
     if guest:
-        # The bench still chooses upstream framing (L); the Award OT spreads
-        # those bits over the tones itself from the estimate.
+        # The Award OT chooses the upstream framing and spreads its L over
+        # the tones itself from the estimate.
         estimate(o, us_snr, us)
-        host = loading(o, up, us_snr, us, "up", tables=False)
         loads = [loading(r, down, ds_snr, ds, "down", (pilot,)), None]
     else:
         loads = [loading(r, down, ds_snr, ds, "down", (pilot,)),
@@ -809,7 +811,7 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
     def send(side, label, code, index):
         out = run(side)
         if guest and label == "OPMS":
-            loads[1] = guest_loading(out, up, us, host)
+            loads[1] = guest_loading(out, up, us)
         wire = bytes.fromhex(field(out, label)[1])
         other = 1 - side
         received = transfer(lines[side], wire, code, index=index, tones=(ds, us)[side])
@@ -868,6 +870,10 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
         frame_sizes = (64, 257, 1518)
         for port in ports:
             port.ethernet.enabled = True
+        # Allow for the interleaver: (D-1)(I-1) octets of delay per path.
+        latency = max(-(-(p.d - 1) * (p.block - 1) * 8 // p.l)
+                      for p in (loads[0][0].path, loads[1][0].path))
+        window = 32 + latency
 
         def advance():
             nonlocal count
@@ -877,11 +883,12 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
                 dest = 1-i
                 index = received[dest]
                 if pending[dest] is not None:
-                    if count - sent_at[dest] >= 32:
+                    if count - sent_at[dest] >= window:
                         raise RuntimeError(f"Ethernet timeout at endpoint {dest}, sequence {index}")
                     continue
                 # Reserve bounded drain time at the end of a finite run.
-                if index >= len(frame_sizes) and clock_symbols and clock_symbols-count < 16:
+                if (index >= len(frame_sizes) and clock_symbols
+                        and clock_symbols-count < 16 + latency):
                     continue
                 frame = ethernet_frame(frame_sizes[index % len(frame_sizes)], i, index)
                 port.ethernet.send(frame)
@@ -919,7 +926,9 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
                         raise RuntimeError(f"native {size}-byte packet timeout at symbol {count}")
                     advance()
                 print(f"Native HDLC {size} bytes each way verified at symbol {count}", flush=True)
-        while count < 32:
+        # One frame is outstanding per direction, so each waits out the delay.
+        while count < 32 or (any(n < len(frame_sizes) for n in received)
+                             and count < len(frame_sizes) * window):
             advance()
         for i, endpoint in enumerate(pair):
             if received[i] < len(frame_sizes):
@@ -932,7 +941,7 @@ def train(o, r, down, up, initial, ds, us, pilot, ds_snr, us_snr, clock_symbols,
         while not clock_symbols or count < clock_symbols:
             advance()
         for i, endpoint in enumerate(pair):
-            if pending[i] is not None or received[i] < clock_symbols//32:
+            if pending[i] is not None or received[i] < clock_symbols//window:
                 raise RuntimeError(f"incomplete continuous transport at endpoint {i}")
             if mode == "rtl" and rtl_status(endpoint)[:2] != (count, 1):
                 raise RuntimeError(f"lost RTL sync at endpoint {i}")
