@@ -127,7 +127,7 @@ def _native_tables():
     for b in range(16):
         points_at.append(len(points) // 2)
         grid_at.append(len(grid))
-        if b < 2:
+        if b < 1:
             continue
         labels, inverse, scale[b], limit[b] = constellation(b)
         for label in range(1 << b):
@@ -191,7 +191,7 @@ def _uncoded_plan(table, order):
     tones = loaded_order(bits, order)
     widths = [bits[k] for k in tones]
     gains = array("d", (table[k - 1].gain for k in tones))
-    packed = array("B", widths) if all(2 <= b <= 15 for b in widths) else None
+    packed = array("B", widths) if all(1 <= b <= 15 for b in widths) else None
     plan = tones, packed, gains, sum(bits.values()), (sum(widths) + 7) // 8, 0 not in gains
     if cacheable:
         if len(_uncoded_plans) >= 128:

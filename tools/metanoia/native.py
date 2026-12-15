@@ -794,7 +794,7 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
             else:
                 swap.observe_sync(line, index, tx_table, tones, frame)
             if fft is not None:
-                bins = dmt.spectrum(line.window(start + p.prefix, p.size))
+                bins = dmt.spectrum_at(line.window(start + p.prefix, p.size))
                 publish_fft(fft, bins, tones)
                 if meter:
                     publish_power(fft, bins, tones, meter)
@@ -807,7 +807,7 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
             window = line.window(start + p.prefix, p.size)
             value = decode(window)
             if meter:
-                publish_power(fft, dmt.spectrum(window), tones, meter)
+                publish_power(fft, dmt.spectrum_at(window), tones, meter)
             line.discard(line.end)
             deframer.symbol(value)
         if deframer.report.uncorrectable or deframer.report.crc_errors or deframer.report.sync_errors:

@@ -292,6 +292,35 @@ def spectrum(samples):
     return [2 / n * z for z in fft(samples)]
 
 
+class _Bins:
+    """spectrum()'s coefficients, each converted to complex only when read."""
+
+    def __init__(self, out):
+        self._out = out
+
+    def __len__(self):
+        return len(self._out) // 2
+
+    def __getitem__(self, k):
+        if k < 0:
+            k += len(self)
+        return complex(self._out[2 * k], self._out[2 * k + 1])
+
+
+def spectrum_at(samples):
+    """spectrum() for callers that index a few subcarriers: the same values,
+    without building the whole complex list."""
+    n = len(samples)
+    lib = native_float_fft(n)
+    reals = _as_reals(samples) if lib is not None else None
+    if reals is None:
+        return spectrum(samples)
+    rev, tw = _native_plan(n)
+    out = array("d", bytes(16 * n))
+    lib.oa_spectrum(n, _addr(reals), 2 / n, _addr(rev), _addr(tw), _fused, _addr(out))
+    return _Bins(out)
+
+
 def native_float_fft(size):
     """Native float DMT kernels, unless the selected FFT is firmware."""
     return native() if size != N or _uses_float_fft() else None

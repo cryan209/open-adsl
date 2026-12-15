@@ -1056,6 +1056,65 @@ P:a0f4. The runner's background-task service now suspends at any such poll
 while its bit is set, as it already did for the OLR waits. Before, it
 stopped with exit 74, which now also prints the task's state.
 
+### Award endpoints swapping in both directions
+
+`test_award_endpoints_swap_both_directions` runs with `guest_loading="both"`,
+so each receiver allocates its own table and commits its own detector. Each
+guest asks for one bit swap on its receive direction, and both guests act as
+transmitter for the other's request.
+
+| Symbol | Event |
+| --- | --- |
+| 4 | The RT requests a downstream swap (tones 34 and 47). |
+| 511 | The OT sends the Syncflag. |
+| 521 | Both endpoints switch the downstream tables. |
+| 775 | The RT starts its post-swap measurement window (Y:21 bit 0). |
+| 1,100 | The OT is asked for an upstream swap (tones 881 and 886). |
+| 1,511 | The OT sends the request. |
+| 1,578 | The RT replies Defer Type 1, reason busy (`01 81 01`). |
+| 42,409 | The window closes. The OT is asked again and sends the request at once. |
+| 42,659 | The RT sends the Syncflag. |
+| 42,669 | Both endpoints switch the upstream tables. |
+
+Two pieces of firmware behaviour decide this schedule:
+
+- **Requests that cross are dropped.** While an endpoint waits for the
+  response to its own request, its EOC coroutine (OT P:92af–92c2) compares
+  each received message only with the two expected response codes. It drops
+  anything else, including the peer's request, without replying. The busy
+  test (OT P:96a1, RT P:9dfb) never runs, so neither the OT's X:3a5e nor the
+  RT's X:3a5b counts it. Each side then waits out its response time-out
+  (X:3f62 = 1,600 symbols) and does not resend. G.993.2 11.2.3.6 allows both
+  VTUs to request at once, but neither Award endpoint handles that. The bench
+  confirmed it: with the OT's own request open, a request injected at symbol 4
+  was dropped. The same request injected at 1,700, after the time-out, was
+  accepted.
+- **A measurement window follows each swap.** The RT then runs a measurement
+  cycle, stepped once a superframe through X:4113 from P:a95e. It sets Y:21
+  bit 0, starts the line-measurement task P:a7fc (X:17 bits 2, 5 and 7) and
+  counts 96 superframes, then 32, then 32 (X:4114). It ends at P:a9ce once
+  X:153c is below 0x28. That is 160 superframes, about 10 s of line time.
+  While Y:21 bit 0 is set, the RT's request handler defers every OLR request
+  with reason busy and counts it in X:3aff. The deferral follows G.993.2: the
+  initiator abandons the request and may send it again.
+
+Open: inside the window the OT holds a planned request for hundreds of
+symbols before sending it: 1,100 to 1,511 here, and 530 to 702 in another
+run. Once the window has closed it sends within two symbols. The RT answers
+about 67 symbols after a request arrives.
+
+The runner now accepts `OLR PLAN` between symbols as well as before the
+first one, so a test can post a request at any symbol.
+
+The test clocks about 42,700 symbols. Two bench changes bring it from 144 s
+to 41 s:
+
+- `dmt.spectrum_at` returns the FFT as a lazy view. The Sync and
+  power-meter paths read only a few bins of each 8,192-point spectrum.
+- The native uncoded QAM path now covers 1-bit tones. The OT's upstream
+  allocation loads one, which used to force that receiver onto the Python
+  slicer.
+
 ### Native packet transport in SHOWTIME
 
 The commands above send distinct 64-, 257- and 1,518-byte test packets

@@ -262,6 +262,39 @@ class NativeG992Tests(unittest.TestCase):
         finally:
             dmt.use_backend(previous)
 
+    def test_qam_one_bit_tones(self):
+        # VDSL2 tables may load one bit (G.993.2 10.3.3.2.2.1); the uncoded
+        # native map and slicers use the 1-bit table like the Python code.
+        from types import SimpleNamespace
+        from bitloading import Entry
+        from gdmt_data import (QamMonitoredReceiver, QamWindowReceiver, QamWindowTransmitter,
+                               _uncoded_plan, map_bits)
+
+        rng = random.Random(91)
+        table = (Entry(1, 512), Entry(11, 529), Entry(), Entry(1, 300), Entry(15, 128))
+        order = (4, 1, 5, 2)
+        self.assertIsNotNone(_uncoded_plan(table, order)[1])
+        attenuation = {k: 0.4 * complex(0.6, 0.8) * (1 + k / 10) for k in (1, 2, 4, 5)}
+        eq = {k: 1 / z for k, z in attenuation.items()}
+        for size in (64, 8192):
+            rx = QamWindowReceiver(size, table, eq, order)
+            monitored = QamMonitoredReceiver(size, table, eq | {3: 1.0}, (1, 2, 3, 4, 5), order)
+            for _ in range(20):
+                value = rng.getrandbits(28)
+                points = map_bits(value, table, order)
+                clean = array("d", dmt.synthesize({k: z * attenuation[k] for k, z in points.items()},
+                                                  1.0, size))
+                self.assertEqual(both(lambda: rx(clean)), (value, value))
+                self.assertEqual(both(lambda: monitored(clean)[0]), (value, value))
+                noise = array("d", (v + rng.gauss(0, 0.05) for v in clean))
+                self.assertEqual(*both(lambda: rx(noise)))
+                far = array("d", (rng.gauss(0, 50) for _ in clean))
+                self.assertEqual(*both(lambda: rx(far)))
+            profile = SimpleNamespace(size=size, prefix=size // 16)
+            tx = QamWindowTransmitter(profile, table, {k: 1.0 for k in range(1, 6)}, 0.5, order)
+            value = rng.getrandbits(28)
+            self.assertEqual(*both(lambda: bits(tx(value))))
+
     def test_qam_monitored_receiver(self):
         from bitloading import Entry
         from gdmt_data import QamMonitoredReceiver, unmap_bits

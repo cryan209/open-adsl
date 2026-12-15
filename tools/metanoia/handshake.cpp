@@ -228,7 +228,9 @@ static int symbolClock(DSP& cpu, unsigned txTick, unsigned rxTick, Overhead& lin
 #endif
         }
 #ifdef META_PTM_RTL
-        if (!now && olrClock && (awardOt || awardRt) && strncmp(line,"OLR PLAN ",9)==0) {
+        // Accepted before the first symbol or between symbols, where the
+        // guest's own background planner could equally have finished.
+        if (olrClock && (awardOt || awardRt) && strncmp(line,"OLR PLAN ",9)==0) {
             unsigned k0,g0,b0,k1,g1,b1;
             if (sscanf(line+9,"%u %u %u %u %u %u",&k0,&g0,&b0,&k1,&g1,&b1)!=6 ||
                 k0>=k1 || k1>=4096 || g0>=4096 || g1>=4096 || b0>=16 || b1>=16 ||

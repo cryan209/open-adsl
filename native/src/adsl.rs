@@ -98,7 +98,7 @@ unsafe fn qam_label(c: &Constellations, b: usize, re: f64, im: f64) -> u32 {
 /// # Safety
 /// `widths` and `gains` each hold `n` values, `data` holds at least
 /// ceil(sum(widths) / 8) bytes, and `out` holds 2*n doubles. The caller
-/// guarantees disjoint buffers, valid constellation tables and widths 2..15.
+/// guarantees disjoint buffers, valid constellation tables and widths 1..15.
 #[no_mangle]
 pub unsafe extern "C" fn oa_qam_map(
     c: *const Constellations, n: usize, widths: *const u8, gains: *const f64,
@@ -138,7 +138,7 @@ unsafe fn map_qam(
 /// # Safety
 /// `widths` and `gains` each hold `n` values, `points` holds 2*n doubles,
 /// and `out` holds `size = ceil(sum(widths) / 8)` bytes. Buffers are disjoint,
-/// widths are 2..15, and `c` points to valid constellation tables.
+/// widths are 1..15, and `c` points to valid constellation tables.
 #[no_mangle]
 pub unsafe extern "C" fn oa_qam_unmap(
     c: *const Constellations, n: usize, widths: *const u8, gains: *const f64,

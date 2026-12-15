@@ -609,6 +609,85 @@ class NativeSelection(unittest.TestCase):
             self.assertEqual(ports[1].ethernet.delivered, frames)
             self.assertEqual(ports[1].ethernet.rejected, 0)
 
+    def test_award_endpoints_swap_both_directions(self):
+        image = AWARD.read_bytes()
+        central, remote = Central(RUNNER, image), native.Remote(RUNNER, image)
+        native.handshake(central, remote)
+        # Each receiver allocates its own bits and commits its own detector.
+        histories = native.discover(central, remote, showtime=True, clock_symbols=256,
+                                    ptm_only=True, guest_loading="both")
+        profile = native.phy.g993_2("17a", "998ADE17", us0=False)
+        loop = native.g9961.Loop("500 m", [("section", 26, 500)])
+        down, up = [native.v.StreamLine(direction, loop, 0, -140, seed, profile)
+                    for direction, seed in (("down", 19), ("up", 93))]
+        ds, us = range(33, 161), range(870, 998)
+        downstream = [(34, 0x80, 12), (47, 0x80, 14)]
+        upstream = [(881, 0x211, 11), (886, 0x80, 14)]
+        with native.clocked(central, histories[0]) as ot, native.clocked(remote, histories[1]) as rt:
+            self.assertEqual(native.peek(ot, "X", 0x4060, 2), [5, 5])
+            self.assertEqual(native.peek(rt, "X", 0x4061, 2), [5, 5])
+            ports = native.PacketPort(), native.PacketPort()
+            for port in ports:
+                port.ethernet.enabled = True
+            clock = native.symbol_clock((ot, rt), profile, ports)
+            dswap = native.FirmwareTxSwap(ot, olr.request_type1(downstream), profile, slot_driven=True)
+            uswap = native.FirmwareTxSwap(rt, olr.request_type1(upstream), profile, slot_driven=True)
+            native.publish_olr_plan(rt, downstream)
+            native.publish_feq(ot, up, us)
+            native.publish_feq(rt, down, ds)
+            paths = (native.payload(down, ot[0], ds, None, *ports, swap=dswap, slots=ot, fft=rt),
+                     native.payload(up, rt[0], us, None, *reversed(ports), swap=uswap,
+                                    slots=rt, fft=ot))
+            wire = [bytearray(), bytearray()]
+            busy = []  # (symbol, RT Y:21 bit 0) at each change.
+            retry = None
+            for n in range(1, 44000):
+                # The RT's request completes at 521. Ask for the upstream
+                # swap inside the RT's post-swap measurement window, then
+                # again once the window closes.
+                if n == 1100:
+                    native.publish_olr_plan(ot, upstream)
+                state = native.peek(rt, "Y", 0x21)[0] & 1
+                if not busy or busy[-1][1] != state:
+                    busy.append((n, state))
+                if retry is None and n > 1100 and not state:
+                    native.publish_olr_plan(ot, upstream)
+                    retry = n
+                next(clock)
+                for side, port in zip(wire, ports):
+                    side.extend(port.wire)
+                for path in paths:
+                    next(path)
+                if uswap.rx_switch is not None and n > uswap.rx_switch + 2:
+                    break
+            frames = [olr.request_type1(downstream), olr.request_type1(upstream)]
+            # Downstream: the RT's request, the OT's Syncflag at 511 and
+            # both endpoints switching at 521.
+            self.assertEqual(bytes(wire[1]).count(eoc_frame(frames[0], priority="high")), 1)
+            self.assertEqual((dswap.syncflag, dswap.tx_switch, dswap.rx_switch), (511, 521, 521))
+            # After the switch the RT measures for 96 + 32 + 32 superframes
+            # (P:a95e-a9dc, one step per superframe). Y:21 bit 0 marks the
+            # window, and the RT defers any OLR request as busy (P:9dd8).
+            self.assertEqual(busy, [(1, 0), (775, 1), (42409, 0)])
+            self.assertIn(eoc_frame(olr.defer_type1(olr.BUSY), priority="high", response=True),
+                          bytes(wire[1]))
+            self.assertEqual(native.peek(rt, "X", 0x3aff), [1])
+            # Deferred, the OT abandons the request (G.993.2 11.2.3.6) and
+            # sends it again when asked. The RT accepts it, transmits the
+            # Syncflag and both endpoints switch ten symbols later.
+            self.assertEqual(retry, 42409)
+            self.assertEqual(bytes(wire[0]).count(eoc_frame(frames[1], priority="high")), 2)
+            self.assertEqual((uswap.syncflag, uswap.tx_switch, uswap.rx_switch),
+                             (42659, 42669, 42669))
+            utable, dtable = native.peek(ot, "X", 0x183c, 128), native.peek(rt, "X", 0x18bc, 128)
+            self.assertEqual([utable[k - 870] for k in (881, 886)], [0xb211, 0xe080])
+            self.assertEqual([dtable[k - 33] for k in (34, 47)], [0xc080, 0xe080])
+            # Each detector saw exactly one flip, and neither firmware logged
+            # an error.
+            self.assertEqual(native.peek(ot, "X", 0x4095) + native.peek(rt, "X", 0x4096), [0, 0])
+            self.assertEqual(native.peek(ot, "X", 0x6d52) + native.peek(rt, "X", 0x6d52), [0, 0])
+            self.assertEqual(ports[0].ethernet.rejected + ports[1].ethernet.rejected, 0)
+
     def test_two_dsp_discovery(self):
         for image in (AWARD, XENOS):
             with self.subTest(image=image.name):
