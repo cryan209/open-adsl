@@ -23,7 +23,8 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH ', 'LINE-IRQ ', 'LINE-IRQ-ENTER ',
+                                    'LINE-IRQ-RETURN ', 'LINE-REG ', 'LINE-DMA-POST '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -283,6 +284,36 @@ class BootTraceTests(unittest.TestCase):
                         events = self.trace({**memory, addr: value}, *flags, steps=10000, status=10)
                         self.assertFalse(any(e.startswith(('Y-RX-', 'AWARD-DISPATCH ')) for e in events))
                         self.assertIn(f'pc={poll:06x} polling Y:ffffee bit 23', events[-1])
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_first_symbol_interrupts_expose_two_distinct_cold_boot_blockers(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol')
+        package = AWARD.read_bytes()
+        for role, tx_pc, rx_pc, initial in (
+            ('ot', 0x443f, 0x1092, 0), ('rt', 0x4164, 0x1049, 1),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                events = self.trace(memory, *flags, steps=7000)
+                self.assertIn(f'pc={tx_pc:06x} unsupported external R Y:fffa0a', events[-2])
+                self.assertEqual(sum(e.startswith('LINE-IRQ-ENTER ') for e in events), 1)
+                self.assertFalse(any(e.startswith('LINE-IRQ-RETURN ') for e in events))
+
+                events = self.trace(memory, *flags, '--probe-symbol-latches', steps=7000, status=5)
+                regs = [e for e in events if e.startswith('LINE-REG ')]
+                self.assertEqual(len(regs), 5)
+                self.assertTrue(regs[0].endswith(f'R Y:fffa0a = {initial:06x} (latch)'))
+                returns = [e.split(' vector=')[1] for e in events if e.startswith('LINE-IRQ-RETURN ')]
+                self.assertEqual(returns, ['36 Y:003ee9=000000 Y:000018=800000',
+                                           '18 Y:003ee9=000000 Y:000018=800000'])
+
+                events = self.trace(memory, *flags, '--probe-symbol-latches', '--probe-rx-mailbox', steps=7000)
+                self.assertEqual(sum(e.startswith('LINE-DMA-POST ') for e in events), 1)
+                self.assertIn(f'pc={rx_pc:06x} unsupported external R X:fff863', events[-2])
+                self.assertEqual(sum(e.startswith('LINE-IRQ-RETURN ') for e in events), 1)
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):

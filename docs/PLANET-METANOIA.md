@@ -329,6 +329,31 @@ or SHOWTIME. The next experiment is to connect the booted dispatcher
 to modelled line/sample events and observe which native callbacks it
 actually schedules, without restoring the later SHOWTIME fixture.
 
+### First line interrupts from the cold-boot dispatcher
+
+From the dispatcher reached above, `--probe-first-symbol` queues the
+same two vectors used by the later replay (hex 36 and 18). This is a
+single diagnostic pair, not a periodic symbol clock. Both accept level
+2 with the guest's boot-time mask (0), without forcing interrupt
+priorities, the status register, callbacks, or the program counter.
+Vector 36 immediately exposes a missing readback at `Y:fffa0a`.
+`--probe-symbol-latches` returns the guest's earlier write (OT 0,
+RT 1) and stores the handler's four configuration writes. It supplies
+no reads of never-written words. With it, both handlers return to the
+dispatcher with the original stack; vector 18 does no DMA work
+because `Y:003ee9` has no pending completion.
+
+`--probe-rx-mailbox` posts one synthetic channel-zero completion, as
+the later replay does, but supplies no samples. Both guests now
+enter the receive work and stop on unmapped `X:fff863` (OT
+`P:001092`; RT `P:001049`). In the OT code the next routine reads two
+words starting there and four starting at `X:fff84c`, subtracts
+saved readings, masks each difference to six bits, and accumulates it.
+These look like wrapping counters. What they count and when the board
+updates them are not established, so the probe does not return
+invented values. Neither this run nor the interrupt-only control
+demonstrates line acquisition.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
@@ -367,6 +392,10 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
   --probe-x-control --probe-y-command --probe-y-ready --probe-y-reconfigure \
   --probe-y-rx-event \
   < "$work/image.map"
+# For first-symbol diagnostics use a budget of at least 7000. Append:
+#   --probe-first-symbol
+#   --probe-first-symbol --probe-symbol-latches
+#   --probe-first-symbol --probe-symbol-latches --probe-rx-mailbox
 ```
 
 An `unsupported external` stop intentionally returns exit status 6 and
