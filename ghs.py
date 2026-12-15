@@ -127,7 +127,8 @@ def unframe(wire):
 
 class BitLane:
     """One DBPSK sampling phase with flag-derived octet alignment."""
-    def __init__(self):
+    def __init__(self, decode_frame=unframe):
+        self.decode_frame = decode_frame
         self.reset()
 
     def reset(self):
@@ -157,7 +158,7 @@ class BitLane:
             if self.body and self.flags >= 3:
                 try:
                     wire = b"~~~" + bytes(self.body) + b"~~"
-                    candidate = unframe(wire)
+                    candidate = self.decode_frame(wire)
                     if len(candidate) >= 2:  # G.994.1 §3.7: four octets including FCS.
                         self.pending = candidate
                         self.wire = wire

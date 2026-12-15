@@ -245,23 +245,33 @@ python -m tools.nokia.ghs "$ROM" [--nsif]
 NOKIA_ROM_DIR=/path/to/mrouter python -m unittest -v test_nokia_ghs
 ```
 
-### Native message exchange over simulated A43 tones
+### Native frames and phase decisions over simulated A43 tones
 
-`python -m tools.nokia.ghs "$ROM" --pcm --nsif` keeps the same Nokia
-message code and runs the whole bench G.hs startup and cleardown over two
-continuous PCM streams. The bench wraps outgoing octets in HDLC-style flags,
-escapes and FCS, then sends them as DBPSK on A43 carriers. The Nokia parser
-receives only segments recovered and FCS-checked from the downstream samples;
-there is no parallel path that passes incoming message bytes directly.
+`python -m tools.nokia.ghs "$ROM" --pcm --nsif` runs the Nokia message and
+framing code during the live simulated handshake, not a parallel byte replay.
+The guest's CRC constructor `0x201ac` creates the reflected lookup table in
+scratch BSS. TX `0x20200 / 0x20250 / 0x20318` computes the FCS, escapes both
+payload and FCS octets, and emits little-endian FIFO words plus closing flags.
+An odd body gets a padding flag. RX `0x20530 / 0x20480` unescapes the recovered
+wire octets and requires residue `0xf0b8` before handing an incoming segment
+to the native message parser. The software ATU-C retains its independent bench
+codec. Received Nokia frames are not reconstructed by the host.
 
-With unequal roughly 8-ms delays, inverted upstream gain, and noise, both
+The Nokia converter at `0x23ba4` applies differential phase changes to TX
+words. The bench calls it on octets (zero-extended to words) and uses the
+first eight native phase bits to pick the polarity of its generated A43
+carrier waveform. Phase carries across octets. A test compares sample output
+for all 256 octets and both initial polarities against the reference modulator.
+
+With unequal roughly 8-ms delays, inverted upstream gain and noise, both
 sides select G.992.1 Annex A / R-ACK2 / ATM. The exchange closes in 1.878 s
-after the ATU-C detects actual R-GALF2 and both stop transmitting. A control
-flips one bit in the on-wire MS after FCS generation: the central side
-stays in `wait_ms` and the Nokia side times out waiting for the selection ACK.
+after the ATU-C detects R-GALF2 and both stop transmitting. Flipping one
+bit in the on-wire MS leaves the central side waiting for MS; damaging CL
+instead makes the guest RX codec reject it without a capability ACK. Escaped
+FCS bytes and 64-octet segments also pass in both codec directions.
 
-The bench still supplies the sequencer, frame codec, waveform and copper
-model. This is not a cold boot, native SACHEM signal processing, G.dmt
-training, Showtime or a live copper test. The ITeX names `HsCrc`,
-`HsTransmitSoc::convertToDPSK`, and `HsReceiveSoc::doBitByteSync` are leads
-for moving framing and signal handling into the guest.
+The bench still supplies the sequencer, leading idle flags, waveform synthesis,
+receive tone detection and bit/octet alignment. This is not a cold boot,
+native SACHEM sample processing, G.dmt training, Showtime or a live copper test.
+The archived ITeX symbol `HsReceiveSoc::doBitByteSync` is a lead for moving
+receive alignment into the guest.

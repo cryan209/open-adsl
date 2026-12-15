@@ -57,21 +57,92 @@ class NokiaNativeHandshakeTests(unittest.TestCase):
         ])
         self.assertTrue(remote.tx.silent and central.tx.silent)
 
-    def test_wire_damage_prevents_native_pcm_selection(self):
-        from ghs import frame
+    def test_native_frame_codec_escapes_payload_and_fcs(self):
+        from ghs import frame, unframe
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.ghs_framing import NativeFraming
+
+        native = NativeFraming(NativeHandshake(self.image))
+        for payload in (b"\x1b\x00", b"\x7d\x7e", b"abc", b"\x7d\x7e" * 32):
+            with self.subTest(payload=payload):
+                expected = frame(payload)
+                wire = native.encode(payload)
+                # Native 16-bit FIFO pads an odd final word with a flag.
+                self.assertIn(wire, (expected, expected + b"~"))
+                self.assertEqual(unframe(wire), payload)
+                self.assertEqual(native.decode(expected), payload)
+                corrupted = bytearray(expected)
+                corrupted[4] ^= 1
+                with self.assertRaises(ValueError):
+                    native.decode(bytes(corrupted))
+                self.assertEqual(native.decode(wire), payload)
+        self.assertEqual(native.encode(b"\x1b\x00").hex(), "7e7e7e1b007d5e7d5e7e7e")
+        # A trailing escape must fail even after a perfectly good FCS.
+        with self.assertRaises(ValueError):
+            native.decode(frame(b"abc")[:-2] + b"}~~")
+
+    def test_native_phase_words_match_reference_modulator(self):
+        from ghs import Signal
+        from ghs_pcm import BPS, Transmitter
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.ghs_framing import NativeFraming
+
+        native = NativeFraming(NativeHandshake(self.image))
+        a, b = Transmitter("r", phase_octet=native.phase_octet), Transmitter("r")
+        # Both initial polarities and all bit patterns, including flags/escapes.
+        for start in (1, -1):
+            for sender in (a, b):
+                sender.signal, sender.phase = None, start
+                sender.pending.extend(bytes(range(256)))
+            for _ in range(BPS * 8 * 257):
+                self.assertEqual(a.emit(Signal.R_FLAG), b.emit(Signal.R_FLAG))
+
+    def test_bad_native_ms_is_not_acknowledged_by_the_bench(self):
         from ghs_pcm import NegotiationTimeout
         from tools.nokia.ghs import pcm_transaction
+        from tools.nokia.ghs_framing import NativeFraming
 
-        def damaged_ms(segment):
-            wire = bytearray(frame(segment))
+        encode = NativeFraming.encode
+
+        def damaged_ms(codec, segment):
+            wire = bytearray(encode(codec, segment))
             if segment[0] == g.Message.MS:
-                wire[4] ^= 1  # Damage revision octet after FCS has been generated.
+                wire[4] ^= 1
             return bytes(wire)
 
-        with patch("ghs_pcm.frame", side_effect=damaged_ms):
+        with patch.object(NativeFraming, "encode", damaged_ms):
             with self.assertRaisesRegex(NegotiationTimeout,
                                         "remote=wait_selection_ack, central=wait_ms"):
                 pcm_transaction(self.image)
+
+    def test_nokia_rejects_noisy_wire_with_damaged_cl_crc(self):
+        from ghs import frame
+        from ghs_pcm import NegotiationTimeout
+        from tools.nokia.ghs import pcm_transaction
+        from tools.nokia.ghs_framing import NativeFraming
+
+        rejected = []
+        decode = NativeFraming.decode
+
+        def capture_reject(codec, wire):
+            try:
+                return decode(codec, wire)
+            except ValueError:
+                rejected.append(wire)
+                raise
+
+        def damaged_cl(segment):
+            wire = bytearray(frame(segment))
+            if segment[0] == g.Message.CL:
+                wire[4] ^= 1
+            return bytes(wire)
+
+        with patch("ghs_pcm.frame", side_effect=damaged_cl), patch.object(
+                NativeFraming, "decode", capture_reject):
+            with self.assertRaisesRegex(NegotiationTimeout, "remote=wait_cl, central=wait_cap_ack"):
+                pcm_transaction(self.image, noise=0.025)
+        self.assertIn(damaged_cl(g.encode_modes(g.Message.CL, {"A": g.DEFAULT_CAPABILITIES})),
+                      rejected)
 
     def test_non_standard_field_sets_identification_bit(self):
         from tools.nokia.ghs import Configuration, NativeHandshake

@@ -5,7 +5,7 @@ from itertools import islice
 import random
 
 import clock_recovery
-from ghs import CARRIER_SETS, FS, carriers, REVERSAL, SPS, BitLane, correlators, frame, project, table
+from ghs import CARRIER_SETS, FS, carriers, REVERSAL, SPS, BitLane, correlators, frame, project, table, unframe
 from ghs_negotiation import ANNEX_OPTION, AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_startup import FLAG, GALF, Signal, Startup
 
@@ -33,7 +33,9 @@ WORDS = {octet: rotations(octet) for octet in (GALF, FLAG)}
 
 
 class Transmitter:
-    def __init__(self, side, annex="A"):
+    def __init__(self, side, annex="A", *, phase_octet=None):
+        self.phase_octet = phase_octet
+        self.phase_bits = 0
         self.positive = tuple(table(side, annex))
         self.negative = tuple(-x for x in self.positive)
         self.signal = None
@@ -64,13 +66,17 @@ class Transmitter:
                     return ZERO
                 else:
                     self.octet = OCTETS[signal]
-            if self.octet & (1 << bit):
+                if self.phase_octet is not None:
+                    self.phase_bits = self.phase_octet(self.octet, self.phase < 0)
+            if self.phase_octet is not None:
+                self.phase = -1 if self.phase_bits & (1 << bit) else 1
+            elif self.octet & (1 << bit):
                 self.phase *= -1
         return self.positive if self.phase > 0 else self.negative
 
 
 class Receiver:
-    def __init__(self, peer_side, recover_clock=False, annex="A"):
+    def __init__(self, peer_side, recover_clock=False, annex="A", *, decode_frame=unframe):
         self.side = peer_side
         self.annexes = annex
         self.listen = carriers(peer_side, annex)
@@ -91,7 +97,7 @@ class Receiver:
         self.valid = [0] * BPS
         self.found = None
         self.found_at = -1000
-        self.frames = [BitLane() for _ in range(BPS)]
+        self.frames = [BitLane(decode_frame) for _ in range(BPS)]
         self.segment = None
         self.last_segment = None
         self.last_segment_at = -BPS
@@ -299,8 +305,11 @@ class Modem:
                             if transaction is None else transaction)
         # Send and listen on the carrier sets of every mode on offer (§6.1).
         offered = "".join(self.negotiation.modes)
-        self.tx = Transmitter(side, offered)
-        self.rx = Receiver("c" if side == "r" else "r", recover_clock, offered)
+        codec = getattr(self.negotiation, "codec", None)
+        self.tx = Transmitter(side, offered, phase_octet=getattr(codec, "phase_octet", None))
+        self._encode = codec.encode if codec is not None else frame
+        self.rx = Receiver("c" if side == "r" else "r", recover_clock, offered,
+                           decode_frame=codec.decode if codec is not None else unframe)
         self.clear_at = None
         self.done = False
         self.epoch_samples = 0
@@ -324,10 +333,10 @@ class Modem:
         transaction.heard = self.rx.heard
         if transaction.state == "idle":
             for segment in transaction.start(now):
-                self.tx.pending.extend(frame(segment))
+                self.tx.pending.extend(self._encode(segment))
         if self.rx.segment is not None:
             for segment in transaction.receive(now, self.rx.segment):
-                self.tx.pending.extend(frame(segment))
+                self.tx.pending.extend(self._encode(segment))
 
         if transaction.state == "send_cleardown" and self.clear_at is None:
             self.tx.pending.extend([GALF] * 4)
@@ -435,7 +444,8 @@ def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, 
     Each capabilities argument is AnnexA options for `annex`, or an ordered
     {annex: options} of modes to offer. The remote selects the first of its
     modes that both ends offer and whose carrier set it heard. A supplied
-    remote_transaction replaces that message layer, not framing or PCM.
+    remote_transaction replaces that message layer and can provide a frame
+    codec; startup, alignment and PCM remain in the bench.
     """
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),

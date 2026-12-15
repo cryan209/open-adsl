@@ -6,8 +6,8 @@ standard and non-standard information fields. This probe constructs those
 objects with the image's own constructors, lets HsCapabilities read a
 synthetic modem configuration through the image's getters, and then composes
 and decomposes messages with the image's code. The host supplies only heap
-allocation, a segment pool and the configuration words below. Firmware owns the message octets, not line timing or framing. The optional
-PCM bench adds startup, framing/FCS, DBPSK and cleardown outside the guest.
+allocation, a segment pool and the configuration words below. The optional PCM bench uses firmware message and frame codecs and TX phase
+encoding; the bench supplies startup, waveform I/O, RX alignment and cleardown.
 """
 from __future__ import annotations
 from argparse import ArgumentParser
@@ -227,8 +227,10 @@ class PcmTransaction:
 
     def __init__(self, native):
         from ghs_negotiation import AnnexA
+        from .ghs_framing import NativeFraming
 
         self.native = native
+        self.codec = NativeFraming(native)
         self.annex = "A"
         self.modes = {"A": AnnexA.R_ACK2 | AnnexA.ATM} if native.config.dmt else {"A": AnnexA(0)}
         self.selection = AnnexA(0)
