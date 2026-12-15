@@ -1098,10 +1098,22 @@ Two pieces of firmware behaviour decide this schedule:
   with reason busy and counts it in X:3aff. The deferral follows G.993.2: the
   initiator abandons the request and may send it again.
 
-Open: inside the window the OT holds a planned request for hundreds of
-symbols before sending it: 1,100 to 1,511 here, and 530 to 702 in another
-run. Once the window has closed it sends within two symbols. The RT answers
-about 67 symbols after a request arrives.
+The OT holds the first request from 1,100 to 1,511 because of its own EOC
+traffic, not the RT's window:
+
+- **Polling:** the OT polls the RT with PMD Test Parameter Block Reads
+  (`81 05 0000 001f`, subcarrier groups 0–31). It sent one at 1,058.
+- **Send scheduler:** while a transaction is open (X:31 bit 5), the OT's EOC
+  send scheduler (P:90d7) holds a planned request (Y:20 bit 2). The
+  scheduler skips its pacing countdown X:3f68 only for that request.
+- **The reply:** the RT queued a valid 136-octet Block Read ACK at 1,202
+  (`81 84`, Hlog time and 32 values, QLN time and 32, SNR time and 32). The
+  upstream message channel carries 16.8 kbit/s, or 0.525 octets per symbol
+  (G = 1, T = 2, M = 1, L = 1,265, N_FEC = 129). That much framed overhead
+  takes about 270 symbols, plus the interleaver delay (D = 40).
+- **Release:** the OT received the reply and closed the transaction at
+  1,507, then sent its request at 1,511. The second request, at 42,409, found
+  no transaction open and went out within two symbols.
 
 The runner now accepts `OLR PLAN` between symbols as well as before the
 first one, so a test can post a request at any symbol.
