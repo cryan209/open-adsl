@@ -275,3 +275,38 @@ receive tone detection and bit/octet alignment. This is not a cold boot,
 native SACHEM sample processing, G.dmt training, Showtime or a live copper test.
 The archived ITeX symbol `HsReceiveSoc::doBitByteSync` is a lead for moving
 receive alignment into the guest.
+
+### First G.dmt training gate after G.hs
+
+```sh
+python -m tools.nokia.training "$ROM"
+NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_training
+```
+
+After the firmware-backed G.hs exchange selects Annex A / ATM, the existing
+G.dmt ATU-C sends C-PILOT1 over a delayed, noisy simulated line. The Nokia ARM
+starts its pilot detector (Thumb `0x2074c`), programs the monitor (`0x1ab5`)
+and requests 32 unprefixed DMT symbols. The bench correlates the received PCM
+on tone 64 (276 kHz), publishes the complex sum and mean tone power in the
+emulated SACHEM aperture, and supplies a unity-gain dBFS calibration in place
+of the hardware AGC power conversion. The bench does not set a pilot flag.
+
+The original logger reader (`0x12c20`) reads signed 24-bit real/imaginary sums
+from `0x2200/02/04`. It reconstructs power from the halfwords at
+`0x2206/0x2900/0x2902`; the final low byte is the separate status. The
+original detector (`0x20a08`, with constants from its dispatcher) decides
+whether the tone is present. On success, the original training callback
+(`0x31154`) cancels the pilot timeout, asks for monitor event 6, writes
+`0x1a35` and requests a transparent demapper. The harness records the
+scheduler/demapper calls rather than emulating those services. Adjacent tones,
+noise, and an on-frequency tone with phase alternating each DMT symbol do
+not cause this transition.
+
+The rest of the hybrid test uses the **software** ATU-R, including REVERB,
+channel analysis, bit loading, and data. On the fixture line the two ends
+reach simulated Showtime at **7,616 / 544 kbit/s** and deliver one 256-byte
+AAL5 datagram exactly in each direction. Those are bench-selected rates, not
+Nokia firmware rates. There is no autonomous boot or copper interoperability
+claim. The next native step is the monitor-completion handler (`0x31210`);
+its pilot logger reads use the same bus routines, but the subsequent
+equalizer/channel state and software interrupt scheduling are not modeled.

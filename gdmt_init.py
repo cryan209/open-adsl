@@ -1426,6 +1426,7 @@ class Remote(Endpoint):
 
     def __init__(self, *args):
         super().__init__(*args)
+        self.pilot_detector = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1621,7 +1622,7 @@ class Remote(Endpoint):
 
     # ATU-R receiver ----------------------------------------------------------
     def receive(self):
-        pilot = Detector("pilot", self.annex)
+        pilot = self.pilot_detector or Detector("pilot", self.annex)
         while True:
             block = self.rx_pos // N
             if pilot.push((yield ("read", N))):
@@ -1869,12 +1870,14 @@ def _simulate(c, r, stop, limit):
 
 def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay=None,
                gain=1.0, reverse_gain=None, noise=0.0, profile=Profile(), until="showtime",
-               clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None):
+               clock_rates=None, mute_samples=None, line_noise=None, rx_agc=None,
+               remote_pilot_factory=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
     reverse_ values the downstream path. With until="training" the run stops
     at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
+    An optional remote_pilot_factory replaces only the initial pilot detector.
     """
     if profile.annex not in ("A", "B"):
         raise ValueError("initialization supports Annex A or B")
@@ -1916,6 +1919,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         up.clock_training = down.clock_training = profile.clock_start == "acquisition"
     c = Central(selection, profile, up, down, trace)
     r = Remote(profile, down, up, trace)
+    if remote_pilot_factory is not None:
+        r.pilot_detector = remote_pilot_factory()
     if up.clock_training and profile.clock_recovery and clock_rates:
         for end in (c, r):
             end.training_rate = clock_rates[end.side]
