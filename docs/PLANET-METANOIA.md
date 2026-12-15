@@ -377,6 +377,35 @@ been installed. Trace the guest's activation path and its inputs before
 trying to feed real symbols. This diagnostic only supplies counter
 samples and IRQs; it does not start training or pass line samples.
 
+### Activation after sustained line ticks
+
+The return-only hooks on the first completion are normal. The guest
+decrements its own `X:20` countdown on each receive completion and
+advances its table when the count reaches zero. With
+`--probe-activation-clock`, the trace queues up to 1,300 TX/RX pairs
+at the native dispatcher, waits for stack restoration between
+interrupts, and reuses the fixed counter fixtures on each RX. As in
+the post-PMD clock, the synthetic line drains the previous TX latch
+before the next TX. Ticks count completed event pairs; this is not a
+wall-clock model and does not deliver a sampled signal.
+
+| Award role | First non-idle callbacks | Calibration hands off to start gate | Wait gate |
+|---|---:|---:|---|
+| OT | 250 | 1175 | `P:00315a`, bit 1 of `X:003c1c` |
+| RT | 251 | 1176 | `P:0031b7`, bit 1 of `X:003c19` |
+
+Both images install the first non-idle callbacks themselves and run
+through the calibration control flow. The control flow can finish
+with the synthetic inputs; the result is not validated calibration.
+Both then reach and repeatedly take the branch on the unset start
+flag. No PCs, callback pointers, or activation flags are forced.
+A static OT lead is the command dispatcher at `P:0031ae`: table index
+3 at `P:003111` selects `P:00314d`, which sets that bit. The receive
+path can also set the bit when its own input conditions are satisfied.
+The next task is to validate which external transaction or receive
+indication the board uses to request start from this state. The trace
+has not reached G.hs, training, or SHOWTIME from reset.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
@@ -421,6 +450,8 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
 #   --probe-first-symbol --probe-symbol-latches --probe-rx-mailbox
 # Then optionally append --probe-rx-counters=low (or high),
 # and --probe-rx-line-counters to trace the complete first RX handler.
+# With all of those options, add --probe-activation-clock and use a
+# 1000000-dispatch budget to reach the post-calibration start gate.
 ```
 
 An `unsupported external` stop intentionally returns exit status 6 and

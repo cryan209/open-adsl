@@ -519,6 +519,7 @@ int main(int argc, char** argv) {
     bool probeTransfer = false, probePacked = false, probeFffd = false;
     bool probeFff8 = false, probeFff0Clear = false, probeFff0Memory = false, probeXControl = false, probeYCommand = false, probeYReady = false, probeYReconfigure = false, probeYRxEvent = false;
     bool probeFirstSymbol = false, probeSymbolLatches = false, probeRxMailbox = false;
+    unsigned activationTicks = 0;
     unsigned counterFixture = 0;
     bool probeLineCounters = false;
     unsigned readyLimit = 0, fffdCount = 0, fffdUploadCount = 0;
@@ -551,6 +552,7 @@ int main(int argc, char** argv) {
         else if (!counterFixture && strcmp(argv[i], "--probe-rx-counters=low") == 0) counterFixture = 1;
         else if (!counterFixture && strcmp(argv[i], "--probe-rx-counters=high") == 0) counterFixture = 2;
         else if (!probeLineCounters && strcmp(argv[i], "--probe-rx-line-counters") == 0) probeLineCounters = true;
+        else if (!activationTicks && strcmp(argv[i], "--probe-activation-clock") == 0) activationTicks = 1300;
         else if (!fffdCount && strncmp(argv[i], countPrefix, sizeof(countPrefix) - 1) == 0) {
             fffdCount = parseCount(argv[i] + sizeof(countPrefix) - 1, 1);
             validProbes = fffdCount != 0;
@@ -563,7 +565,7 @@ int main(int argc, char** argv) {
     }
     if ((probePacked && !probeTransfer) || (probeFffd && !probePacked)
             || (fffdCount && !probeFffd) || fffdUploadCount > fffdCount
-            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady) || (probeYRxEvent && !probeYReconfigure) || (probeFirstSymbol && !probeYRxEvent) || (probeSymbolLatches && !probeFirstSymbol) || (probeRxMailbox && !probeSymbolLatches) || (counterFixture && !probeRxMailbox) || (probeLineCounters && !counterFixture)) validProbes = false;
+            || (probeFff8 && !fffdUploadCount) || (probeFff0Clear && !probeFff8) || (probeFff0Memory && !probeFff0Clear) || (probeXControl && !probeFff0Memory) || (probeYCommand && !probeXControl) || (probeYReady && !probeYCommand) || (probeYReconfigure && !probeYReady) || (probeYRxEvent && !probeYReconfigure) || (probeFirstSymbol && !probeYRxEvent) || (probeSymbolLatches && !probeFirstSymbol) || (probeRxMailbox && !probeSymbolLatches) || (counterFixture && !probeRxMailbox) || (probeLineCounters && !counterFixture) || (activationTicks && !probeLineCounters)) validProbes = false;
     bool boot = (argc == 3 || (yBlocks && validProbes)) && strcmp(argv[1], "--boot") == 0;
     if (boot) {
         char* end;
@@ -583,6 +585,7 @@ int main(int argc, char** argv) {
                         "       --probe-rx-mailbox requires --probe-symbol-latches\n"
                         "       --probe-rx-counters=low|high requires --probe-rx-mailbox\n"
                         "       --probe-rx-line-counters requires --probe-rx-counters\n"
+                        "       --probe-activation-clock requires --probe-rx-line-counters\n"
                         "       plus at most one of\n"
                         "       --probe-xenos-ready-once or --probe-xenos-ready-table\n");
         return 1;
@@ -635,8 +638,9 @@ int main(int argc, char** argv) {
     unsigned linePollPC = 0xffffff, linePollReads = 0;
     bool dispatcherReported = false;
     constexpr TWord vectors[] = {0x36, 0x18};
-    unsigned dispatcherPC = 0, irqIndex = 0, irqAt = 0;
-    bool irqActive = false, irqHandlerSeen = false, countersReported = false;
+    unsigned dispatcherPC = 0, irqIndex = 0, irqAt = 0, tick = 0;
+    TWord lastActivationSlot = 0;
+    bool irqActive = false, irqHandlerSeen = false, countersReported = false, activationWaitReported = false;
     TWord irqSP = 0, irqFrame = 0;
     for (unsigned i = 1; i <= steps; ++i) {
         auto pc = cpu.getPC().toWord();
@@ -647,10 +651,25 @@ int main(int argc, char** argv) {
                        i, vectors[irqIndex], mem.get(MemArea_Y, 0x3ee9), mem.get(MemArea_Y, 0x18));
                 irqActive = false;
                 ++irqIndex;
+                if (activationTicks && irqIndex == std::size(vectors)) {
+                    ++tick;
+                    const auto slot = mem.get(MemArea_X, 0x21);
+                    if (tick == 1 || tick == activationTicks || tick % 50 == 0 || slot != lastActivationSlot)
+                        printf("ACTIVATION-TICK tick=%u X:20=%06x X:21=%06x X:22=%06x X:2a=%06x\n",
+                               tick, mem.get(MemArea_X,0x20), slot, mem.get(MemArea_X,0x22),
+                               mem.get(MemArea_X,0x2a));
+                    lastActivationSlot = slot;
+                    if (tick < activationTicks) irqIndex = 0;
+                }
                 irqAt = i + 1;
             }
             if (!irqActive && irqIndex < std::size(vectors) && i >= irqAt) {
                 const auto vector = vectors[irqIndex];
+                // The synthetic line has drained the previous TX latch, as
+                // the post-PMD clock does. The guest still owns its countdown
+                // and callback pointers; do not manufacture a start request.
+                if (activationTicks && vector == 0x36 && tick)
+                    mem.set(MemArea_Y, 0x18, mem.get(MemArea_Y, 0x18) & 0x7fffff);
                 const bool accepted = cpu.injectInterrupt(vector);
                 printf("LINE-IRQ step=%u pc=%06x vector=%02x level=%d mask=%u accepted=%u Y:003ee9=%06x\n",
                        i, pc, vector, static_cast<int>(cpu.getInterruptLevel(vector)),
@@ -661,6 +680,7 @@ int main(int argc, char** argv) {
                     // the line samples or forcing a training callback.
                     mem.set(MemArea_Y, 0x3ee9, 1);
                     bus.counterArmed = true;
+                    if (activationTicks) bus.counterReads = bus.lineCounterReads = 0;
                     printf("LINE-DMA-POST step=%u Y:003ee9 = 000001 (synthetic completion)\n", i);
                 }
                 irqSP = cpu.regs().sp.var;
@@ -689,6 +709,13 @@ int main(int argc, char** argv) {
         bus.step = i;
         cpu.execInterpreter();
         auto next = cpu.getPC().toWord();
+        if (activationTicks && !activationWaitReported && op == 0x0cc481
+            && (pc == 0x315a || pc == 0x31b7) && next == pc + 13) {
+            activationWaitReported = true;
+            const TWord gateAddress = mem.get(MemArea_P, pc - 1);
+            printf("ACTIVATION-WAIT tick=%u pc=%06x X:%06x=%06x missing bit 1\n",
+                   tick + 1, pc, gateAddress, mem.get(MemArea_X, gateAddress));
+        }
         if (!countersReported && bus.counterReads == 6) {
             countersReported = true;
             printf("RX-TOTALS step=%u OT=%06x,%06x RT=%06x,%06x\n", i,

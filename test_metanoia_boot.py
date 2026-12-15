@@ -25,7 +25,8 @@ class BootTraceTests(unittest.TestCase):
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
                                     'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH ', 'LINE-IRQ ', 'LINE-IRQ-ENTER ',
                                     'LINE-IRQ-RETURN ', 'LINE-REG ', 'LINE-DMA-POST ',
-                                    'RX-COUNT ', 'RX-TOTALS ', 'RX-LINE-COUNT ', 'RX-CALLBACK '))]
+                                    'RX-COUNT ', 'RX-TOTALS ', 'RX-LINE-COUNT ', 'RX-CALLBACK ',
+                                    'ACTIVATION-TICK ', 'ACTIVATION-WAIT '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -351,6 +352,32 @@ class BootTraceTests(unittest.TestCase):
                 self.assertTrue(callbacks[-1].endswith(f'target={service:06x} entry=0bf080'))
                 self.assertTrue(any(e.endswith('vector=18 Y:003ee9=000000 Y:000018=800000')
                                     for e in events if e.startswith('LINE-IRQ-RETURN ')))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_cold_activation_clock_reaches_guest_start_gate(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol', '--probe-symbol-latches', '--probe-rx-mailbox',
+                 '--probe-rx-counters=low', '--probe-rx-line-counters', '--probe-activation-clock')
+        package = AWARD.read_bytes()
+        for role, milestones, gate in (
+            ('ot', ['tick=250 X:20=000000 X:21=000a74 X:22=000a81 X:2a=003aa1',
+                    'tick=1175 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3',
+                    'tick=1300 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3'],
+             'tick=1176 pc=00315a X:003c1c=000000 missing bit 1'),
+            ('rt', ['tick=251 X:20=000000 X:21=000a7e X:22=000a8b X:2a=003ed6',
+                    'tick=1176 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8',
+                    'tick=1300 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8'],
+             'tick=1177 pc=0031b7 X:003c19=000000 missing bit 1'),
+        ):
+            with self.subTest(role=role):
+                events = self.trace(decode(package, role), *flags, steps=1000000, status=5)
+                for milestone in milestones:
+                    self.assertIn('ACTIVATION-TICK '+milestone, events)
+                self.assertIn('ACTIVATION-WAIT '+gate, events)
+                self.assertEqual(sum(e.startswith('LINE-IRQ-RETURN ') and 'vector=18' in e
+                                     for e in events), 1300)
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):
