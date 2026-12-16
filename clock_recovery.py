@@ -75,8 +75,11 @@ class Waveform:
             index = (index + 1) % (N * _UPSAMPLE)
             phase = 0
         self.grid()
-        value = sum(x * w for x, w in zip(self._grid[index:index + 8],
-                                          _interpolation_weights(phase)))
+        # Match the Rust wave() tap order. Python 3.12+ sum() compensates
+        # floating-point error, which changes some fractional samples by an ulp.
+        value = 0.0
+        for x, w in zip(self._grid[index:index + 8], _interpolation_weights(phase)):
+            value += x * w
         if self.clip_level is not None:
             value = max(-self.clip_level, min(self.clip_level, value))
         return value
