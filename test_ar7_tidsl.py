@@ -292,6 +292,19 @@ class ResetTests(unittest.TestCase):
         self.assertEqual([payload for _, payload in complete.segments], [clr.hex()])
         self.assertEqual(late.segments, [])
 
+    def test_monitor_does_not_relabel_transaction_zero_runs_as_startup_tone(self):
+        from ghs import Signal
+        from ghs_pcm import Transmitter
+        monitor = UpstreamMonitor()
+        tx = Transmitter("r")
+        tx.pending.extend(b"~~" + bytes(4))
+        for i in range(6 * 64):
+            block = tuple(round(x * 4096) for x in tx.emit(Signal.R_FLAG)[::2])
+            monitor.observe(i + 1, block)
+        observed = [signal for _, signal in monitor.events]
+        self.assertIn(Signal.R_FLAG.value, observed)
+        self.assertNotIn(Signal.R_TONE.value, observed)
+
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
         for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),
