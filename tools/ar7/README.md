@@ -567,3 +567,20 @@ guest. The native code also points register 0x02010040 at each 0x1120
 codeword buffer and writes 0x21ff to 0x02010000. These are candidates
 for a missing accelerator operation; the trace alone does not prove
 their hardware meaning.
+
+Moving the software peer's sync waveform one IRQ later (swapping it
+with the immediately following data waveform) removed the first burst
+without changing payload order or decoder logic. In that replay, all
+63 captured data blocks from IRQ 37705 through 37769 matched (14,994
+bytes). The sync slot was excluded, and the capture still lacked one
+record at IRQ 37719. The last 50 data blocks in that span were
+consecutive with no missing record.
+
+Later errors remained with timing fixed. The independent receiver
+traced one to input IRQ 37767: two PCM samples clipped at the bench's
+signed-16-bit conversion and 57 of 255 decoded line bytes differed.
+The same recorded peer replay had four affected symbols (183 bad
+bytes total); both halving the pre-FFT gain with matching receiver
+normalization and widening the intermediate PCM eliminated all 183
+in the independent decoder. This is a software input-path control,
+not yet a complete native downstream pass.
