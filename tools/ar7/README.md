@@ -360,3 +360,11 @@ spans agreed on polarity in their overlap; the late span starts within
 the flag preamble and has only two complete opening flags. That confirms
 the transmitted payload and checksum without treating a partial-preamble
 capture as a validated frame at the software peer.
+
+A fresh monitor started before the full upstream preamble decoded and
+validated the CLR from the native waveform at relative frame 2,011. The
+reactive ATU-C peer recognised it as CLR and queued its CL in the same
+frame, for transmission at the next whole flag boundary. That is a
+confirmed waveform-level capability request and a peer reply in progress;
+it does not yet show that the guest accepted CL, completed G.hs, or
+entered the G.dmt data phase.
