@@ -6,6 +6,13 @@ No firmware is executed, flashed or included in Git. SHA-256 checks pin the file
 inspected here. Only the driver hash was independently matched to a published
 [OpenWrt build recipe](https://github.com/openwrt/openwrt/blob/main/package/kernel/lantiq/ltq-vdsl-vr9/Makefile).
 
+Separate ADSL firmware studies (not inputs to `firmware_reference.py`):
+
+- [Nokia M1122 and M11x2 family: native SNR selection, trellis arithmetic and training schedules](NOKIA-M-SERIES.md)
+
+- [DSL-502T modem: TI AR7 line DSP, AU and NZ builds](DLINK-DSL-502T.md)
+- [DAS-3248 DSLAM: exchange-side G24 firmware](DLINK-DAS-3248.md)
+
 ## DrayTek Vigor 130
 
 Get [3.8.5.1 STD, modem 8 and modem 9](https://www.draytek.com.au/support/downloads/vigor130/).
