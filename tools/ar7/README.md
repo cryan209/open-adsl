@@ -529,3 +529,41 @@ captured damaged blocks and one missing DMA arm (frame 37719), then
 Corruption therefore begins before the frame-37719 register stop and
 cannot be explained solely by that read or by counting the stale
 sync-frame buffer as a new block.
+
+### Localizing the first downstream burst
+
+In the longer baseline, two more bursts began at IRQs 37770 and 37839.
+Both began nine IRQs before the next scheduled receive-side sync slot.
+These starts alone do not identify the input symbol: the depth-32
+deinterleaver releases the affected bytes later.
+
+A focused replay recorded the 255-byte writes at firmware PC 0x10c0 and
+the deinterleaved codewords at 0x1120. The software decoder recovered
+the transmitted line bytes from the same quantized receive FFT input.
+The native 0x10c0 writes matched those bytes at IRQ 37708 and IRQs
+37711–37715. At IRQ 37709 the exchange sent its sync symbol, but the
+firmware wrote 255 bytes to the data ring anyway. At IRQ 37710 the
+exchange sent data and the firmware did not advance that ring.
+
+Substituting the 255 native bytes from IRQ 37709 for the missing data
+at IRQ 37710 in the software deinterleaver exactly reproduced the
+firmware's observed 0x1120 output: codeword 36 clean, then codewords
+37–42 with 7 to 8 altered bytes each. The software Reed–Solomon decoder
+corrected those codewords. This localizes the first error to the bench's
+receive-symbol timing and exposes a second discrepancy: the firmware
+replay did not deliver equally corrected payload to DMA. The reason is
+not yet known. This trace does not diagnose every later burst.
+
+The reference test uses the negotiated framing (238 bearer bytes,
+one overhead byte, 16 parity bytes, depth 32). One completely corrupted
+data symbol is corrected; two adjacent corrupted symbols produce a
+30-block burst with the observed 231, 223, 215 byte-position progression.
+That two-symbol control illustrates the geometry; it is not a diagnosis
+of two corrupt native symbols.
+
+For DMA buffers 37713–37725 that armed, simply descrambling the affected
+codewords without correction reproduced every byte written by the
+guest. The native code also points register 0x02010040 at each 0x1120
+codeword buffer and writes 0x21ff to 0x02010000. These are candidates
+for a missing accelerator operation; the trace alone does not prove
+their hardware meaning.

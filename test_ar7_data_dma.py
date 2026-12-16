@@ -1,4 +1,7 @@
 import unittest
+from random import Random
+
+import gdmt_data
 
 from tools.ar7.data_dma import ARM, Buffer, RX_ARM, RX_POINTER, TX_ARM, TX_POINTER, armed_buffers, compare_payload
 
@@ -8,6 +11,42 @@ def writes():
     return [(0x3bc0, RX_POINTER, 0x8000e951), (0x3be4, RX_ARM, 238),
             (0x3bfc, RX_ARM, ARM | 238), (0x3b2c, TX_POINTER, 0x8000e901),
             (0x3b4c, TX_ARM, 35), (0x3b64, TX_ARM, ARM | 35)]
+
+
+class DownstreamBurstReferenceTests(unittest.TestCase):
+    def test_rs_budget_for_one_or_two_corrupt_interleaved_symbols(self):
+        # 502T AU replay: 238 bearer bytes, 1 overhead, 16 parity,
+        # one 255-byte codeword per data symbol, interleave depth 32.
+        config = gdmt_data.framing(3, (0,), (238,), 1, 0, 16, 32)
+        framer = gdmt_data.Framer(config)
+        rng = Random(7)
+        payload = [rng.randbytes(238) for _ in range(140)]
+        line = [framer.push(interleaved=block) for block in payload]
+
+        def receive(corrupt):
+            receiver = gdmt_data.Deframer(config)
+            differences = {}
+            reports = 0
+            for i, symbol in enumerate(line):
+                if i in corrupt:
+                    symbol = bytes(byte ^ 0xff for byte in symbol)
+                for report in receiver.push(symbol):
+                    reports += 1
+                    bad = compare_payload(payload[report.frame], report.bearer).mismatches
+                    if bad:
+                        self.assertTrue(report.uncorrectable)
+                        differences[report.frame] = bad
+            self.assertGreater(reports, 68)
+            return receiver.count("corrected"), differences
+
+        self.assertEqual(receive(()), (0, {}))
+        self.assertEqual(receive((68,)), (255, {}))
+        _, burst = receive((68, 69))
+        self.assertEqual(tuple(burst), tuple(range(39, 69)))
+        self.assertEqual(burst[39][0], 231)
+        # Ignore descrambler spillover wrapping into the next payload.
+        self.assertEqual(min(i for i in burst[40] if i > 3), 223)
+        self.assertEqual(min(i for i in burst[41] if i > 3), 215)
 
 
 class DataDmaTraceTests(unittest.TestCase):
