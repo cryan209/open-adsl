@@ -4,7 +4,7 @@ import struct
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
-from tools.ar7.line import pcm_block, replay, waveform
+from tools.ar7.line import pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -142,6 +142,47 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(first[512:], wave[:32])
         self.assertEqual(second[:16], wave[32:48])
         self.assertNotEqual(second[:16], wave[:16])
+
+    def test_galf_phase_change_uses_sample_offset_across_banks(self):
+        rate = 2208000
+        samples = (100,) * 544
+        self.assertEqual(phase_block(samples, 19, "galf", 20, rate), samples)
+        self.assertEqual(phase_block(samples, 20, "galf", 20, rate), (-100,) * 544)
+        # Both the first and second GALF bits leave phase negative.
+        self.assertEqual(phase_block(samples, 27, "galf", 20, rate), (-100,) * 544)
+        # At the eighth bit the phase flips back, inside a DMA bank.
+        self.assertEqual(phase_block(samples, 72, "galf", 20, rate),
+                         (-100,) * 384 + (100,) * 160)
+        self.assertEqual(phase_block(samples, 20, "drop", 20, rate), (0,) * 544)
+
+    def test_tx_tap_requires_the_original_store_in_the_output_window(self):
+        trace = [(0x4ec, 0, "STH [8000cc34]=0000fffe"),
+                 (0x4ec, 0, "STH [8000ce54]=00007fff"),
+                 (0x4e8, 0, "STH [8000cc36]=00007fff"),
+                 (0x4ec, 0, "STH [8000cd44]=00000000")]
+        self.assertEqual(tx_copy_samples(trace), (-2, 0))
+
+    def test_tx_carrier_rank_is_independent_of_polarity(self):
+        from math import cos, tau
+        bins = (9, 17, 25)
+        samples = tuple(round(1000 * sum(cos(tau * k * i / 128) for k in bins))
+                        for i in range(128))
+        self.assertEqual(tx_tone_bins(samples), bins)
+        self.assertEqual(tx_tone_bins(tuple(-v for v in samples)), bins)
+        self.assertEqual(tx_tone_bins((0,) * 128), ())
+
+    def test_subah_scales_linear_and_circular_offsets(self):
+        for operation, src2, base, mode, expected in (
+                (0x35, 0, 1600, 0, 1598),
+                (0x37, 4, 0x80000100, 1 | (3 << 16), 0x8000010e)):
+            instruction = (src2 << 18) | (3 << 13) | (operation << 7) | 0x40
+            data = struct.pack("<I", instruction)
+            cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+            cpu.reg[0][src2], cpu.reg[0][3], cpu.amr = base, 1, mode
+            if operation == 0x37:
+                cpu.reg[0][src2] += 4
+            cpu.step()
+            self.assertEqual(cpu.reg[0][0], expected)
 
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4

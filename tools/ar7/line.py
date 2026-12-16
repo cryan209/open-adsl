@@ -6,11 +6,11 @@ carrier recognition. The AFE clock/routing is a bench hypothesis.
 from argparse import ArgumentParser
 from copy import deepcopy
 from dataclasses import dataclass
-from math import cos, tau
+from math import cos, sin, tau
 from pathlib import Path
 from struct import pack
 
-from ghs import CARRIERS, FS
+from ghs import CARRIERS, FS, GALF, SPS
 
 from .activation import run
 from .overlay import (MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -19,6 +19,9 @@ from .tidsl import parse
 
 BANK_SAMPLES = 544
 STATE = 0x80007FFC
+PHASE_CASES = ("steady", "invert", "galf", "drop")
+TX_COPY = 0x4EC
+TX_LIMIT = (0x8000CC34, 0x8000CE54)
 PULSE_READS = frozenset((0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414))
 CASES = {"quiet": (), "c-tones": CARRIERS["c"], "offset": (39, 55, 63),
          "pilot": (64,)}
@@ -43,6 +46,52 @@ def pcm_block(wave, frame, onset=0, samples=BANK_SAMPLES):
     return tuple(wave[(start + i) % len(wave)] for i in range(samples))
 
 
+def phase_block(values, frame, case, after, rate):
+    """Change only peer PCM, aligned to the continuous sample clock."""
+    if case not in PHASE_CASES or not 0 <= after or rate not in (FS, 2 * FS):
+        raise ValueError("expected a known phase probe, frame and sample clock")
+    if frame < after or case == "steady":
+        return values
+    if case == "invert":
+        return tuple(-v for v in values)
+    if case == "drop":
+        return (0,) * len(values)
+    symbol_samples = SPS * (rate // FS)
+    period = []
+    phase = 1
+    for bit in range(8):
+        if GALF & (1 << bit):
+            phase = -phase
+        period.append(phase)
+    # GALF has even parity, so each repeated octet starts at the same phase.
+    start = (frame - after) * len(values)
+    return tuple(v * period[((start + i) // symbol_samples) % 8]
+                 for i, v in enumerate(values))
+
+
+def tx_copy_samples(trace):
+    """Observe the identified native copy, not the RX bank filled by the bench."""
+    samples = []
+    for pc, _, op in trace:
+        if pc == TX_COPY and op.startswith("STH ["):
+            dst = int(op[5:13], 16)
+            if TX_LIMIT[0] <= dst < TX_LIMIT[1]:
+                raw = int(op[15:], 16) & 0xffff
+                samples.append(raw if raw < 0x8000 else raw - 0x10000)
+    return tuple(samples)
+
+
+def tx_tone_bins(samples, count=3):
+    """Rank bins over a native 128-sample output block (one candidate grid period)."""
+    if len(samples) != 128 or not any(samples):
+        return ()
+    def energy(k):
+        real = sum(v * cos(tau * k * i / 128) for i, v in enumerate(samples))
+        imag = sum(v * sin(tau * k * i / 128) for i, v in enumerate(samples))
+        return real * real + imag * imag
+    return tuple(sorted(sorted(range(1, 64), key=energy, reverse=True)[:count]))
+
+
 @dataclass(frozen=True)
 class Result:
     frames: int
@@ -54,9 +103,17 @@ class Result:
     candidate: int
     pc: int
     reason: str
+    state7_tx_samples: int
+    state7_tx_nonzero: int
+    first_tx_bins: tuple
+    tx_flips: tuple
+    first_tx_silence: int
+    first_tx_restart: int
+    peer_onset: int
 
 
-def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000):
+def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
+           phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -65,13 +122,19 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     last_state = cpu.guest_byte(STATE)
     last_replies = mailbox_replies(cpu)
     matching_reads = contribution_sum = rejected = accepted = completed = 0
+    tx_samples = tx_nonzero = first_silence = first_restart = 0
+    first_tx_bins = previous = ()
+    flips = []
+    effective_onset = None if respond_to_tx else onset
     reason = "frame count reached"
     for frame in range(frames):
         del cpu.trace[:]
         del cpu.probe_reads[:]
         bank = next_frame(cpu)
         base = 0x8000CE54 + 1088 * (1 - bank)
-        values = pcm_block(wave, frame, onset, samples)
+        values = phase_block((0,) * samples if effective_onset is None
+                             else pcm_block(wave, frame, effective_onset, samples),
+                             frame, phase_case, phase_after, rate)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
         returned = cpu.irq_returns
         try:
@@ -96,6 +159,25 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                 rejected += op == "CMPEQ A1=00000001"
                 accepted += op == "CMPEQ A1=00000000"
         state = cpu.guest_byte(STATE)
+        emitted = tx_copy_samples(cpu.trace)
+        if any(emitted):
+            if first_silence and not first_restart:
+                first_restart = frame + 1
+            if not first_tx_bins:
+                first_tx_bins = tx_tone_bins(emitted)
+            if previous and len(emitted) == len(previous):
+                if sum(x * y for x, y in zip(previous, emitted)) < 0:
+                    flips.append(frame + 1)
+                    if effective_onset is None and first_tx_bins == CARRIERS["r"]:
+                        effective_onset = frame + 1
+            previous = emitted
+        elif emitted and previous:
+            if not first_silence:
+                first_silence = frame + 1
+            previous = ()
+        if last_state == 7:
+            tx_samples += len(emitted)
+            tx_nonzero += sum(v != 0 for v in emitted)
         if state != last_state:
             transitions.append((frame + 1, last_state, state))
             last_state = state
@@ -106,7 +188,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
         if reason != "frame count reached":
             break
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
-                  contribution_sum, rejected, accepted, cpu.pc, reason)
+                  contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
+                  tuple(flips), first_silence, first_restart,
+                  0 if effective_onset is None else effective_onset + 1)
 
 
 def boot(image):
@@ -135,15 +219,23 @@ def main():
     p.add_argument("--onset", default=0, type=int)
     p.add_argument("--block-size", default=BANK_SAMPLES, type=int, choices=(272, BANK_SAMPLES))
     p.add_argument("--cases", nargs="+", choices=CASES, default=list(CASES)[:3])
+    p.add_argument("--phase-after", default=0, type=int,
+                   help="number of replay frames before changing the peer waveform")
+    p.add_argument("--phase-case", nargs="+", choices=PHASE_CASES, default=["steady"])
+    p.add_argument("--respond-to-tx", action="store_true",
+                   help="hold quiet until native candidate upstream tones reverse phase")
     args = p.parse_args()
-    if not 1 <= args.frames <= 2000 or not 0 <= args.onset < args.frames:
-        p.error("require 1–2000 frames and onset inside replay")
+    if not 1 <= args.frames <= 2000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
+        p.error("require 1–2000 frames with onset and phase change inside replay")
     cpu = boot(parse(args.image.read_bytes()))
     print("Original overlay ready at state 4, without skipped frames.", flush=True)
     for case in args.cases:
-        result = replay(cpu, waveform(case, args.rate, args.level), args.frames, onset=args.onset,
-                        samples=args.block_size)
-        print(f"{case} at {args.rate} samples/s: {result}", flush=True)
+        for phase_case in args.phase_case:
+            result = replay(cpu, waveform(case, args.rate, args.level), args.frames,
+                            onset=args.onset, samples=args.block_size, phase_case=phase_case,
+                            phase_after=args.phase_after, rate=args.rate,
+                            respond_to_tx=args.respond_to_tx)
+            print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
 if __name__ == "__main__":
