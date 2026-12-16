@@ -368,3 +368,8 @@ frame, for transmission at the next whole flag boundary. That is a
 confirmed waveform-level capability request and a peer reply in progress;
 it does not yet show that the guest accepted CL, completed G.hs, or
 entered the G.dmt data phase.
+
+The next downstream frame was not just queued: the guest decoded the CL
+message type (`0x02`) at relative frame 2,267, and its local transaction
+parser entered receive substate 4 on that frame. The rest of that frame,
+its CRC acceptance, and any subsequent ACK/MS are separate checks.
