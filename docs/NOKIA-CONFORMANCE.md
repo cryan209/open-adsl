@@ -153,6 +153,10 @@ gap on this link is −0.78 dB. `test_idle_gain_sets_the_pilot` in
 `test_nokia_conformance.py` calls `0x90cc` directly and pins the grid
 and the −8.
 
+The standalone loader probe in NOKIA-M-SERIES.md packs a unity pilot
+(512) instead. It marks bin 64 inactive and never runs the final
+allocator `0x9f14`, which is the only caller of `0x9abc`.
+
 ### Upstream carriers 30 and 31
 
 The firmware's R-REVERB1 map covers carriers 7–31, as A.2.4.3.1 requires

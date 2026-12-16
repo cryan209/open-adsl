@@ -355,6 +355,32 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual(sorted({idle(x) for x in range(-64, 65)}), [-40, -24, -8, 8, 24, 40])
         self.assertEqual(round(512 * 10 ** (-8 / 16 / 20)), 483)
 
+    def test_probe_pilot_lacks_the_idle_gain(self):
+        from struct import Struct, pack
+        from tools.nokia_m1122 import Channel, modem_images
+
+        images = modem_images((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        guest = Channel(images["late_1"], "late_1")
+        cpu, base, rows, total = guest.cpu, 0x110000, 0x111000, 0x112000
+        cpu.mem_map(base, 0x10000)
+        record = Struct("<BBhhh")      # active, bits, gain, residual, margin
+        cpu.mem_write(rows, record.pack(1, 8, 24, 0, 0) + record.pack(1, 0, 0, 0, 0)
+                      + record.pack(0, 0, 0, 0, 0))
+        # A loaded tone, an active pilot with no bits, an inactive tone, with
+        # the channel fields of the dispatch run: base 0, step 16, offset 8.
+        state = bytearray(0x80)
+        state[0x3C:0x40] = pack("<I", rows)
+        state[0x64:0x6C] = pack("<hhhh", 0, 0, 16, 8)
+        state[0x78:0x7C] = pack("<HH", 13, 2)
+        cpu.mem_write(base, bytes(state))
+        cpu.mem_write(total, pack("<f", 0.0))
+        # 0x9abc is called only by the final allocator 0x9f14, which the
+        # standalone bit_load (0x9b8c) never runs.
+        guest.call(0x9ABC, total, 0, obj=base, limit=100_000)
+        self.assertEqual([r[:3] for r in record.iter_unpack(cpu.mem_read(rows, 24))],
+                         [(1, 8, 24), (1, 0, -8), (0, 0, 0)])
+        self.assertEqual(guest.message_gain(-8), 483)
+
     def test_r_msg_ra_k_omits_overhead_bytes(self):
         from struct import pack
         from tools.nokia.ghs import NativeHandshake, late_slot1

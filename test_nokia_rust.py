@@ -200,8 +200,9 @@ class NokiaRust(unittest.TestCase):
                     spare = sum(r[0] < 14 and s + 40 - thresholds[max(2, r[0] + 1)] >= 96
                                 for s, r in zip(snrs, result) if s is not None)
                     self.assertGreater(spare, 40)
-                    # Pack the final rows with the modem's own B&G code. It hardcodes
-                    # a unity pilot; G.992.1 7.11.1.2 wants g64 = gsync.
+                    # Pack the final rows with the modem's own B&G code. With bin 64
+                    # inactive it writes a unity pilot; G.992.1 7.11.1.2 wants
+                    # g64 = gsync. The full run's final allocator gives it -0.5 dB.
                     _, frame = guest.bigi(snrs, coding_gain=coding, rows=result)
                     bits = gdmt_messages.bytes_to_bits(frame)
                     table = bitloading.decode('r', gdmt_messages.bits_to_bytes(

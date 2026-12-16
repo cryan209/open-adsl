@@ -353,7 +353,7 @@ but allows aggregate power above the carrier count, within the 1.5 dB boost.
 A margin offset at `[0x3fb40]` (zero in the image) is added to the requested
 margin. Which COs triggered the peer-specific branches is not established.
 
-**The pilot gain: 2210 is within one code, 2230 is not.** `bigi(rows=...)`
+**The pilot gain in this probe: 2210 is within one code, 2230 is not.** `bigi(rows=...)`
 packs the redistributed rows with each image's own B&G code. The frames
 decode to exactly those rows and pass the constellation check (no 1-bit
 carriers, at most 14 bits). G.992.1 §7.11.1.2 and §C.10 require
@@ -361,12 +361,28 @@ carriers, at most 14 bits). G.992.1 §7.11.1.2 and §C.10 require
 carriers with bᵢ > 0 (`psd.gsync`). The packer never computes it. In all
 three images it writes the constant octet `0x20` (gain code `0x200`, unity)
 into an inactive pilot record (`0x2dd4c` in 2230, `0x22704` in 2210). A
-capability check (`index 4`) can skip even that store.
+capability check (`index 4`) can skip even that store. An active record
+keeps its own gain.
+
+The unity pilot comes from the probe, not from what the modem
+transmits. `bigi` requires bin 64 to be inactive (`snrs[63] is None`), so
+the packer takes its inactive branch. `bit_load` also stops after
+`0x9b8c` and never runs the final allocator `0x9f14`. In the full 2230
+run ([NOKIA-CONFORMANCE.md](NOKIA-CONFORMANCE.md#pilot-gain)), the
+firmware's own carrier plan (bins 38–255) makes the pilot record active.
+`0x9f14` then runs the idle-tone routine `0x9abc`, which gives that
+active, no-bit record −0.5 dB, and the packer sends 483. Marking the
+probe's pilot active changes nothing by itself: without `0x9f14` its
+gain stays 0, which still packs as 512. `test_probe_pilot_lacks_the_idle_gain`
+in `test_nokia_conformance.py` calls `0x9abc` in the probe's emulator and
+gets −8 (483) for the pilot. So the table shows the probe's packing,
+not the transmitted 2230 pilot:
 
 | Image | gsync, RMS loaded gain (Q3.9) | Packed pilot | Pilot relative to gsync |
 | --- | ---: | ---: | ---: |
 | 2210 slot 1, slot 2 | 511–512 | 512 | 0 to +0.017 dB |
 | 2230 slot 1 | 521–523 | 512 | −0.15 to −0.19 dB |
+| 2230 slot 1, full run | 528.18 | 483 | −0.78 dB |
 
 The 2210 redistribution keeps aggregate power at or below the loaded-carrier
 count. That holds the RMS gain at unity, so the hard-coded pilot is exact in
