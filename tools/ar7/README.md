@@ -161,3 +161,34 @@ measured validation of the real board's interrupt routing.
 [ti]: https://www.ti.com/pdfs/vf/bband/ar7_prod_bulletin.pdf
 [openwrt]: https://mirror2.openwrt.org/sources/sangam_atm-07.01.00.10.tar.bz2
 [recipe]: https://dev.archive.openwrt.org/changeset/7020.html
+
+### Beyond the first overlay acknowledgement
+
+```sh
+python3 -m tools.ar7.overlay ar0700xx.bin --continuous --quiet-frames 100
+```
+
+The second INT4 now finishes and returns to the foreground. Follow-up
+frames use the guest's own alternating buffer selector to derive the
+same pointer comparison inputs; they add no incoming samples or host
+commands. A quiet run completed 99 frame returns after `OVERLAY_END`.
+The guest stayed in state 1; its two dispatched handlers are resident
+at `0x134a0` and `0x19b50`. The state-2 descriptor instead dispatches to
+`0x1c340` and `0x1c4e0`, both within the backed overlay. This is a static
+target identification, not a state transition or evidence of execution.
+
+With the guest frame counter at 100, the next frame stalls in its
+hardware poll around `0xe224`: the original code requires bit 1 in both
+`0x02010400` and `0x02010800`. Neither is asserted in the quiet model.
+No new mailbox reply or overlay instruction occurred. This distinguishes
+an absent board event from another unimplemented instruction in the
+post-overlay frame. No G.hs transmission or receiver behavior on real
+media is implied.
+
+With the opt-in `--timeout-ready-probe`, the model asserts those two bits
+only once the guest is already blocked in that poll. It also supplies the
+last value the guest actually wrote to `0x02030010` for the subsequent
+read-modify-write. The firmware then writes `0x0f3f` followed by
+`0x0fff` to its ADSL subsystem reset register and returns to
+`0xf9b8`, with no new mailbox reply. This is the timeout/reset path,
+not an event that opens the overlay's state-2 code.

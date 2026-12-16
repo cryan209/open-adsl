@@ -40,8 +40,10 @@ class Image:
         """Return a mapped resident range; never fall through to an overlay."""
         for sec in self.sections:
             if sec.kind == "resident" and sec.address <= addr and addr + size <= sec.address + sec.size:
-                start = addr - sec.address
-                return self.payload(sec)[start:start + size]
+                if sec.offset == ZERO_FILL:
+                    return bytes(size)
+                start = sec.offset + addr - sec.address
+                return self.data[start:start + size]
         raise ValueError(f"unmapped DSP range {addr:#010x}+{size:#x}")
 
 

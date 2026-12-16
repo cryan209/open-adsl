@@ -4,6 +4,7 @@ Only supported single instructions and independent execute packets run. Anything
 before its effects. Branch delay is measured in execute cycles, not words.
 """
 from argparse import ArgumentParser
+from collections import ChainMap
 from copy import copy
 from pathlib import Path
 from struct import unpack
@@ -146,7 +147,7 @@ class CPU:
             lane = copy(self)
             lane.pc, lane.branch = point, []
             lane.reg = [bank[:] for bank in self.reg]
-            lane.ram, lane.ram_bytes = self.ram.copy(), self.ram_bytes.copy()
+            lane.ram, lane.ram_bytes = ChainMap({}, self.ram), ChainMap({}, self.ram_bytes)
             lane.loads, lane.mmio, lane.probe_reads, lane.trace = [], [], [], []
             lane.word(encoded & ~1)
             if lane.irq_return_pending != self.irq_return_pending:
@@ -174,8 +175,8 @@ class CPU:
             merge(regs, changes)
             merge(control, {r: getattr(lane, r) for r in ("amr", "icr", "csr", "ier", "isr", "irp", "nrp")
                             if getattr(lane, r) != getattr(self, r)})
-            merge(mem, {a: v for a, v in lane.ram.items() if a not in self.ram or self.ram[a] != v})
-            merge(byte_writes, {a: v for a, v in lane.ram_bytes.items()
+            merge(mem, {a: v for a, v in lane.ram.maps[0].items() if a not in self.ram or self.ram[a] != v})
+            merge(byte_writes, {a: v for a, v in lane.ram_bytes.maps[0].items()
                                if a not in self.ram_bytes or self.ram_bytes[a] != v})
             loads += lane.loads
             mmio += lane.mmio
@@ -269,6 +270,16 @@ class CPU:
             if not unknown_result:
                 update = signed(src1, 5) - operand
             name = "SUB"
+        elif w & 0xffc == 0x978:
+            lhs = self.read(side, src1)
+            rhs = self.read(side ^ ((w >> 12) & 1), src2)
+            update = ((lhs - rhs) << 1) | 1 if lhs >= rhs else lhs << 1
+            name = "SUBC"
+        elif w & 0xffc == 0x358:
+            update = abs(signed(self.read(side ^ ((w >> 12) & 1), src2), 32))
+            if update > 0x7fffffff:
+                raise ValueError("ABS saturation status is not modeled")
+            name = "ABS"
         elif w & 0xffc in (0x08f8, 0x0af8):
             lhs, rhs = self.read(side, src1), self.read(side ^ ((w >> 12) & 1), src2)
             update = int(signed(lhs, 32) > signed(rhs, 32) if w & 0xffc == 0x08f8 else signed(lhs, 32) < signed(rhs, 32))
@@ -276,8 +287,9 @@ class CPU:
         elif w & 0xffc == 0x0a78:
             update = int(self.read(side, src1) == self.read(side ^ ((w >> 12) & 1), src2))
             name = "CMPEQ"
-        elif w & 0xffc == 0x09f8:
-            update = int(self.read(side, src1) > self.read(side ^ ((w >> 12) & 1), src2))
+        elif w & 0xffc in (0x09d8, 0x09f8):
+            lhs = src1 if w & 0xffc == 0x09d8 else self.read(side, src1)
+            update = int(lhs > self.read(side ^ ((w >> 12) & 1), src2))
             name = "CMPGTU"
         elif w & 0xffc in (0x0bd8, 0x0bf8):
             lhs = src1 if w & 0xffc == 0x0bd8 else self.read(side, src1)
@@ -417,14 +429,14 @@ class CPU:
             rhs = self.read(side, src2)
             update = rhs & ~mask if w & 0xfc == 0xc8 else rhs | mask
             name = "CLR" if w & 0xfc == 0xc8 else "SET"
-        elif w & 0xffc in (0x7a0, 0x7e0, 0x2a0):
+        elif w & 0xffc in (0x7a0, 0x7e0, 0x2a0, 0x2e0):
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
             if w & 0xffc in (0x7a0, 0x7e0):
                 lhs = signed(src1, 5) if w & 0xffc == 0x7a0 else self.read(side, src1)
                 update = rhs & lhs
                 name = "AND"
             else:
-                update = rhs ^ signed(src1, 5)
+                update = rhs ^ (signed(src1, 5) if w & 0xffc == 0x2a0 else self.read(side, src1))
                 name = "XOR"
         elif w & 0x003ffffe in (0x000403e2, 0x001803e2, 0x001c03e2):
             if w & 0x003ffffe in (0x001803e2, 0x001c03e2):
