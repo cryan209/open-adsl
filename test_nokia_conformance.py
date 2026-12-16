@@ -314,11 +314,11 @@ class GhsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
-class Msg1ReservedBitsTests(unittest.TestCase):
-    """Where R-MSG1 bits 29 and 33 come from in the 2230 builder (0x2ddb4)."""
+class Msg1OperationModeTests(unittest.TestCase):
+    """The R-MSG1 builder (0x2ddb4) picks its layout with isITU (0xc454)."""
 
-    def test_t1413_branch_writes_the_bits(self):
-        from struct import unpack
+    def test_bench_selects_itu_gdmt(self):
+        from struct import pack, unpack
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1
 
@@ -326,18 +326,16 @@ class Msg1ReservedBitsTests(unittest.TestCase):
         messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
         n, manager = messages.native, messages.caps + 8
         word = lambda: unpack("<H", n.cpu.mem_read(messages.caps + 0x220, 2))[0]
-        # The bench writes mode word 0x0200 directly, so isITU (0xc454,
-        # bit 0x400) is clear and the builder takes its T1.413 branch. That
-        # branch writes the constant from 0xc5e8 into m28-m35.
-        self.assertEqual((word(), n._call(0xC454, manager)), (0x0200, 0))
-        constant = n._call(0xC5E8, manager)
-        self.assertEqual(constant, 0x22)
-        self.assertEqual([28 + i for i in range(8) if constant >> i & 1], [29, 33])
-        # The firmware's own G.hs-result setters (0xc2b0 for G.dmt, then
-        # 0xc660 for ITU) select the G.992.1 branch, which leaves m18-m47 zero.
-        n._call(0xC2B0, manager, 0, 2)
-        n._call(0xC660, manager, 1)
+        # The firmware's G.hs-result setters, as select_itu_gdmt runs them:
+        # mode word 0x602, operation mode 2 (ITU G.dmt), trellis kept.
         self.assertEqual((word(), n._call(0xC454, manager), n._r32(messages.caps + 0x210)), (0x0602, 1, 2))
+        self.assertTrue(n._call(0xBDA8, messages.caps + 0x10 + 21 * 16))
+        # The T1.413 branch, taken when the ITU bit is clear (the old bench
+        # word 0x0200), writes 0x22 from 0xc5e8 into m28-m35: bits 29 and 33.
+        n.cpu.mem_write(messages.caps + 0x220, pack("<H", 0x0200))
+        self.assertEqual(n._call(0xC454, manager), 0)
+        constant = n._call(0xC5E8, manager)
+        self.assertEqual([28 + i for i in range(8) if constant >> i & 1], [29, 33])
 
 
 @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
@@ -360,7 +358,6 @@ class NokiaConformanceTests(unittest.TestCase):
     def test_every_verdict(self):
         departures = {f.rule: f.verdict for f in self.findings if f.verdict != c.CONFORMS}
         self.assertEqual(departures, {
-            "R-MSG1 reserved bits zero": c.DEVIATES,
             "Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]": c.DEVIATES,
             "Pilot g64 = gsync (RMS of loaded gi)": c.DEVIATES,
             c.WIDE_RULE: c.DEVIATES,
@@ -369,7 +366,6 @@ class NokiaConformanceTests(unittest.TestCase):
 
     def test_deviation_details(self):
         detail = {f.rule: f.detail for f in self.findings}
-        self.assertEqual(detail["R-MSG1 reserved bits zero"], "set: [29, 33]")
         self.assertTrue(detail["Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]"]
                         .startswith("Bmax 3010; K 361, R 0, ncloaded 217, trellis True give 3001"))
         self.assertTrue(detail["Pilot g64 = gsync (RMS of loaded gi)"].startswith("g64 483, gsync 528.18"))

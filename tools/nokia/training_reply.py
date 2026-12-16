@@ -211,6 +211,7 @@ def capture_rate_ra(probe, option, attenuation):
 def capture_rate1(messages):
     """Run the original builder and drain its transmit FIFO one word at a time."""
     from gdmt_messages import PREFIX, R_MSG1, decode_c_rates, encode_r_rates1
+    from .training_messages import select_itu_gdmt
 
     if not messages.checks or not messages.checks[-1].accepted:
         raise RuntimeError("native R-RATES1 requires accepted C-MESSAGES1")
@@ -225,9 +226,8 @@ def capture_rate1(messages):
         if not messages.shared_capabilities:
             n.cpu.mem_write(caps, bytes(n.cpu.mem_read(original, 0x500)))
             n._w32(cap_slot, caps)
-            mode = n._r32(caps + 0x220)
             n._call(0xC1C8, caps + 8, itf)
-            n._w32(caps + 0x220, mode)
+            select_itu_gdmt(n, caps)
         reply = n._call(0x15F38, 0, itf)
         wire = _transmit(n, itf, reply, 0x2DDB4, 29, (90, 3, 160), messages.dispatcher)
         if wire[:4] != PREFIX:

@@ -13,6 +13,24 @@ EXTRACT_PARAMETERS = 0x299A4
 MESSAGE_ERROR = 0x114CC
 INITIALIZATION_ERROR = 0x114E4
 SYMBOL_COUNT = 1072
+APPLY_SELECTION = 0x13DBC   # reset the CapabilityManager, then 0xc2b0 with the selected modes
+SET_ITU_MODE = 0xC660       # operationMode from isITU, as the G.hs result handler 0x1f0e4 calls it
+
+
+def select_itu_gdmt(native, caps):
+    """Put the CapabilityManager at caps + 8 in ITU G.992.1 mode.
+
+    The firmware's G.hs result path does this; the bench G.hs runs only the
+    message layer. With G.dmt selected, 0xc2b0 sets the mode word to 0x602
+    and 0xc660 sets operation mode 2, so isITU (0xc454) is true and the
+    R-MSG1 builder takes its G.992.1 branch, not the T1.413 one.
+    """
+    native.cpu.mem_write(caps + 0x28D, b"\x00")   # no T1.413 modes allowed
+    native.cpu.mem_write(caps + 0x29E, b"\x02")   # G.hs selected G.dmt (isDMT bit)
+    # Operator profile: trellis allowed in ITU G.dmt (mode 2 checks bit 0).
+    native.cpu.mem_write(caps + 0x2A2, pack("<H", 1))
+    native._call(APPLY_SELECTION, caps)
+    native._call(SET_ITU_MODE, caps + 8, 1)
 
 
 @dataclass(frozen=True)
@@ -49,13 +67,14 @@ class NativeMessages1:
         self.shared_capabilities = shared_capabilities
         if shared_capabilities:
             native._call(0xC1C8, self.caps + 8, itf)
+            select_itu_gdmt(native, self.caps)
             # The simulated peer uses a dedicated downstream pilot. Apply
             # the firmware's no-DATA_ON_DS_PILOT branch from G.hs (0x1f254).
             native._call(0xBDDC, native._call(0xBCF0, self.caps + 0x10, 4))
         else:
             native._w32(self.caps + 0x21C, 3)  # local framing support for this Annex A checkpoint
+            native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template, not Lite
         native.cpu.mem_write(self.rx + 0x50, b"\x0f")
-        native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template, not Lite
         self.message = native._call(C_MESSAGES1_CTOR, 0, itf)
         self.fifo = native._call(GET_SYMBOL_BUFFER, self.message)
         for address in (EXTRACT_PARAMETERS, MESSAGE_ERROR, INITIALIZATION_ERROR):
