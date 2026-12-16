@@ -373,3 +373,14 @@ The next downstream frame was not just queued: the guest decoded the CL
 message type (`0x02`) at relative frame 2,267, and its local transaction
 parser entered receive substate 4 on that frame. The rest of that frame,
 its CRC acceptance, and any subsequent ACK/MS are separate checks.
+
+A continuation from the received CL header reached both closing flags.
+The native CRC routine processed the 15-byte CL body with wire FCS
+`87 6b`, and the guest built ACK(1) (`10 01 5f 8b`, including FCS) in
+its transmit buffer at relative frame 3,419. The same frame entered
+local substate 8 and programmed a separate DMA descriptor at
+`0x02000580/584/588`: source `0x160412e8` in a TIDSL profile section,
+destination `0x80011878`, control `0x802001b8`. The bench logs these
+writes without inventing a completed transfer or register readback.
+This confirms CL acceptance and ACK construction, not ACK reception by
+the peer, mode selection, or line training.
