@@ -151,7 +151,7 @@ class NativePilot:
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
         monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
-        native_rate_ra=False, native_rate1=False, **options):
+        native_rate_ra=False, native_rate1=False, shared_capabilities=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
@@ -173,12 +173,14 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         detector.reverb = build_reverb(detector.native)
         options["remote_first_reverb"] = detector.reverb.samples
     native_bits_gains |= native_final
+    if shared_capabilities and not (native_rate1 and native_bits_gains):
+        raise ValueError("shared capabilities require native R-MSG1 and bits-and-gains")
     native_bigi |= native_bits_gains or native_rate2 or native_rate_ra
     native_medley |= native_bigi
     if native_messages or native_medley or native_rate1:
         from .training_messages import NativeMessages1
 
-        detector.messages = NativeMessages1(detector.native)
+        detector.messages = NativeMessages1(detector.native, shared_capabilities=shared_capabilities)
         options["remote_c_messages1"] = detector.messages.receive
     if native_rate1:
         from .training_reply import capture_rate1
@@ -263,12 +265,14 @@ def main():
     parser.add_argument("--native-rate2", action="store_true", help="transmit native R-MSG2/R-RATES2 and both CRCs")
     parser.add_argument("--native-rate-ra", action="store_true", help="transmit native R-MSG-RA/R-RATES-RA and both CRCs")
     parser.add_argument("--native-rate1", action="store_true", help="transmit native R-RATES1/R-MSG1 and both CRCs")
+    parser.add_argument("--shared-capabilities", action="store_true", help="share the native capability container across training")
     args = parser.parse_args()
     result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
-                        native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1)
+                        native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1,
+                        shared_capabilities=args.shared_capabilities)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
     if args.monitor:

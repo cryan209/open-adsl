@@ -493,8 +493,36 @@ including the prefix and both CRCs. The simulated receiver follows the
 advertised 14-bit upstream limit, rather than the bench's default 15.
 
 The bench still schedules training phases, models the SACHEM signal
-processing and carries the data. Sharing the full capability container
-with the existing Bigi checkpoint changes its tone budget and prevented
-final allocation in a trial, so the two checkpoints still have separate
-capability state. This is not autonomous training from cold boot or
-sync with a commercial DSLAM.
+processing and carries the data. This is not autonomous training from
+cold boot or sync with a commercial DSLAM.
+
+### Share the firmware capability state
+
+Add `--shared-capabilities` to the command above. The original firmware
+initializes one capability container before C-MSG1 and carries it through
+the first reply, MEDLEY, rate adaptation and final bit loading. Two
+details mattered:
+
+- The firmware adds trellis overhead itself when capability 21 is active.
+  Passing the gross count added it twice. At the fixed-rate checkpoint,
+  the original allocator turned 1672 net bits into 1785 gross bits.
+- The simulated peer reserves the downstream pilot. Run the original
+  deactivation routine for `DATA_ON_DS_PILOT` (the G.hs branch at
+  `0x1f254`) to represent that choice. Otherwise the stock defaults assign
+  two data bits to the pilot and the peer rejects the reply.
+
+The shared path leaves all transmitted fields and CRCs untouched.
+The bench still has to allow the observed pilot-gain difference; the
+shared container does not make that difference conformant.
+
+### Upstream rate on the simulated line
+
+With all native reply options above and the lab-only pilot tolerance,
+the default line noise setting (0.002) and 6 dB target margin negotiate
+7616/544 kbps. Change the simulated noise to 0.0002 with the same gain,
+delay and target margin and the link negotiates 7616/1024 kbps. The
+cleaner run carries 8 KiB of pseudorandom AAL5 data byte-for-byte in each
+direction without frame CRC errors or uncorrectable blocks. The
+advertised upstream limit remains 14 bits per tone: 544 kbps was a
+line/offer result, not a firmware rate ceiling. Neither result establishes
+rates on physical copper.

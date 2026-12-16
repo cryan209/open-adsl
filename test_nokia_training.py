@@ -407,3 +407,27 @@ class NokiaTrainingTests(unittest.TestCase):
                 self.assertEqual(encode("r", result.down_table[0]), reply.wire[:-2])
                 self.assertEqual(result.downstream["aal5_packets"], (down,))
                 self.assertEqual(result.upstream["aal5_packets"], (up,))
+
+    def test_cleaner_line_negotiates_more_than_544_kbps_upstream(self):
+        from random import Random
+
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        rng = Random(913)
+        down, up = (bytes(rng.randrange(256) for _ in range(8192)) for _ in range(2))
+        profile = Profile(showtime_superframes=48, aal5_down=(down,), aal5_up=(up,))
+        result, pilot = run(self.image, monitor=True, native_reverb=True, native_rate1=True,
+                            native_rate_ra=True, native_rate2=True, native_rbg=True,
+                            allow_nokia_pilot=True, shared_capabilities=True, noise=0.0002, profile=profile)
+        self.assertTrue(result.link_up, result.trace[-20:])
+        self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (7616, 1024))
+        self.assertEqual(pilot.rate1_replies[0][1]["max_bits"], 14)
+        self.assertTrue(pilot.messages.shared_capabilities)
+        probe = pilot.bigi.probes[6]
+        self.assertEqual(probe.caps, pilot.messages.caps)
+        self.assertEqual(probe.supported, 3012)
+        self.assertEqual(probe.reply.table[63].bits, 0)
+        for direction, expected in ((result.downstream, down), (result.upstream, up)):
+            self.assertEqual(direction["aal5_packets"], (expected,))
+            self.assertEqual((direction["crc_errors"], direction["uncorrectable"]), (0, 0))

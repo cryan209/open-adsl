@@ -35,7 +35,7 @@ class Check:
 class NativeMessages1:
     """Supply hard carrier decisions, but run the majority vote and both CRCs in ARM."""
 
-    def __init__(self, native):
+    def __init__(self, native, *, shared_capabilities=False):
         from unicorn import UC_HOOK_CODE
 
         self.native = native
@@ -45,7 +45,14 @@ class NativeMessages1:
         )
         for offset, value in ((0x8, self.caps), (0x70, self.rx), (0x74, tx), (0x88, op)):
             native._w32(itf + offset, value)
-        native._w32(self.caps + 0x21C, 3)  # local framing support for this Annex A checkpoint
+        self.shared_capabilities = shared_capabilities
+        if shared_capabilities:
+            native._call(0xC1C8, self.caps + 8, itf)
+            # The simulated peer uses a dedicated downstream pilot. Apply
+            # the firmware's no-DATA_ON_DS_PILOT branch from G.hs (0x1f254).
+            native._call(0xBDDC, native._call(0xBCF0, self.caps + 0x10, 4))
+        else:
+            native._w32(self.caps + 0x21C, 3)  # local framing support for this Annex A checkpoint
         native.cpu.mem_write(self.rx + 0x50, b"\x0f")
         native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template, not Lite
         self.message = native._call(C_MESSAGES1_CTOR, 0, itf)

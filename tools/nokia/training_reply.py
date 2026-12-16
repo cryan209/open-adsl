@@ -156,6 +156,7 @@ def capture_rate_ra(probe, option, attenuation):
         n._w32(slot, original)
         n.cpu.mem_write(channel + 0x48, saved)
 
+
 def capture_rate1(messages):
     """Run the original builder and drain its transmit FIFO one word at a time."""
     from struct import pack
@@ -166,12 +167,12 @@ def capture_rate1(messages):
         raise RuntimeError("native R-RATES1 requires accepted C-MESSAGES1")
     n = messages.native
     itf = n._r32(messages.message + 4)
-    # Retain the accepted offers, but initialize a private copy of the
-    # capability container for this checkpoint. The later Bigi checkpoint
-    # still models only its independently verified subset of full-rate state.
+    # Keep the original isolated checkpoint for comparisons; the shared
+    # path reuses the container which the C-MSG1 parser already updated.
     cap_slot, fifo_slot, timer_slot = itf + 8, itf + 0xEC, itf + 0xC0
-    caps, queue, control, data, timer, timer_regs = (
-        n._alloc(size) for size in (0x500, 0x20, 4, 4, 0xD4, 8))
+    caps = messages.caps if messages.shared_capabilities else n._alloc(0x500)
+    queue, control, data, timer, timer_regs = (
+        n._alloc(size) for size in (0x20, 4, 4, 0xD4, 8))
     saved_slots = tuple((slot, n._r32(slot)) for slot in (cap_slot, fifo_slot, timer_slot))
     words = []
 
@@ -183,7 +184,8 @@ def capture_rate1(messages):
 
     hook = n.cpu.hook_add(UC_HOOK_MEM_WRITE, fifo_word, begin=data, end=data + 1)
     try:
-        n.cpu.mem_write(caps, bytes(n.cpu.mem_read(saved_slots[0][1], 0x500)))
+        if not messages.shared_capabilities:
+            n.cpu.mem_write(caps, bytes(n.cpu.mem_read(saved_slots[0][1], 0x500)))
         for a, value in ((cap_slot, caps), (fifo_slot, queue), (timer_slot, timer),
                          (queue + 8, control), (queue + 0x10, data)):
             n._w32(a, value)
@@ -191,9 +193,10 @@ def capture_rate1(messages):
         # These are logical fields, not claimed hardware register addresses.
         for i, off in enumerate((0xA4, 0xB0, 0xC8)):
             n.cpu.mem_write(timer + off, pack("<IIHH", timer_regs, i, 0, 0xFFFF))
-        mode = n._r32(caps + 0x220)
-        n._call(0xC1C8, caps + 8, itf)
-        n._w32(caps + 0x220, mode)
+        if not messages.shared_capabilities:
+            mode = n._r32(caps + 0x220)
+            n._call(0xC1C8, caps + 8, itf)
+            n._w32(caps + 0x220, mode)
         reply = n._call(0x15F38, 0, itf)
         n._call(0x2DDB4, reply)
         if bytes(n.cpu.mem_read(timer_regs, 6)) != pack("<3H", 90, 3, 160):

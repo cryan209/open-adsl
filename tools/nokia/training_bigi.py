@@ -194,18 +194,25 @@ class BigiProbe:
         from psd import gsync
 
         n, r = self.n, self.channel
+        # Capability 21 makes the original allocator add its own trellis
+        # overhead. Its input is then the net framed data budget, not gross.
+        trellis_capability = self.caps + 0x10 + 21 * 16
+        native_trellis = bool(n._call(0xBDA8, trellis_capability))
+        if native_trellis and not coded:
+            raise RuntimeError("Nokia native trellis state disagrees with the peer")
         for _ in range(8):
             if target > self.supported:
                 break
             n.cpu.mem_write(address, saved)
             n.cpu.mem_write(tone_rows, baseline)
             with self._full_rate_annex_a():
-                status = n._call(ALLOCATE_BITS, address, target, 31, instruction_limit=100_000_000)
+                request = data_bits if native_trellis else target
+                status = n._call(ALLOCATE_BITS, address, request, 31, instruction_limit=100_000_000)
                 first = n._call(n._r32(n._r32(r) + 0x10), r)
                 pilot = n._call(n._r32(n._r32(r) + 0x34), r)
             rows = list(iter_unpack("<BBhhh", n.cpu.mem_read(tone_rows, self.count * 8)))
             gross = sum(row[1] for row in rows)
-            if status != 1 or gross != target:
+            if status != 1 or (not native_trellis and gross != target):
                 break
             loaded = sum(row[1] != 0 for row in rows)
             needed = data_bits + (trellis_overhead(loaded) if coded else 0)
@@ -222,6 +229,8 @@ class BigiProbe:
                     from .training_reply import capture_reply
                     self.reply = capture_reply(self, result, pilot)
                 return result
+            if native_trellis:
+                break
             target = needed
         raise RuntimeError("native Bigi did not fit the selected downstream bit count")
 
