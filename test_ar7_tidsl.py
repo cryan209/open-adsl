@@ -5,7 +5,8 @@ import unittest
 
 from tools.ar7.activation import overlay_requests, run
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
-from tools.ar7.overlay import complete, continuous, request, word, DMA_ARMED, MATCHING_POINTERS
+from tools.ar7.overlay import (complete, continuous, dispatch_targets, mailbox_replies,
+                               quiet_frames, request, word, DMA_ARMED, MATCHING_POINTERS)
 from tools.ar7.reset import CPU
 from tools.ar7.tidsl import parse
 
@@ -87,6 +88,15 @@ class ResetTests(unittest.TestCase):
         self.assertIsNone(cpu.reg[1][7])
         with self.assertRaisesRegex(ValueError, "unknown register B1"):
             cpu.step()
+
+    def test_restoring_divide_subc(self):
+        op = 0x02109978  # SUBC .L1X A4,B4,A4
+        data = struct.pack("<I", op)
+        for value, expected in ((9, 5), (5, 10), (7, 1)):
+            cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+            cpu.reg[0][4], cpu.reg[1][4] = value, 7
+            cpu.step()
+            self.assertEqual(cpu.reg[0][4], expected)
 
     def test_circular_address_wrap_and_linear_peer(self):
         data = struct.pack("<I", 0x00000000)
@@ -233,6 +243,12 @@ class ResetTests(unittest.TestCase):
         self.assertEqual((ended.pc, ended.irq_returns, reason),
                          (0xC04C, 2, "after native OVERLAY_END"))
         self.assertEqual(wire, delivered)
+        self.assertEqual(dispatch_targets(ended, 1), (0x134A0, 0x19B50))
+        self.assertEqual(dispatch_targets(ended, 2), (0x1C340, 0x1C4E0))
+        cool, frames, fetched, reason = quiet_frames(ended, transfer, 3)
+        self.assertEqual((frames, fetched, reason), (3, None, "frame count reached"))
+        self.assertEqual((cool.pc, cool.irq_returns), (0xF9B8, 5))
+        self.assertEqual(mailbox_replies(cool), delivered)
         stalled, wire, _ = continuous(cpu, transfer, pointers=MATCHING_POINTERS, deliver=False)
         self.assertEqual(wire, replies)
         self.assertEqual(word(stalled, DMA_ARMED), 1)
