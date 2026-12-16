@@ -122,14 +122,34 @@ returns. The foreground checks the flag and posts `0d 01 00 00`
 (OVERLAY_END, page 1); the no-interrupt control posts nothing. The
 staged probe stops at `0xc04c`, before the next routine.
 
-This verifies the guest handshake, not the hardware routing of DMA
-completion or an uninterrupted return from INT4. The uninterrupted
-probe now accepts NRP and register-indexed postincrement, reaching
-`0x108e0` in the first FFT before it needs an unknown B12. The overlay
-probe does not execute page 1 as part of continuous boot. No line
-training, modem readiness, or Showtime is claimed. On the generic NZ V3
-build, the strict reset prefix reaches `0x238` before its separate
-early ISA blocker; the staged overlay result is for AU V1 only.
+This staged control verifies the guest handshake, not the hardware
+routing of DMA completion. A stronger AU path now traverses the original
+FFT, including 40-bit arithmetic, the packed multiplies and circular
+addressing. Starting with unknown B12 produces an unknown warm-up
+result, but no unknown-valued sample is stored by the traced FFT loop.
+The original INT4 epilogue returns to `0xf9b8` without altering PC or
+supplying a B12 seed.
+
+```sh
+python3 -m tools.ar7.overlay ar0700xx.bin --continuous
+```
+
+From that returned state, the model stages the backed overlay bytes and
+delivers synthetic INT6. Its native epilogue also returns to `0xf9b8`.
+The next INT4 then reaches the original foreground completion check
+as part of normal execution, without setting the PC to `0xbff0`.
+With no sample-pointer input it stops at `0xfb80` on `0x0201045c`.
+With the exact pair that the guest checks against for this frame
+(`0x8000d294` and `0x8000db14` at `0x0201045c`/`0x0201085c`), it
+emits `OVERLAY_END` and reaches `0xc04c`. Those are comparator-derived
+fixtures, not hardware observations or incoming audio. With the same
+inputs but no completion interrupt there is still no `OVERLAY_END`.
+
+This confirms continuous guest instruction flow through the first
+overlay acknowledgement under the board model. The rest of the second
+frame IRQ is not qualified, and page-1 execution, line training and
+Showtime are still unverified. The generic NZ V3 build remains a
+separate target with an earlier reset-model blocker at `0x238`.
 
 CPU interrupt-entry and return semantics were checked against the
 [TI C62x CPU guide](https://www.ti.com/lit/ug/spru731a/spru731a.pdf).
