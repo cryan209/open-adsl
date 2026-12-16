@@ -5,7 +5,7 @@ import unittest
 
 from tools.ar7.activation import overlay_requests, run
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
-from tools.ar7.overlay import complete, request, word, DMA_ARMED
+from tools.ar7.overlay import complete, continuous, request, word, DMA_ARMED, MATCHING_POINTERS
 from tools.ar7.reset import CPU
 from tools.ar7.tidsl import parse
 
@@ -72,6 +72,29 @@ class ResetTests(unittest.TestCase):
         self.assertIsNone(cpu.reg[1][14])
         cpu.step()
         self.assertEqual(cpu.reg[1][14], 0x5A)
+
+    def test_fft_arithmetic_keeps_40_bit_sign_and_preserves_unknown(self):
+        words = (0x052D4478, 0x0529ED20, 0x03B0007A, 0x00040362)
+        data = struct.pack("<4I", *words)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][10], cpu.reg[0][11] = 0x80000000, 0xFFFFFFFF
+        cpu.step()
+        self.assertEqual(cpu.reg[0][10:12], [0x7FFFFFFF, 0xFF])
+        cpu.step()
+        self.assertEqual(cpu.reg[0][10:12], [0xFFFEFFFF, 0xFF])
+        cpu.reg[1][0], cpu.reg[1][7] = 5, 22
+        cpu.step()
+        self.assertIsNone(cpu.reg[1][7])
+        with self.assertRaisesRegex(ValueError, "unknown register B1"):
+            cpu.step()
+
+    def test_circular_address_wrap_and_linear_peer(self):
+        data = struct.pack("<I", 0x00000000)
+        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+        cpu.amr = (4 << 16) | 1  # A4 uses BK0, a 32-byte ring.
+        self.assertEqual(cpu.adjust_address(0, 4, 0x104, -8), 0x11C)
+        self.assertEqual(cpu.adjust_address(0, 4, 0x11C, 8), 0x104)
+        self.assertEqual(cpu.adjust_address(1, 4, 0x11C, 8), 0x124)
 
     def test_native_branch_waits_five_cycles_and_honors_delay_slots(self):
         words = (0x0080102A, 0x0080006A, 0x00040362, 0x018000AA, 0x00006000,
@@ -185,8 +208,11 @@ class ResetTests(unittest.TestCase):
         from hashlib import sha256
         self.assertEqual(sha256(image.payload(section)).hexdigest(),
                          "181e3b9cf0416dba8e3a0bfef8707aac2aeb8cecef58fae40f254e2b7947ecc3")
-        self.assertEqual(cpu.pc, 0x108E0)
-        self.assertIn("unknown register B12", stop)
+        self.assertEqual((cpu.pc, cpu.irq_returns, stop),
+                         (0xF9B8, 1, "returned from interrupt"))
+        self.assertTrue(any(pc == 0x108E4 and "B7=unknown" in op for pc, _, op in cpu.trace))
+        self.assertFalse(any(0x10840 <= pc < 0x10FF0 and op.startswith(("STW", "STH"))
+                             and "unknown" in op for pc, _, op in cpu.trace))
         transfer = request(cpu)
         self.assertEqual((transfer.window, len(transfer.payload)), (0x5000, 0x4820))
         control, held = complete(cpu, transfer, False)
@@ -199,6 +225,17 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(finished.program(transfer.dst, 0x4820), image.payload(section))
         with self.assertRaisesRegex(ValueError, "unknown overlay backing"):
             finished.program(transfer.dst + 0x4820, 4)
+
+        stalled, stalled_replies, reason = continuous(cpu, transfer)
+        self.assertEqual((stalled.pc, stalled_replies, reason),
+                         (0xFB80, replies, "unmodeled read 0201045c (4 bytes)"))
+        ended, wire, reason = continuous(cpu, transfer, pointers=MATCHING_POINTERS)
+        self.assertEqual((ended.pc, ended.irq_returns, reason),
+                         (0xC04C, 2, "after native OVERLAY_END"))
+        self.assertEqual(wire, delivered)
+        stalled, wire, _ = continuous(cpu, transfer, pointers=MATCHING_POINTERS, deliver=False)
+        self.assertEqual(wire, replies)
+        self.assertEqual(word(stalled, DMA_ARMED), 1)
 
         missing, positions, replies, stop = run(image)
         self.assertEqual((missing.pc, positions, replies), (0xFC28, (1, 0, 0, 0), ()))
