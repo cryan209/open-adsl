@@ -353,26 +353,29 @@ but allows aggregate power above the carrier count, within the 1.5 dB boost.
 A margin offset at `[0x3fb40]` (zero in the image) is added to the requested
 margin. Which COs triggered the peer-specific branches is not established.
 
-**The final tables fail the pilot rule in `Central.check_down_table`.**
-`bigi(rows=...)` packs the redistributed rows with each image's own B&G code.
-The frames decode to exactly those rows and pass the constellation check
-(no 1-bit carriers, at most 14 bits). G.992.1 §7.11.1.2 and §C.10 require
-`b64 = 0, g64 = gsync`. A.1.2.3.4 defines `gsync` as the mean gᵢ over
-carriers with bᵢ > 0. The packer never computes it. In all three images it
-writes the constant octet `0x20` (gain code `0x200`, unity) into an inactive
-pilot record (`0x2dd4c` in 2230, `0x22704` in 2210). A capability check
-(`index 4`) can skip even that store.
+**The pilot gain: 2210 is within one code, 2230 is not.** `bigi(rows=...)`
+packs the redistributed rows with each image's own B&G code. The frames
+decode to exactly those rows and pass the constellation check (no 1-bit
+carriers, at most 14 bits). G.992.1 §7.11.1.2 and §C.10 require
+`b64 = 0, g64 = gsync`. A.1.2.3.4 defines gsync² as the mean gᵢ² over
+carriers with bᵢ > 0 (`psd.gsync`). The packer never computes it. In all
+three images it writes the constant octet `0x20` (gain code `0x200`, unity)
+into an inactive pilot record (`0x2dd4c` in 2230, `0x22704` in 2210). A
+capability check (`index 4`) can skip even that store.
 
-| Image | gsync, mean loaded gain (Q3.9) | Packed pilot | Pilot relative to gsync |
+| Image | gsync, RMS loaded gain (Q3.9) | Packed pilot | Pilot relative to gsync |
 | --- | ---: | ---: | ---: |
-| 2210 slot 1, slot 2 | 507–508 | 512 | about +0.07 dB |
-| 2230 slot 1 | 516–519 | 512 | about −0.10 dB |
+| 2210 slot 1, slot 2 | 511–512 | 512 | 0 to +0.017 dB |
+| 2230 slot 1 | 521–523 | 512 | −0.15 to −0.19 dB |
 
-The 2230 power boost raises the mean above unity. The 2210 redistribution
-leaves it slightly below. Either way the exact equality in
-`check_down_table` rejects every table, so an ATU-C enforcing that rule
-strictly would refuse this modem. How much tolerance real ATU-Cs allowed is
-not established. The rate check is out of scope: no C-RATES-RA option is
+The 2210 redistribution keeps aggregate power at or below the loaded-carrier
+count. That holds the RMS gain at unity, so the hard-coded pilot is exact in
+two of six cases and one code high in the others. The 2230 power boost
+raises the RMS gain, so its pilot is consistently low. With the default
+`down_pilot_tolerance_db = 0`, `Central.check_down_table` rejects every 2230
+table and the four 2210 tables at 511. The Nokia training path
+([tools/nokia/training.py](../tools/nokia/training.py)) opts in to 1.0 dB. How much tolerance real ATU-Cs allowed is not
+established. The rate check is out of scope: no C-RATES-RA option is
 negotiated here. The report's other arguments (a float and a
 minimum-residual term) are not interpreted.
 

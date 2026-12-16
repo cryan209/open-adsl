@@ -18,6 +18,7 @@ import dmt
 import gdmt_data
 import gdmt_init
 import gdmt_messages
+import psd
 import trellis
 
 
@@ -169,6 +170,10 @@ class NokiaRust(unittest.TestCase):
                             (True, 0): 2209, (True, 1): 2235, (True, 2): 2039},
                   'late': {(False, 0): 1814, (False, 1): 1881, (False, 2): 1562,
                            (True, 0): 2095, (True, 1): 2120, (True, 2): 1929}}
+        pilots = {'early': {(False, 0): 511, (False, 1): 511, (False, 2): 511,
+                            (True, 0): 511, (True, 1): 512, (True, 2): 512},
+                  'late': {(False, 0): 521, (False, 1): 522, (False, 2): 523,
+                           (True, 0): 522, (True, 1): 522, (True, 2): 521}}
         boosted = False
         for active in (False, True):
             for coding in range(3):
@@ -196,7 +201,7 @@ class NokiaRust(unittest.TestCase):
                                 for s, r in zip(snrs, result) if s is not None)
                     self.assertGreater(spare, 40)
                     # Pack the final rows with the modem's own B&G code. It hardcodes
-                    # a unity pilot; G.992.1 7.11.1.2 wants g64 = gsync, the mean gi.
+                    # a unity pilot; G.992.1 7.11.1.2 wants g64 = gsync.
                     _, frame = guest.bigi(snrs, coding_gain=coding, rows=result)
                     bits = gdmt_messages.bytes_to_bits(frame)
                     table = bitloading.decode('r', gdmt_messages.bits_to_bytes(
@@ -206,9 +211,11 @@ class NokiaRust(unittest.TestCase):
                     expected[63] = Entry(0, UNITY)
                     self.assertEqual(list(table), expected)
                     self.assertTrue(all(e.bits != 1 and e.bits <= 14 for e in table))
-                    gsync = round(sum(e.gain for e in table if e.bits) / len(loaded))
-                    self.assertIn(gsync, range(516, 520) if late else range(507, 509))
-                    self.assertNotEqual(table[63], Entry(0, gsync))  # check_down_table rejects
+                    # gsync is the RMS loaded gain (A.1.2.3.4). 2210 keeps mean power at
+                    # unity, so its pilot is at most one code off; 2230's boost is not.
+                    gsync = round(psd.gsync(table) * UNITY)
+                    self.assertEqual(gsync, pilots['late' if late else 'early'][active, coding])
+                    self.assertEqual(table[63] == Entry(0, gsync), gsync == UNITY)
                     power = sum(10 ** (gain / 160) for _, _, (_, gain, _) in loaded)
                     if late:
                         self.assertLessEqual(power, len(loaded) * 10 ** (24 / 160))
