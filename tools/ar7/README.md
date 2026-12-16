@@ -311,3 +311,9 @@ frame with tones moved one bin lower. The adapter is opt-in (`--fft-input`)
 and still does not model calibrated AFE gain or prove copper operation.
 `native_rx_octets` reports the decoder output separately from the
 software receiver's CRC-validated upstream segments.
+
+Extending the same state-8 replay through state 10 produced a native
+`R-FLAG1` on the output tap (classified at relative frame 403). The peer
+then switched from GALF to `C-FLAG1` at frame 404. This observation alone
+does not yet establish that the firmware accepted the peer flag or entered
+capability negotiation.
