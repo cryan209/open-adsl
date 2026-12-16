@@ -520,3 +520,12 @@ numbered ATM check recovered exact cells downstream but also found
 damaged cells and header errors. Neither direction is a clean link
 qualification. The repeated DMA entry near the first sync symbol and the
 first erroneous deinterleaver input need to be traced separately.
+
+The timed comparison excludes the known first sync frame (37710), where
+the DMA output repeats the preceding block. The burst remains after
+excluding that repeat. Between frames 37713 and 37742 there are 29
+captured damaged blocks and one missing DMA arm (frame 37719), then
+21 consecutive matching blocks (4,998 bytes, frames 37743–37763).
+Corruption therefore begins before the frame-37719 register stop and
+cannot be explained solely by that read or by counting the stale
+sync-frame buffer as a new block.
