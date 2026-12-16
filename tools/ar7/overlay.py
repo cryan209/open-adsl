@@ -9,6 +9,7 @@ from copy import deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
+import re
 
 from .activation import overlay_requests, run
 from .mailbox import inspect
@@ -144,28 +145,35 @@ def dispatch_targets(cpu, state):
     return tuple(word(cpu, table + 4 * index) for index in (first, second))
 
 
-def quiet_frames(cpu, transfer, frames, budget=16000):
+def next_frame(cpu):
+    """Provide the expected moving pointers and enter a modeled frame IRQ."""
+    bank = cpu.guest_byte(0x8000DF6A) | (cpu.guest_byte(0x8000DF6B) << 8)
+    if bank not in (0, 1):
+        raise ValueError(f"unexpected audio ring bank {bank}")
+    base = 0x8000CC34 + 1088 * bank
+    cpu.irq_status.update({0x0201045C: base + 544, 0x0201085C: base + 2720})
+    cpu.accept_probe_irq(4)
+    return bank
+
+
+def quiet_frames(cpu, transfer, frames, budget=16000, *, resume=False, stop_on_overlay=True):
     """Run beyond OVERLAY_END with no new PCM and an advancing pointer fixture.
 
     The FIFO pointer is chosen to match the guest's observed bank selector.
     No ready bits, page padding, host messages, or signal samples are added.
+    Resume can start from the foreground after a modeled reset has returned.
     """
-    if cpu.pc != AFTER_OVERLAY_END or cpu.active_irq != 4:
-        raise ValueError("need the active frame after the native overlay acknowledgement")
+    expected = (0xF9B8, None) if resume else (AFTER_OVERLAY_END, 4)
+    if (cpu.pc, cpu.active_irq) != expected:
+        raise ValueError("need the native overlay acknowledgement or a returned frame")
     cpu = deepcopy(cpu)
     completed = 0
     first_overlay = None
     stop = "frame count reached"
     page_end = transfer.dst + len(transfer.payload)
     for frame in range(frames):
-        if frame:
-            bank = (cpu.guest_byte(0x8000DF6A) |
-                    (cpu.guest_byte(0x8000DF6B) << 8))
-            if bank not in (0, 1):
-                raise ValueError(f"unexpected audio ring bank {bank}")
-            base = 0x8000CC34 + 1088 * bank
-            cpu.irq_status.update({0x0201045C: base + 544, 0x0201085C: base + 2720})
-            cpu.accept_probe_irq(4)
+        if frame or resume:
+            next_frame(cpu)
         returned = cpu.irq_returns
         try:
             for _ in range(budget):
@@ -173,8 +181,9 @@ def quiet_frames(cpu, transfer, frames, budget=16000):
                 cpu.step()
                 if first_overlay is None and transfer.dst <= pc < page_end:
                     first_overlay = (pc, cpu.program(pc, 4))
-                    stop = "executed original overlay instruction"
-                    break
+                    if stop_on_overlay:
+                        stop = "executed original overlay instruction"
+                        break
                 if cpu.irq_returns > returned:
                     completed += 1
                     break
@@ -187,6 +196,67 @@ def quiet_frames(cpu, transfer, frames, budget=16000):
         del cpu.trace[:-64]
         del cpu.probe_reads[:-64]
     return cpu, completed, first_overlay, stop
+
+
+def afe_config_readback(cpu):
+    """Return the last guest writes for these two AFE registers, not line data."""
+    addresses = (0x02010478, 0x02010878)
+    known = {a: v for _, a, v in cpu.mmio if a in addresses}
+    if len(known) != len(addresses):
+        raise ValueError("both AFE controls must have been written by the guest")
+    cpu = deepcopy(cpu)
+    cpu.irq_status.update(known)
+    return cpu, known
+
+
+def after_first_fetch(cpu, transfer):
+    """Finish the active frame and begin the next one, without adding inputs."""
+    if cpu.active_irq != 4 or not transfer.dst < cpu.pc < transfer.dst + len(transfer.payload):
+        raise ValueError("need the active frame just inside the original overlay")
+    cpu = deepcopy(cpu)
+    drain_irq_return = cpu.irq_returns
+    for _ in range(16000):
+        cpu.step()
+        if cpu.irq_returns > drain_irq_return:
+            break
+    else:
+        raise ValueError("first overlay frame did not return")
+    state = cpu.guest_byte(0x80007FFC)
+    follow, completed, _, reason = quiet_frames(cpu, transfer, 1, resume=True)
+    return state, follow, completed, reason
+
+
+def sample_probe(cpu, value, *, other_channel=False):
+    """Feed a constant signed tag into one bank and observe actual page-1 loads.
+
+    This tests address and signed sample delivery, not AFE timing or G.hs.
+    """
+    if cpu.active_irq is not None or cpu.pc != 0xF9B8 or cpu.guest_byte(0x80007FFC) != 4:
+        raise ValueError("need a returned state-4 frame")
+    cpu = deepcopy(cpu)
+    bank = next_frame(cpu)
+    base = (0x8000D6D4 if other_channel else 0x8000CE54) + 1088 * (1 - bank)
+    if value is not None:
+        block = value.to_bytes(2, "little", signed=True) * 272
+        cpu.ram_bytes.update({base + i: v for i, v in enumerate(block)})
+    start = len(cpu.trace)
+    returned = cpu.irq_returns
+    for _ in range(16000):
+        cpu.step()
+        if cpu.irq_returns > returned:
+            break
+    else:
+        raise ValueError("sample probe frame did not return")
+    loads = []
+    for pc, _, op in cpu.trace[start:]:
+        if pc not in (0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414):
+            continue
+        match = re.fullmatch(r"LDH \[([0-9a-f]{8})\]=([0-9a-f]{8})", op)
+        if match:
+            address, raw = (int(x, 16) for x in match.groups())
+            loads.append((address, int.from_bytes((raw & 0xffff).to_bytes(2, "little"),
+                                                  "little", signed=True)))
+    return cpu, base, tuple(loads)
 
 
 def timeout_reset(cpu):
@@ -216,7 +286,19 @@ def main():
                    help="continue up to this many native frame returns after OVERLAY_END")
     p.add_argument("--timeout-ready-probe", action="store_true",
                    help="after a reproduced ready poll, model both ready bits and read back last config")
+    p.add_argument("--post-reset-frames", type=int, default=0,
+                   help="continue native interrupts from the modeled reset return")
+    p.add_argument("--afe-config-readback", action="store_true",
+                   help="use original guest writes as readback for the two AFE controls")
+    p.add_argument("--sample-probe", action="store_true",
+                   help="compare signed sample tags, silence and the other channel in state 4")
     a = p.parse_args()
+    if a.sample_probe and not a.afe_config_readback:
+        p.error("--sample-probe needs --afe-config-readback")
+    if a.afe_config_readback and not a.post_reset_frames:
+        p.error("--afe-config-readback needs --post-reset-frames")
+    if not 0 <= a.post_reset_frames <= 2000 or a.post_reset_frames and not a.timeout_ready_probe:
+        p.error("--post-reset-frames needs --timeout-ready-probe and a count from 0 to 2000")
     if a.timeout_ready_probe and not a.quiet_frames:
         p.error("--timeout-ready-probe needs --quiet-frames")
     if not 0 <= a.quiet_frames <= 2000 or a.quiet_frames and not a.continuous:
@@ -268,7 +350,36 @@ def main():
         if writes != (0xF3F, 0xFFF) or mailbox_replies(reset) != mailbox_replies(after):
             raise SystemExit("modeled timeout reset diverged")
         print(f"Ready probe: guest wrote PRCR {[hex(v) for v in writes]} and returned "
-              f"to {reset.pc:08x}, with no new mailbox reply")
+              f"to {reset.pc:08x}, with no new mailbox reply", flush=True)
+        if a.post_reset_frames:
+            if a.afe_config_readback:
+                reset, known = afe_config_readback(reset)
+                print("Modeled AFE readback:", {hex(k): hex(v) for k, v in known.items()}, flush=True)
+            reset, count, fetched, reason = quiet_frames(
+                reset, transfer, a.post_reset_frames, resume=True,
+                stop_on_overlay=not a.afe_config_readback)
+            print(f"After reset: {count} frame returns, guest state={reset.guest_byte(0x80007FFC)}, "
+                  f"frame counter={word(reset, 0x80008004)}, stop={reset.pc:08x}: {reason}")
+            print("Additional mailbox data:", [r.hex() for r in mailbox_replies(reset)[len(done):]])
+            if fetched is not None:
+                print(f"First backed overlay instruction: {fetched[0]:08x} {fetched[1].hex()}")
+                if not a.afe_config_readback:
+                    state, follow, count, reason = after_first_fetch(reset, transfer)
+                    print(f"Overlay frame returned in state {state}; next frame: {count} returns, "
+                          f"stop={follow.pc:08x}: {reason}")
+
+            if a.sample_probe:
+                for value, other in ((0, False), (700, False), (-700, False), (700, True)):
+                    end, base, reads = sample_probe(reset, value, other_channel=other)
+                    hits = sum(v == value for _, v in reads)
+                    print(f"PCM tag {value} at {base:08x}: {hits}/{len(reads)} native loads match; "
+                          f"returned in state {end.guest_byte(0x80007FFC)}")
+                next_bank, _, baseline = sample_probe(reset, None)
+                _, _, other = sample_probe(reset, 700, other_channel=True)
+                print(f"Other channel leaves native reads unchanged: {other == baseline}")
+                _, base, reads = sample_probe(next_bank, 700)
+                print(f"PCM tag 700 at alternating bank {base:08x}: "
+                      f"{sum(v == 700 for _, v in reads)}/{len(reads)} native loads match")
 
 
 if __name__ == "__main__":

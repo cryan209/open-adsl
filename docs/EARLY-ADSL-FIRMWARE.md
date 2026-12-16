@@ -9,7 +9,9 @@ in the Git-ignored `specs/pdfs/dsl-cpe/local/` tree.
   A synthetic INT4 snapshot reaches the native mailbox consumer and
   overlay page 1 request. After the native FFT and first IRQ return,
   modeled DMA completion and a second-frame pointer snapshot lead to the
-  guest's own page acknowledgement. Full boot and line sync are unproven.
+  guest's own page acknowledgement. Continued frame interrupts execute the
+  loaded page and reach guest state 4 with modeled AFE readback. Tagged PCM
+  reaches its native sample loads. G.hs and line sync are unproven.
   [Xtra and NZ archive findings](../tools/ar7/XTRA-502T.md).
 - [Analog Devices Eagle / ADI930](../tools/eagle/README.md): original
   DSP executes to the first programmable flag-control write.

@@ -5,8 +5,9 @@ import unittest
 
 from tools.ar7.activation import overlay_requests, run
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
-from tools.ar7.overlay import (complete, continuous, dispatch_targets, mailbox_replies,
-                               quiet_frames, request, word, DMA_ARMED, MATCHING_POINTERS)
+from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
+                               dispatch_targets, mailbox_replies,
+                               quiet_frames, request, sample_probe, word, DMA_ARMED, MATCHING_POINTERS)
 from tools.ar7.reset import CPU
 from tools.ar7.tidsl import parse
 
@@ -87,6 +88,36 @@ class ResetTests(unittest.TestCase):
         cpu.step()
         self.assertIsNone(cpu.reg[1][7])
         with self.assertRaisesRegex(ValueError, "unknown register B1"):
+            cpu.step()
+
+    def test_mpysu_immediate_sign_and_delay(self):
+        # MPYSU .M1 -2,A0,A1 sees the unsigned low half of A0.
+        data = struct.pack("<II", 0x0083CF00, 0)
+        cpu = CPU(parse(fixture([(0, 8, 28, 0)], data)))
+        cpu.reg[0][0] = 0x8001FFFE
+        cpu.step()
+        self.assertIsNone(cpu.reg[0][1])
+        cpu.step()
+        self.assertEqual(cpu.reg[0][1], (-2 * 65534) & 0xffffffff)
+
+    def test_norm_counts_only_redundant_sign_bits(self):
+        data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
+        for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),
+                                (0x40000000, 0), (0x08000000, 3)):
+            cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+            cpu.reg[1][8] = value
+            cpu.step()
+            self.assertEqual(cpu.reg[1][4], expected)
+
+    def test_sadd_signed_sum_and_strict_saturation(self):
+        data = struct.pack("<I", 0x0314F27A)  # SADD .L2X B7,A5,B6
+        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+        cpu.reg[1][7], cpu.reg[0][5] = 0xfffffffd, 1
+        cpu.step()
+        self.assertEqual(cpu.reg[1][6], 0xfffffffe)
+        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+        cpu.reg[1][7], cpu.reg[0][5] = 0x7fffffff, 1
+        with self.assertRaisesRegex(ValueError, "saturation"):
             cpu.step()
 
     def test_restoring_divide_subc(self):
@@ -249,6 +280,34 @@ class ResetTests(unittest.TestCase):
         self.assertEqual((frames, fetched, reason), (3, None, "frame count reached"))
         self.assertEqual((cool.pc, cool.irq_returns), (0xF9B8, 5))
         self.assertEqual(mailbox_replies(cool), delivered)
+
+        # Isolate the 1000-frame transition without making unit tests run
+        # the full frame replay. The CLI integration does not seed the counter.
+        for i, byte in enumerate((999).to_bytes(4, "little")):
+            cool.ram_bytes[0x80008004 + i] = byte
+        first, frames, fetched, _ = quiet_frames(cool, transfer, 2, resume=True)
+        self.assertEqual((frames, first.guest_byte(0x80007ffc)), (1, 2))
+        self.assertEqual(fetched, (0x1C340, bytes.fromhex("f654bc01")))
+        state, following, count, frontier = after_first_fetch(first, transfer)
+        self.assertEqual((state, following.pc, count, frontier),
+                         (3, 0xAF74, 0, "unmodeled read 02010478 (4 bytes)"))
+        board, readback = afe_config_readback(cool)
+        self.assertEqual(readback, {0x02010478: 1, 0x02010878: 1})
+        latest, frames, fetched, _ = quiet_frames(board, transfer, 14, resume=True,
+                                                   stop_on_overlay=False)
+        self.assertEqual((frames, latest.guest_byte(0x80007ffc), fetched[0]), (14, 4, 0x1C340))
+        self.assertEqual(mailbox_replies(latest), delivered)
+        for value in (0, 700, -700):
+            _, base, loaded = sample_probe(latest, value)
+            self.assertEqual(len(loaded), 44)
+            self.assertEqual({v for _, v in loaded}, {value})
+            self.assertTrue(all(base <= addr < base + 544 for addr, _ in loaded))
+        end, _, baseline = sample_probe(latest, None)
+        _, _, other = sample_probe(latest, 700, other_channel=True)
+        self.assertEqual(other, baseline)
+        _, next_base, loaded = sample_probe(end, 700)
+        self.assertEqual({v for _, v in loaded}, {700})
+        self.assertEqual({next_base, base}, {0x8000CE54, 0x8000D294})
         stalled, wire, _ = continuous(cpu, transfer, pointers=MATCHING_POINTERS, deliver=False)
         self.assertEqual(wire, replies)
         self.assertEqual(word(stalled, DMA_ARMED), 1)
