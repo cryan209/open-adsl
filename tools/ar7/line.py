@@ -121,6 +121,7 @@ class UpstreamMonitor:
     def __init__(self):
         self.receiver = Receiver("r", annex="A")
         self.latest = None
+        self.framing = False
         self.events = []
         self.segments = []
 
@@ -130,6 +131,7 @@ class UpstreamMonitor:
             # sample history through which the detector can keep its lock.
             self.receiver = Receiver("r", annex="A")
             self.latest = None
+            self.framing = False
             return None
         # The tap spans one candidate 552-kS/s grid period, without the DMA
         # guard interval. Convert within that period; do not assume its wall
@@ -137,6 +139,14 @@ class UpstreamMonitor:
         lifted = tuple(y for i, x in enumerate(samples)
                        for y in (x / 8192, (x + samples[(i + 1) % 128]) / 16384))
         signal = self.receiver.receive(lifted)
+        if signal is Signal.R_FLAG:
+            self.framing = True
+        elif signal is Signal.SILENCE:
+            self.framing = False
+        elif signal is Signal.R_TONE and self.framing:
+            # Data containing long zero runs also has no phase reversals.
+            # Do not interpret it as a new startup tone without silence.
+            signal = None
         if self.receiver.segment is not None:
             self.segments.append((frame, self.receiver.segment.hex()))
         if signal != self.latest and signal is not None:
