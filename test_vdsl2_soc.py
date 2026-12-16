@@ -1,6 +1,7 @@
 import random
 import unittest
 
+import clear_eoc
 import vdsl2_soc as S
 
 
@@ -118,6 +119,11 @@ class FramingTests(unittest.TestCase):
         self.assertEqual(f[5], 0x5E)
         self.assertEqual(f[-1], 0x7E)
 
+    def test_frame_payload_limits(self):
+        for size in (0, 1025):
+            with self.subTest(size=size), self.assertRaises(ValueError):
+                S.frame(1, 0x11, bytes(size))
+
     def test_index_skips_zero(self):
         self.assertEqual(S.next_index(0xFE), 0xFF)
         self.assertEqual(S.next_index(0xFF), 0x01)
@@ -143,6 +149,25 @@ class ArProtocolTests(unittest.TestCase):
         a.send(message)
         b.push(a.take(4000))
         self.assertEqual(list(b.messages), [message])
+
+
+    def test_ar_requires_one_complete_ordered_repetition(self):
+        r = S.ArSoc()
+        tail = S.frame(1, 0x33, b"tail")
+        r.push(tail + S.frame(1, 0x31, b"\x01head") + S.frame(1, 0x32, b"middle"))
+        self.assertFalse(r.messages)       # The tail from the prior cycle cannot complete this one.
+        r.push(S.frame(1, 0x31, b"\x01new") + S.frame(1, 0x33, b"tail"))
+        self.assertFalse(r.messages)       # A missing middle invalidates this repetition.
+        r.push(S.frame(1, 0x31, b"\x01new") + S.frame(1, 0x32, b"middle") + tail)
+        self.assertEqual(list(r.messages), [b"\x01newmiddletail"])
+
+    def test_ar_ignores_control_messages_and_wrong_index(self):
+        r = S.ArSoc()
+        for index, payload in ((1, b"\x0f"), (1, b"\x55"), (2, b"\x01ignored")):
+            r.push(S.frame(index, 0x11, payload))
+        self.assertFalse(r.messages)
+        r.push(S.frame(1, 0x11, b"\x01valid"))
+        self.assertEqual(list(r.messages), [b"\x01valid"])
 
 
 class RqProtocolTests(unittest.TestCase):
@@ -175,6 +200,42 @@ class RqProtocolTests(unittest.TestCase):
         run(o, r, 20)
         self.assertIsNone(r.outstanding)
         self.assertEqual(r.index, 4)
+
+    def test_only_ack_seg_advances_an_intermediate_segment(self):
+        o = S.Soc()
+        o.send(b"\x08" + bytes(1024))
+        for seg, payload in ((0x11, b"\x83reply"), (0x21, b"\x0f")):
+            o.push(S.frame(1, seg, payload))
+        self.assertEqual([(i, s) for i, s, _ in o.sent], [(1, 0x21)])
+        self.assertFalse(o.messages)
+        o.push(S.frame(1, 0x11, b"\x0f"))
+        self.assertEqual([(i, s) for i, s, _ in o.sent], [(1, 0x21), (2, 0x22)])
+        o.push(S.frame(2, 0x11, b"\x0f"))   # Does not acknowledge the final segment.
+        self.assertEqual(o.outstanding[:2], (2, 0x22))
+        o.push(S.frame(2, 0x11, b"\x83reply"))
+        self.assertIsNone(o.outstanding)
+        self.assertEqual(list(o.messages), [b"\x83reply"])
+
+    def test_bad_segments_do_not_advance_receive_state(self):
+        r = S.Soc()
+        r.push(S.frame(1, 0x31, b"\x08head"))
+        for index, seg, payload in ((2, 0x33, b"gap"), (2, 0x22, b"wrong total"),
+                                    (3, 0x32, b"wrong index"), (2, 0x30, b"zero segment"),
+                                    (2, 0x32, bytes(1025))):
+            # A CRC-valid peer frame, bypassing the transmitter's length check.
+            r.push(clear_eoc.stuffed(bytes([index, seg]) + payload))
+        self.assertFalse(r.messages)
+        self.assertEqual(r.sent, [(1, 0x11, S.ACK_SEG)])
+        r.push(S.frame(2, 0x32, b"middle") + S.frame(3, 0x33, b"tail"))
+        self.assertEqual(list(r.messages), [b"\x08headmiddletail"])
+
+    def test_one_byte_continuation_is_data_not_a_control_message(self):
+        for payload in (b"\x0f", b"\x55"):
+            with self.subTest(payload=payload):
+                r = S.Soc()
+                r.push(S.frame(1, 0x21, b"\x08head") + S.frame(2, 0x22, payload))
+                self.assertEqual(list(r.messages), [b"\x08head" + payload])
+                self.assertEqual(r.sent, [(1, 0x11, S.ACK_SEG)])
 
     def test_fcs_error_brings_a_repeat(self):
         o, r = S.Soc(), S.Soc()

@@ -338,6 +338,9 @@ def transfer(line, wire, code, errors=None, *, index=1, tones=None):
                 errors[k] += abs(z[k] - point)**2
         line.discard(line.end)
     monitor = soc.ArSoc() if code in (1, 0x81) else soc.Soc()
+    if isinstance(monitor, soc.Soc):
+        # A fresh monitor joins mid-exchange; RQ receivers check the index.
+        monitor.rx_index = index
     monitor.push(received)
     if received != wire or monitor.received != [(index, 0x11, code)]:
         raise ValueError(f"SOC mismatch {received.hex()} {monitor.received}")

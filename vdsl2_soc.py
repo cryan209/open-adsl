@@ -12,10 +12,11 @@ between frames until the far end acknowledges it with a signal (O/R-P-
 SYNCHRO 1). Soc runs the repeat request (RQ) mode of 12.2.2.2, used from
 O/R-P-CHANNEL DISCOVERY 2 onwards:
 
-- A frame is sent once. Any valid frame from the far end other than
-  O/R-REPEAT_REQUEST (payload 55) acknowledges the outstanding one, and
-  nothing new is sent until it is acknowledged. The message index starts at
-  01 and steps on each acknowledgement, skipping 00 (FF is followed by 01).
+- A frame is sent once. Intermediate segments are acknowledged by
+  O/R-ACK-SEG (payload 0F); the last segment is acknowledged by a reply or
+  phase-specific signal. Nothing new is sent until the outstanding frame is
+  acknowledged. The message index starts at 01 and steps on each
+  acknowledgement, skipping 00 (FF is followed by 01).
 - The VTU expecting a message sends REPEAT_REQUEST (indices 00) when a
   frame fails its FCS or 2 s pass from the last byte it sent; the far end
   re-sends its unacknowledged frame unchanged. A third failure aborts.
@@ -77,7 +78,13 @@ def segments(message):
 
 
 def frame(index, segmentation, payload):
+    if not 1 <= len(payload) <= MAX_PAYLOAD:
+        raise ValueError("SOC frames carry 1 to 1024 payload octets")
     return clear_eoc.stuffed(bytes([index, segmentation]) + bytes(payload))
+
+
+def _valid_segment(seg, payload):
+    return 1 <= len(payload) <= MAX_PAYLOAD and 1 <= (seg & 0x0F) <= seg >> 4
 
 
 class _Deframer(clear_eoc.Receiver):
@@ -103,7 +110,8 @@ class ArSoc:
         self.messages = deque()
         self.sent, self.received = [], []
         self._rx = _Deframer()
-        self._parts = {}
+        self._parts = []
+        self._next_seg = None
         self._delivered = False
 
     def send(self, message):
@@ -131,13 +139,25 @@ class ArSoc:
         for body in frames:
             if len(body) < 3 or self._delivered:
                 continue
-            seg, payload = body[1], body[2:]
+            index, seg, payload = body[0], body[1], body[2:]
+            if index != 1 or not _valid_segment(seg, payload):
+                continue
             total, number = seg >> 4, seg & 0x0F
-            self._parts[number] = payload
-            if total and all(n in self._parts for n in range(1, total + 1)):
-                self.messages.append(b"".join(self._parts[n] for n in range(1, total + 1)))
-                self.received.append((body[0], seg, self._parts[1][0]))
+            if number == 1 and payload in (bytes([ACK_SEG]), bytes([REPEAT_REQUEST])):
+                continue
+            if number == 1:
+                self._parts.clear()    # Start of a repetition; never mix repetitions.
+            elif seg != self._next_seg:
+                self._parts.clear()
+                self._next_seg = None
+                continue
+            self._parts.append(payload)
+            if number == total:
+                self.messages.append(b"".join(self._parts))
+                self.received.append((index, seg, self._parts[0][0]))
                 self._delivered = True
+            else:
+                self._next_seg = seg + 1
 
 
 class Soc:
@@ -154,7 +174,8 @@ class Soc:
         self.waited = 0               # Symbols since the last octet of `outstanding`.
         self.requests = 0             # Consecutive REPEAT_REQUESTs sent.
         self.parts = []
-        self.last = None              # (index, segmentation) of the last frame accepted.
+        self._next_seg = None
+        self.rx_index = 1             # Next expected peer message index.
         self.messages = deque()       # Complete received messages.
         self.sent = []                # Log of frames sent: (index, segmentation, first octet).
         self.received = []            # Log of frames accepted.
@@ -222,28 +243,41 @@ class Soc:
                 self._frame(body[0], body[1], body[2:])
 
     def _frame(self, index, seg, payload):
-        if payload == bytes([REPEAT_REQUEST]):
+        # A continuation is raw data, even if it consists of just 55 or 0F.
+        continuation = index == self.rx_index and seg == self._next_seg
+        if not continuation and payload == bytes([REPEAT_REQUEST]):
+            # A REPEAT_REQUEST's header is ignored (12.2.2.2).
             if self.outstanding is not None:
                 self._emit(*self.outstanding, track=True)
             return
-        if (index, seg) == self.last:
-            return                    # A repeat of a frame already taken.
-        self.last = (index, seg)
+        if index != self.rx_index or not _valid_segment(seg, payload):
+            return
+        ack_seg = not continuation and payload == bytes([ACK_SEG])
+        needs_ack_seg = (self.outstanding is not None
+                         and (self.outstanding[1] & 0x0F) < self.outstanding[1] >> 4)
+        if ack_seg:
+            if not needs_ack_seg or seg != UNSEGMENTED:
+                return
+        elif needs_ack_seg or (not continuation and (self.parts or (seg & 0x0F) != 1)):
+            return
+        self.rx_index = next_index(self.rx_index)
         self.received.append((index, seg, payload[0]))
         self.requests = 0
         if self.outstanding is not None:
             self.outstanding = None
             self.index = next_index(self.index)
-        if payload == bytes([ACK_SEG]):
+        if ack_seg:
             self._next()
             return
         total, number = seg >> 4, seg & 0x0F
         self.parts.append(payload)
         if number < total:
+            self._next_seg = seg + 1
             self._emit(self.index, UNSEGMENTED, bytes([ACK_SEG]), track=True)
             return
         self.messages.append(b"".join(self.parts))
-        self.parts = []
+        self.parts.clear()
+        self._next_seg = None
         self._next()
 
 

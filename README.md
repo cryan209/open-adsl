@@ -183,8 +183,10 @@ Training works like this:
   the SOC octets per MEDLEY symbol. SYNCHRO 5 then starts channel analysis.
 
 In channel analysis, O-P-MEDLEY and R-P-MEDLEY carry the SOC in RQ mode at
-two octets a symbol, with segmentation, ACK-SEG and repeat requests. Over it
-go O-MSG 1, R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. All
+two octets a symbol, with segmentation, ACK-SEG and repeat requests. The SOC
+checks message indices and segment order; in RQ mode only ACK-SEG advances an
+intermediate segment (G.993.2 §§12.2.2 and 12.2.6). Over it go O-MSG 1,
+R-MSG 2, O-TPS, R-TPS-ACK, O-PMS, R-PMS, O-PMD and R-PMD. All
 messages use their clause 12 field layouts (`vdsl2_messages.py`). Each
 receiver estimates SNR on MEDLEY and sends its bits, gains, tone ordering,
 trellis choice and framing. O-P-SYNCHRO 6 and R-P-SYNCHRO 6 then start
