@@ -40,6 +40,7 @@ class NativeMessages1:
 
         self.native = native
         self.checks = []
+        self.dispatcher = None
         itf, self.caps, self.rx, tx, op = (
             native._alloc(n) for n in (0x140, 0x500, 0x300, 0x300, 0x100)
         )
@@ -67,14 +68,20 @@ class NativeMessages1:
         if not self._accepted:
             self.native._return()
 
+    def complete(self, receiver, callback, buffer, words):
+        if self.dispatcher is None:
+            self.native.cpu.mem_write(buffer, pack(f"<{len(words)}H", *words))
+            self.native._call(callback, receiver, 0)
+        else:
+            self.dispatcher.sachem.rx.deliver(receiver, callback)
+
     def decode(self, words):
         if len(words) != SYMBOL_COUNT:
             raise ValueError(f"expected {SYMBOL_COUNT} demapper words")
         native = self.native
-        native.cpu.mem_write(self.fifo, pack(f"<{SYMBOL_COUNT}H", *words))
         self._accepted = None
         log_start = len(native.log)
-        native._call(MESSAGE_DONE, self.message, 0)
+        self.complete(self.message, MESSAGE_DONE, self.fifo, words)
         if self._accepted is None:
             raise RuntimeError("native C-MESSAGES1 took no outcome branch")
         payload = bytes(native.cpu.mem_read(self.message + 0x14, SYMBOL_COUNT // 8))
@@ -92,7 +99,7 @@ class NativeMessages1:
                                  params))
         return self.checks[-1]
 
-    def receive(self, equalizer, symbols):
+    def votes(self, equalizer, symbols):
         """Adapt equalized per-tone signs, not the bench's combined bits or CRC verdict."""
         usable = sorted(k for k in equalizer.sent if k != equalizer.pilot)
         # The checkpoint has no native demapper schedule. Use two disjoint
@@ -111,6 +118,12 @@ class NativeMessages1:
                      for k in primary + backup]
             mask = sum(bit << i for i, bit in enumerate(votes))
             words.append(0x3D90 ^ mask)
+        return words
+
+    def receive(self, equalizer, symbols):
+        return self.payload(self.votes(equalizer, symbols))
+
+    def payload(self, words):
         result = self.decode(words)
         if not result.accepted:
             raise MessageError("Nokia firmware rejected C-RATES1/C-MSG1 CRC")

@@ -830,13 +830,16 @@ class Endpoint:
                 sums[k] += coefficients[k]
         return {k: sums[k] / count for k in range(1, len(sums))}
 
-    def watch_segue(self, equalizer, name, limit=None):
+    def watch_segue(self, equalizer, name, limit=None, observe=None):
         """Wait, symbol by symbol, for the first SEGUE of a 10-symbol segment."""
         waited = 0
         while True:
             start = self.rx_pos
             symbol = yield ("read", SYMBOL)
-            if equalizer.score(symbol) < -0.5:
+            score = equalizer.score(symbol)
+            if observe:
+                observe(score)
+            if score < -0.5:
                 self.log(start, f"detected {name}")
                 return start
             waited += 1
@@ -851,7 +854,7 @@ class Endpoint:
         return [bit for s in symbols for bit in bits_of(equalizer.byte(s, carriers), 8)]
 
     # SHOWTIME (7.4-7.11, 8.4-8.11) -------------------------------------------
-    def send_data(self, config, table, scale, vci, coded, pilot=None):
+    def send_data(self, config, table, scale, vci, coded, pilot=None, runtime=None):
         """Data frames 0..67 then the sync symbol, superframe after superframe.
 
         Each ATM bearer carries an independent stream (VCI vci, vci+2, ...).
@@ -859,6 +862,10 @@ class Endpoint:
         (indicator bits, EOC, AOC) come from this modem's Maintenance state.
         """
         m = self.maintenance
+        initial_table = table
+        frames = runtime.frames if runtime else gdmt_data.FRAMES
+        if runtime:
+            config, coded = runtime.framing, runtime.coded
         m.start_transmit(table)
         monitor = self.tx_monitor = psd.TransmitMonitor(
             self.side, scale, self.n_pcb if self.side == "C" else 0, self.profile.tx_clip_db,
@@ -887,6 +894,8 @@ class Endpoint:
                 yield QUIET_CP, None
                 continue
             table = m.tx_superframe_start()
+            # Initial hardware coefficients no longer apply after a bit swap.
+            factors = runtime.corrections if runtime and table == initial_table else None
             if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
                 self.power_lost = True
                 m.lose_power()
@@ -896,12 +905,12 @@ class Endpoint:
                 yield QUIET_CP, "R-SILENT (loss of power)" if frame >= 0 else None
                 frame = -1
                 continue
-            for _ in range(gdmt_data.FRAMES):
+            for _ in range(frames):
                 payload = {"fast": b"", "interleaved": b""}
                 if mux:
                     payload["fast"], payload["interleaved"] = mux.frame()
                 for name, count, source, cells in sources:
-                    while len(source.queue) < count // atm.CELL + 2:
+                    while self.final and len(source.queue) < count // atm.CELL + 2:
                         cell = next(cells, None)
                         if cell is None:
                             break
@@ -910,6 +919,9 @@ class Endpoint:
                 line = framer.push(payload["fast"], payload["interleaved"])
                 bins = (trellis.encode(line, table) if coded
                         else gdmt_data.map_frame(line, table))
+                if factors:
+                    for k, factor in factors.items():
+                        bins[k] *= factor
                 if pilot is not None:
                     bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
                 samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
@@ -920,7 +932,8 @@ class Endpoint:
                 frame += 1
             used = tuple(k for k, e in enumerate(table, 1) if e.gain)
             if used not in syncs:
-                bins = psd.sync_bins(self.side, table, monitor.g_sync, self.annex)
+                bins = (runtime.sync_bins(table, monitor.g_sync) if factors else
+                        psd.sync_bins(self.side, table, monitor.g_sync, self.annex))
                 syncs[used] = bins, with_prefix(synthesize(bins, scale))
             bins, sync = syncs[used]
             samples = monitor.sync_symbol(bins, sync)
@@ -929,9 +942,13 @@ class Endpoint:
             yield samples, None
             m.tx_superframe_done()
 
-    def receive_data(self, equalizer, config, table, coded, superframes):
+    def receive_data(self, equalizer, config, table, coded, superframes, runtime=None):
         """Demodulate SHOWTIME and run the receive data path and maintenance."""
         m = self.maintenance
+        initial_table = table
+        frames = runtime.frames if runtime else gdmt_data.FRAMES
+        if runtime:
+            config, coded = runtime.framing, runtime.coded
         m.start_receive(config, table)
         deframer = gdmt_data.Deframer(config)
         self.rx_config = config
@@ -995,15 +1012,15 @@ class Endpoint:
                     timing.phase = 0.0
                 symbol = yield read_symbol()
                 m.observe_power(equalizer.equalize(symbol, bins), loaded, pilot)
-                remaining = (gdmt_data.FRAMES - 1) * SYMBOL
+                remaining = (frames - 1) * SYMBOL
                 if sampler:
                     yield ("clock-skip", remaining, 0.0, timing.rate if timing else 0.0)
                 else:
                     yield ("skip", remaining)
-                for _ in range(gdmt_data.FRAMES):
+                for _ in range(frames):
                     for report in deframer.erase():
                         m.receive_report(report)
-            for _ in range(0 if blind else gdmt_data.FRAMES):
+            for _ in range(0 if blind else frames):
                 symbol = yield read_symbol()
                 points = equalizer.equalize(symbol, bins)
                 if timing and pilot:
@@ -1025,7 +1042,8 @@ class Endpoint:
                     self.rx_frame_times.setdefault(report.buffer, {})[report.frame] = self.rx_pos
                     if demux and not report.erased:
                         demux.push(report)
-            expected = psd.sync_bins("C" if self.side == "R" else "R", table, g_sync, self.annex)
+            expected = (runtime.sync_bins(table, g_sync) if runtime and table == initial_table else
+                        psd.sync_bins("C" if self.side == "R" else "R", table, g_sync, self.annex))
             if any(d == direction and start <= n < start + length
                    for d, start, length in self.profile.sync_outage):
                 self.link_in.add_outage(self.link_in.taken, SYMBOL)
@@ -1095,6 +1113,7 @@ class Central(Endpoint):
         self.eq = None
         self.r_rates1 = self.r_msg1 = None
         self.snr_up = self.power_up = None
+        self.upstream_mask = None
         self.r_ra = self.r_segue_ra = self.r_msg2 = self.r_bg = None
         self.c_rates_ra = None
 
@@ -1358,6 +1377,10 @@ class Central(Endpoint):
         for i in range(MEDLEY_WINDOW):
             meter.push(eq, (yield ("read", SYMBOL)), i)
         self.snr_up, self.power_up = meter.result()
+        if self.upstream_mask is not None:
+            # Restrict offers and C-B&G together, without changing the
+            # measured MEDLEY power used for attenuation reporting.
+            self.snr_up = {k: s for k, s in self.snr_up.items() if k in self.upstream_mask}
         yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
 
         # R-REVERB4, R-SEGUE3, R-MSG-RA .. R-CRC-RA2.
@@ -1463,6 +1486,15 @@ class Remote(Endpoint):
 
     # ATU-R transmitter -------------------------------------------------------
     def transmit(self):
+        device = getattr(self.pilot_detector, "sachem", None)
+        if device is None:
+            yield from self._transmit()
+            return
+        yield from device.transmit(self)
+        if not self.final:
+            yield from self._showtime(device)
+
+    def _transmit(self):
         first = True
         while self.start is None or self.tx_time // N < self.start:
             yield SILENCE, "R-QUIET2" if first else None
@@ -1606,10 +1638,22 @@ class Remote(Endpoint):
             return
         for i in range(SEGUE):
             yield segue, "R-SEGUE5" if i == 0 else None
-        self.final = "R-SHOWTIME"
+        yield from self._showtime()
+
+    def _showtime(self, device=None):
+        if device and device.tx_complete is None:
+            raise RuntimeError("SACHEM did not complete the final SEGUE")
         option = self.c_rates_ra[self.c_msg2["option"][1] - 1]
-        yield from self.send_data(option.framing("up", self.mode), self.up_table, 1 / 64,
-                                  36, self.coded)
+        runtime = device.upstream if device else None
+        data = self.send_data(option.framing("up", self.mode), self.up_table, 1 / 64,
+                              36, self.coded, runtime=runtime)
+        if device:
+            while not device.online:
+                yield next(data)
+                device.tick(False)
+            self.log(self.tx_time, "firmware approved showtime")
+        self.final = "R-SHOWTIME"
+        yield from data
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
@@ -1688,20 +1732,34 @@ class Remote(Endpoint):
             block = self.rx_pos // N
             if pilot.push((yield ("read", N))):
                 self.log(block * N, "detected C-PILOT1")
-                self.start = block + R_WAIT
+                advance = getattr(pilot, "advance_quiet", None)
+                if advance is None:
+                    self.start = block + R_WAIT
+                else:
+                    while self.rx_pos // N < C_QUIET + R_QUIET2_MAX:
+                        yield ("skip", N)
+                        if advance():
+                            self.start = self.rx_pos // N
+                            self.log(self.rx_pos, "pilot timer complete")
+                            break
+                    else:
+                        self.reset("R-QUIET2 timed out waiting for pilot timer")
+                        return
                 break
             if block >= C_QUIET + R_QUIET2_MAX:
                 self.reset("R-QUIET2 timed out before C-PILOT1 detection")
                 return
-        yield ("skip", self.start * N - self.rx_pos)
-        detector = Detector("c-reverb", self.annex)
+        if self.start * N > self.rx_pos:
+            yield ("skip", self.start * N - self.rx_pos)
+        schedule = getattr(getattr(pilot, "sachem", None), "schedule", R_SCHEDULE)
+        detector = getattr(pilot, "acquisition", None) or Detector("c-reverb", self.annex)
         while True:
             block = self.rx_pos // N
             if detector.push((yield ("read", N))):
                 self.c_reverb_seen = block
                 self.log(block * N, "detected C-REVERB1")
                 break
-            if block - self.start >= R_SCHEDULE[1][0]:
+            if block - self.start >= schedule[1][0]:
                 self.reset("ATU-R did not acquire C-REVERB1 during R-REVERB1")
                 return
 
@@ -1714,8 +1772,8 @@ class Remote(Endpoint):
 
         # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
         if self.canceller:
-            yield from self.train_canceller(self.start + R_SCHEDULE[2][0] + EC_MARGIN, "R-ECT")
-        yield ("skip", (self.start + R_SCHEDULE[-3][0]) * N - self.rx_pos)
+            yield from self.train_canceller(self.start + schedule[2][0] + EC_MARGIN, "R-ECT")
+        yield ("skip", (self.start + schedule[-3][0]) * N - self.rx_pos)
         reference = {k: mean[k] for k in probe}
         before = 1.0
         while True:
@@ -1725,7 +1783,7 @@ class Remote(Endpoint):
                 self.far_segue1 = block
                 self.log(block * N, "detected C-SEGUE1")
                 break
-            if block - self.start > R_SCHEDULE[-1][0] + SEGUE_WAIT:
+            if block - self.start > schedule[-1][0] + SEGUE_WAIT:
                 self.reset("ATU-R did not detect C-SEGUE1")
                 return
             before = score
@@ -1734,10 +1792,14 @@ class Remote(Endpoint):
         self.log(self.rx_pos, "aligned to C-RATES1 cyclic prefix")
 
         eq = self.eq
-        symbols = yield from self.read_symbols(1072)
+        device = getattr(pilot, "sachem", None)
         try:
-            bits = (self.bits_1(eq, symbols) if self.c_messages1_decoder is None
-                    else self.c_messages1_decoder(eq, symbols))
+            if device:
+                bits = yield from device.rx.read(self)
+            else:
+                symbols = yield from self.read_symbols(1072)
+                bits = (self.bits_1(eq, symbols) if self.c_messages1_decoder is None
+                        else self.c_messages1_decoder(eq, symbols))
             if bits_to_bytes(bits[:32]) != PREFIX:
                 raise MessageError("C-RATES1 prefix error")
             self.c_rates1 = decode_c_rates(bits_to_bytes(check_crc(bits[32:1008], "C-CRC1")))
@@ -1756,25 +1818,37 @@ class Remote(Endpoint):
         # there too; without it those tones read noise or echo alone.
         low = 33 if self.isdn else C_LOW_OVERLAP
         meter = MedleyMeter("down", range(low if self.isdn else 1, 256), low, self.annex)
-        for i in range(MEDLEY_WINDOW):
-            meter.push(eq, (yield ("read", SYMBOL)), i)
+        consumed = 0
+        while meter.count < MEDLEY_WINDOW:
+            if consumed == MEDLEY:
+                raise RuntimeError("receiver logger did not complete during C-MEDLEY")
+            symbol = yield ("read", SYMBOL)
+            if device is None or device.logging:
+                meter.push(eq, symbol, consumed)
+            consumed += 1
         self.snr_down, self.power_down = (meter.result() if self.medley_readout is None
                                          else self.medley_readout(meter))
+        if device:
+            device.measurement_ready(self.snr_without_pilot(), self.c_msg1["margin"], self.coded)
         # C-REVERB1 arrived under our own R-REVERB1 echo, so tones below the
         # FDM edge take their equalizer gain from C-MEDLEY, after R-ECT.
         for k in range(low, self.down_bins[0]):
             if k not in eq.gain and self.snr_down.get(k) is not None:
                 eq.add_tone(k, meter.sum[k] / meter.count)
-        yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
+        if consumed < MEDLEY:
+            yield ("skip", (MEDLEY - consumed) * SYMBOL)
 
         # C-REVERB4 runs until the ATU-C has our R-CRC-RA2; then C-SEGUE2.
         if (yield from self.watch_segue(eq, "C-SEGUE2")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        symbols = yield from self.read_symbols(130)
         try:
-            bits = (self.bytes_8(eq, symbols, self.c_msg_bins) if self.c_adaptive_decoder is None
-                    else self.c_adaptive_decoder(eq, symbols, self.c_msg_bins))
+            if device:
+                bits = yield from device.rx.read(self)
+            else:
+                symbols = yield from self.read_symbols(130)
+                bits = (self.bytes_8(eq, symbols, self.c_msg_bins) if self.c_adaptive_decoder is None
+                        else self.c_adaptive_decoder(eq, symbols, self.c_msg_bins))
             rates = decode_c_rates(bits_to_bytes(check_crc(bits[:976], "C-CRC-RA1")),
                                    extended=True)
             msg_ra = C_MSG_RA.decode(check_crc(bits[976:], "C-CRC-RA2"), "C-MSG-RA")
@@ -1790,8 +1864,11 @@ class Remote(Endpoint):
         yield ("skip", (SEGUE - 1) * SYMBOL)
         if self.c_final_decoder is not None:
             try:
-                msg2, table = self.c_final_decoder(
-                    eq, (yield from self.read_symbols(73)), self.c_msg_bins, self.down_option)
+                if device:
+                    msg2, table = yield from device.rx.read(self)
+                else:
+                    msg2, table = self.c_final_decoder(
+                        eq, (yield from self.read_symbols(73)), self.c_msg_bins, self.down_option)
             except MessageError as exc:
                 self.reset(str(exc))
                 return
@@ -1836,17 +1913,22 @@ class Remote(Endpoint):
         self.log(self.rx_pos, f"received C-MSG2/C-RATES2 {msg2['option']}/C-B&G")
 
         # C-SEGUE3: all ten symbols must be seen before R-SEGUE5.
-        if (yield from self.watch_segue(eq, "C-SEGUE3")) is None:
+        observe = device.rx_score if device else None
+        if (yield from self.watch_segue(eq, "C-SEGUE3", observe=observe)) is None:
             return
         for _ in range(SEGUE - 1):
-            if eq.score((yield ("read", SYMBOL))) >= -0.5:
+            score = eq.score((yield ("read", SYMBOL)))
+            if observe:
+                observe(score)
+            if score >= -0.5:
                 self.reset("C-SEGUE3 shorter than ten symbols")
                 return
         self.c_segue3 = self.rx_pos
         self.log(self.rx_pos, "received all of C-SEGUE3")
         option = self.c_rates_ra[self.down_option - 1]
+        runtime = device.downstream if device else None
         yield from self.receive_data(eq, option.framing("down", self.mode), self.down_table,
-                                     self.coded, self.profile.showtime_superframes)
+                                     self.coded, self.profile.showtime_superframes, runtime=runtime)
 
 
 # --- Simulation --------------------------------------------------------------
@@ -1957,7 +2039,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
                remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
                remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None,
-               remote_rate_ra_reply=None, remote_rate1_reply=None):
+               remote_rate_ra_reply=None, remote_rate1_reply=None, upstream_mask=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -2005,6 +2087,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         down.sampler = clock_recovery.Sampler(ppm)
         up.clock_training = down.clock_training = profile.clock_start == "acquisition"
     c = Central(selection, profile, up, down, trace)
+    c.upstream_mask = None if upstream_mask is None else frozenset(upstream_mask)
     r = Remote(profile, down, up, trace)
     if remote_pilot_factory is not None:
         r.pilot_detector = remote_pilot_factory()

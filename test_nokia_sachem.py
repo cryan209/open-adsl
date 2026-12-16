@@ -22,6 +22,95 @@ def pair():
     return raw
 
 
+class RuntimeRamTests(unittest.TestCase):
+    def test_feq_signed_mantissas_include_both_low_nibbles(self):
+        from struct import pack
+        from tools.nokia.training_gain import coefficient
+
+        self.assertEqual(coefficient(pack("<Hhh", 0xAB03, -2, 1)), complex(27, -22) / 65536)
+        self.assertEqual(coefficient(pack("<Hhh", 0x0F00, -32768, 32767)),
+                         complex(1 - 2**-19, -1))
+
+    def test_runtime_tx_selects_bank_and_checks_trellis(self):
+        from types import SimpleNamespace
+        from bitloading import Entry
+        from gdmt_data import Buffer, Framing
+        from tools.nokia.training_runtime import RuntimePath
+
+        framing = Framing(3, Buffer(overhead=False), Buffer((16,), parity=4, depth=8))
+        regs = {0x71C: 0, 0x71A: 0, 0x716: 0x0411, 0x710: 0x3080, 0xF00: 1}
+        supervisor = SimpleNamespace(irq=SimpleNamespace(rd=regs.__getitem__),
+                                     programs={"tx": (0,) * 15 + (0xC944,)},
+                                     maps={"tx": (0x0401, 0x2107, 0xFC00)})
+        path = RuntimePath(supervisor, "tx", framing, True)
+        self.assertEqual(path.framing, framing)
+        self.assertEqual(path.frames, 68)
+        self.assertEqual(path.sync_bins([Entry()] * 6 + [Entry(8, 512)], 0.5), {7: 0.5 - 0.5j})
+        regs[0xF00] = 0
+        with self.assertRaisesRegex(RuntimeError, "trellis enable"):
+            RuntimePath(supervisor, "tx", framing, True)
+
+
+class TrainingClockTests(unittest.TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        from tools.nokia.training_sachem import TrainingSachem
+
+        self.pilot = Mock(elapsed=0, deadline=None)
+        self.device = TrainingSachem(self.pilot)
+        self.device.irq.rd.return_value = 4
+
+    def test_fifo_constellations_match_wire_bytes(self):
+        from gdmt_init import r_byte
+        from tools.nokia.training_tx import dual_bank
+        from tools.nokia.training_medley import NativeMedley
+
+        for byte in range(256):
+            word = NativeMedley._pair_swap(byte) * 0x101
+            self.assertEqual(dual_bank(word), r_byte(byte))
+        self.assertNotEqual(dual_bank(0xFF00), dual_bank(0x00FF))
+
+    def test_segue_requires_ten_consecutive_armed_symbols(self):
+        for _ in range(9):
+            self.device.rx_score(-1)
+            self.device.tick(True)
+        self.device.rx_score(1)
+        self.device.tick(False)
+        for _ in range(9):
+            self.device.rx_score(-1)
+            self.device.tick(True)
+        supervisor = self.pilot.supervisor
+        supervisor.segue.assert_not_called()
+        supervisor.tx_done.assert_not_called()
+        self.device.rx_score(-1)
+        self.device.tick(True)
+        supervisor.segue.assert_called_once_with()
+        supervisor.tx_done.assert_called_once_with()
+
+    def test_serial_fifo_refills_on_sixteenth_symbol_and_blocks_early_compare(self):
+        from struct import pack
+
+        self.pilot.native.cpu.mem_read.return_value = pack("<3H", 26, 0, 1)
+        refills = []
+
+        def words():
+            for i in range(2):
+                refills.append(self.device.symbols)
+                yield i
+
+        # Declare one word, then have the guest supply a second.
+        self.device.queue(0x2DDB4, words(), 0, 1)
+        for _ in range(10):
+            self.device.tick(True)
+        for _ in range(15):
+            self.device.tick(False)
+        self.assertEqual(refills, [0])
+        with self.assertRaisesRegex(RuntimeError, "busy FIFO"):
+            self.device.tick(False)
+        self.assertEqual(refills, [0, 26])
+        self.assertFalse(self.device.drains)
+
+
 class SachemTests(unittest.TestCase):
     def test_descriptor(self):
         first, second = modem_images(bytes(pair()))

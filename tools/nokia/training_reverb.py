@@ -7,8 +7,7 @@ from struct import pack, unpack
 from gdmt_training import R_BINS, synthesize
 
 PR_TABLE_CONSTRUCTOR = 0x3BC40
-BUILD_REVERB_MAP = 0x2C000
-UPLOAD_REVERB_MAP = 0x12288
+START_TX = 0x31038
 MAP_ADDRESS = 0x94FB4
 PROGRAM_OFFSET = 0x3800
 TX_BUS = 0x12000000
@@ -20,6 +19,11 @@ class Reverb:
     schedule: tuple[int, ...]
     bins: dict[int, complex]
     samples: tuple[float, ...]
+    pru: bytes
+    mapper: int
+    channel: int
+    uploads: list
+    startup: tuple[int, ...]
 
 
 def build_reverb(native):
@@ -40,7 +44,7 @@ def build_reverb(native):
     vm.mem_write(caps + 8 + 0x218, pack("<H", 1))  # full-rate mapper configuration
 
     first, last = R_BINS[0], R_BINS[-1]
-    getters = {8: first, 0xC: last, 0x34: 32, 0x38: 32, 0x3C: 32, 0x40: 31, 0x44: 31}
+    getters = {8: first, 0xC: last, 0x10: first, 0x14: last, 0x34: 32, 0x38: 32, 0x3C: 32, 0x40: 31, 0x44: 31}
     for j, (offset, value) in enumerate(getters.items()):
         entry = GETTER_BASE + 2*j
         vm.hook_add(UC_HOOK_CODE, lambda _c, _a, _s, _u, v=value: native._return(v),
@@ -48,19 +52,44 @@ def build_reverb(native):
         w32(vtable + offset, entry | 1)
 
     native._call(PR_TABLE_CONSTRUCTOR)
-    native._call(BUILD_REVERB_MAP, mapper, first, last)
+    # Logical sequencer RAM, selected through the guest port descriptor.
+    port = alloc(0x94)
+    w32(itf + 0xC8, port)
+    w32(port + 4, itf)
+    w32(port + 0x88, 0x3000)
+    w32(itf + 0xDC, mapper)
+    uploads = []
+
+    def capture(_cpu, _kind, address, size, value, _user):
+        if address == TX_BUS + PROGRAM_OFFSET:
+            uploads.append([])
+        if size != 2 or not uploads or address != TX_BUS + PROGRAM_OFFSET + 2 * len(uploads[-1]):
+            raise RuntimeError("nonsequential upstream mapper upload")
+        uploads[-1].append(value)
+
+    vm.hook_add(UC_HOOK_MEM_WRITE, capture, begin=TX_BUS + PROGRAM_OFFSET, end=TX_BUS + 0x3FFF)
+    # Execute the ROM's TX startup, including the sequencer upload via
+    # 0x17cf4. Supply only the board revision and analog setup services.
+    hooks = [vm.hook_add(UC_HOOK_CODE, lambda *_: native._return(0), begin=pc, end=pc)
+             for pc in (0x10BF4, 0x2871C)]
+    try:
+        native._call(START_TX, mapper)
+    finally:
+        for hook in hooks:
+            vm.hook_del(hook)
     count, = unpack("<H", vm.mem_read(MAP_ADDRESS, 2))
     if count != 257 - first + 1:
         raise RuntimeError(f"unexpected REVERB map length {count}")
-    uploaded = []
+    startup = unpack("<73H", vm.mem_read(TX_BUS + 0x3000, 146))
 
-    def capture(_cpu, _kind, address, size, value, _user):
-        if size != 2 or address != TX_BUS + PROGRAM_OFFSET + 2 * len(uploaded):
-            raise RuntimeError("nonsequential upstream mapper upload")
-        uploaded.append(value)
+    # The PR constructor at 0x15540 stores PRU after the 514-byte PRD table.
+    pru = bytes(vm.mem_read(0x7D180 + 514, 63))
+    bins = decode_map(uploads[-1], count)
+    return Reverb(tuple(uploads[-1]), bins, synthesize(bins, 1 / 64), pru,
+                  mapper, channel, uploads, startup)
 
-    vm.hook_add(UC_HOOK_MEM_WRITE, capture, begin=TX_BUS, end=TX_BUS + 0x3FFF)
-    native._call(UPLOAD_REVERB_MAP, mapper, MAP_ADDRESS)
+
+def decode_map(uploaded, count):
     if len(uploaded) != count or uploaded[-2:] != [0x8420, 0xFC00]:
         raise RuntimeError("unexpected end of upstream mapper upload")
     bins = {}
@@ -75,4 +104,4 @@ def build_reverb(native):
         raise RuntimeError("firmware selected a different upstream REVERB band")
     # The software IFFT and level model stand in for the ASIC. Constellation
     # signs come from the actual uploaded mapper words, not from bench PRU.
-    return Reverb(tuple(uploaded), bins, synthesize(bins, 1 / 64))
+    return bins

@@ -2,8 +2,9 @@
 
 The default probe uses the native C-PILOT1 decision. Optional checkpoints
 exercise pilot FEQ, R-REVERB1 mapping, native message CRC/parameter handling,
-and MEDLEY readback and downstream option selection. The bench still owns
-clocking, transmit scheduling, the bit budget and final bit/gain allocation.
+and MEDLEY readback and downstream option selection. Native dispatch
+runs the modem supervisor through runtime entry. The bench clocks the
+wire and supplies the modeled hardware services.
 """
 from __future__ import annotations
 
@@ -55,7 +56,7 @@ class NativePilot:
         vm = native.cpu
         alloc, w32 = native._alloc, native._w32
         self.detector, itf, self.monitor, channel, vtable, self.output = (
-            alloc(n) for n in (0x90, 0x140, 0xB0, 0x10, 0x40, 4)
+            alloc(n) for n in (0x90, 0x140, 0xB0, 0x10, 0x50, 4)
         )
         vm.mem_map(MONITOR_BUS, 0x4000)
         for address, value in (
@@ -87,6 +88,8 @@ class NativePilot:
         native, arm = self.native, self.native.arm
         if address == PILOT_INDEX_GETTER:
             native._return(PILOT_BIN)
+        elif address == SUBSCRIBE_EVENT and cpu.reg_read(arm.UC_ARM_REG_R0):
+            return  # a later checkpoint supplies the real IRQ object
         elif address == LINE_POWER:
             # No physical AGC curve: normalized PCM power in dBFS at unity.
             word = cpu.reg_read(arm.UC_ARM_REG_R1)
@@ -110,18 +113,21 @@ class NativePilot:
             raise RuntimeError("expected a 16-bit logger read")
         self.logger_reads.append(address - MONITOR_BUS)
 
-    def _load_logger(self, coherent, power):
+    def publish_tone(self, tone, coherent, power):
         """Publish signed 24-bit sums, 40-bit power and zero status at the DSP aperture."""
         i, q = (min(0x7FFFFF, max(-0x800000, round(x))) & 0xFFFFFF
                 for x in (coherent.real, coherent.imag))
         power = min((1 << 40) - 1, round(power))
         write = self.native.cpu.mem_write
-        write(MONITOR_BUS + 0x2000 + 8 * PILOT_BIN, pack(
+        write(MONITOR_BUS + 0x2000 + 8 * tone, pack(
             "<4H", (i >> 16) | ((q >> 16) << 8), i & 0xFFFF, q & 0xFFFF, power >> 24,
         ))
-        write(MONITOR_BUS + 0x2800 + 4 * PILOT_BIN, pack(
+        write(MONITOR_BUS + 0x2800 + 4 * tone, pack(
             "<2H", (power >> 8) & 0xFFFF, (power & 0xFF) << 8,
         ))
+
+    def _load_logger(self, coherent, power):
+        self.publish_tone(PILOT_BIN, coherent, power)
         self.logger_reads.clear()
         self.native._call(READ_LOGGER, self.detector + 8, self.monitor, PILOT_BIN)
 
@@ -149,24 +155,36 @@ class NativePilot:
 
 
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
-        monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
+        monitor=False, native_timers=False, native_dispatch=False, native_reverb=False,
+        native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
         native_rate_ra=False, native_rate1=False, shared_capabilities=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
+    if native_dispatch:
+        native_timers = native_reverb = native_rate1 = native_rate_ra = native_rate2 = True
+        native_rbg = shared_capabilities = True
     if allow_nokia_pilot and not native_rbg:
         raise ValueError("Nokia pilot compatibility is only for unmodified native R-B&G")
     native_final |= native_rbg
     handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
                                 noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
-    if monitor:
+    if native_timers:
+        from .training_timers import TimedPilot
+
+        detector_class = TimedPilot
+    elif monitor:
         from .training_monitor import NativePilotMonitor
 
         detector_class = NativePilotMonitor
     else:
         detector_class = NativePilot
     detector = detector_class(handshake[0].negotiation.native)
+    if native_dispatch:
+        from .training_acquisition import ReverbAcquisition
+
+        detector.acquisition = ReverbAcquisition(detector)
     if native_reverb:
         from .training_reverb import build_reverb
 
@@ -181,6 +199,14 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         from .training_messages import NativeMessages1
 
         detector.messages = NativeMessages1(detector.native, shared_capabilities=shared_capabilities)
+        if native_dispatch:
+            from .training_timer import RateExchange
+            detector.messages.dispatcher = detector
+            detector.exchange = RateExchange(detector, detector.native._r32(detector.messages.message + 4))
+            from .training_showtime import Supervisor
+            detector.supervisor = Supervisor(detector.exchange)
+            from .training_sachem import TrainingSachem
+            detector.sachem = TrainingSachem(detector)
         options["remote_c_messages1"] = detector.messages.receive
     if native_rate1:
         from .training_reply import capture_rate1
@@ -211,6 +237,8 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         from .training_final import NativeFinalMessages
 
         detector.final_messages = NativeFinalMessages(detector.messages)
+        if native_dispatch:
+            options["upstream_mask"] = detector.final_messages.upstream_plan()
         options["remote_c_final"] = detector.final_messages.receive
     if native_rbg:
         options["remote_down_reply"] = detector.bigi.wire_reply
@@ -253,6 +281,10 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("rom", type=Path, help="Gx1x2230 ZIMG (R02-R04)")
+    parser.add_argument("--native-dispatch", action="store_true",
+                        help="run native training events through firmware SHOWTIME entry")
+    parser.add_argument("--native-timers", action="store_true",
+                        help="run the pilot monitor and gate R-REVERB1 on guest timer events")
     parser.add_argument("--monitor", action="store_true", help="run the next native monitor event before handoff")
     parser.add_argument("--native-reverb", action="store_true", help="render R-REVERB1 from the firmware mapper")
     parser.add_argument("--native-messages", action="store_true", help="check the first training message CRCs in firmware")
@@ -267,15 +299,43 @@ def main():
     parser.add_argument("--native-rate1", action="store_true", help="transmit native R-RATES1/R-MSG1 and both CRCs")
     parser.add_argument("--shared-capabilities", action="store_true", help="share the native capability container across training")
     args = parser.parse_args()
-    result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
+    if args.native_dispatch:
+        args.native_timers = args.native_reverb = args.native_rbg = True
+        args.native_rate1 = args.native_rate_ra = args.native_rate2 = True
+    result, pilot = run(late_slot1(args.rom.read_bytes()), native_dispatch=args.native_dispatch,
+                        monitor=args.monitor, native_timers=args.native_timers,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
                         native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1,
                         shared_capabilities=args.shared_capabilities)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
-    print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
-    if args.monitor:
+    if not args.native_dispatch:
+        print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
+    if args.native_dispatch:
+        events = [event for event in pilot.dispatched if event != "C-REVERB1"]
+        print(f"Native REVERB windows: {pilot.dispatched.count('C-REVERB1')}")
+        print(f"Dispatched events: {' -> '.join(events)}")
+        device = pilot.sachem
+        print(f"SACHEM mapper uploads: {len(pilot.reverb.uploads)}, TX stages: {device.tx.stages}")
+        print(f"SACHEM FIFO drains (symbols): {device.drains}")
+        print(f"SACHEM logger start/stop (TX symbols): {device.logger_started}/{device.logger_stopped}")
+        supervisor = pilot.supervisor
+        for side, words in supervisor.maps.items():
+            print(f"SACHEM runtime {side.upper()}: {len(words)} map words, "
+                  f"{len(supervisor.programs[side])} program words")
+        if supervisor.gains.values:
+            print(f"SACHEM TX gains: {sum(bool(g) for g in supervisor.gains.values)} active "
+                  f"of {len(supervisor.gains.values)} coefficients")
+        if device.online:
+            for side, path in (("RX", device.downstream), ("TX", device.upstream)):
+                buffer = path.framing.interleaved
+                print(f"SACHEM {side} framing: {path.frames} frames, RS parity {buffer.parity}, "
+                      f"depth {buffer.depth}, trellis {path.coded}")
+        print(f"Native modem state: {supervisor.state}")
+    if args.native_timers:
+        print(f"Pilot timer expiries (ticks, callback): {pilot.expiries}")
+    if args.monitor or args.native_timers:
         print(f"Native FEQ gain: {pilot.feq_gain:.6g}; words {pilot.feq_words.hex()}; timer {pilot.timer_request}")
     if args.native_reverb:
         print(f"Native R-REVERB1: {len(pilot.reverb.bins)} active tones, {len(pilot.reverb.schedule)} uploaded words")
@@ -306,7 +366,7 @@ def main():
         print(f"Native R-MSG-RA: {[header for _, header in pilot.rate_ra_replies]}")
     if args.native_rate2:
         print(f"Native R-MSG2: {[header for _, header in pilot.rate2_replies]}")
-    print(f"Hybrid bench (software after native checkpoints): {result.central} / {result.remote}; {result.rates}")
+    print(f"Hybrid bench: {result.central} / {result.remote}; {result.rates}")
 
 
 if __name__ == "__main__":

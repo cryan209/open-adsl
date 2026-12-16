@@ -27,6 +27,8 @@ class NativePilotMonitor(NativePilot):
     does not model the next receiver/timing stages or fire a synthetic timer.
     """
 
+    execute_timers = False
+
     def __init__(self, native):
         from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
@@ -42,7 +44,7 @@ class NativePilotMonitor(NativePilot):
         itf = read(self.training + 4)
         channel = read(itf + 0x68)
         vtable = read(channel)
-        config = native._alloc(0x300)
+        config = native._alloc(0x304)
         vm.mem_map(FEQ_BUS, 0x4000)
         # Runtime table checked by FEQ_RESET. This checkpoint leaves the
         # generic REVERB sign table at reset; the native pilot override is
@@ -81,9 +83,12 @@ class NativePilotMonitor(NativePilot):
             self.feq_gain, = unpack("<f", pack("<I", cpu.reg_read(arm.UC_ARM_REG_R1)))
         elif address == TIMER_START:
             callback = cpu.reg_read(arm.UC_ARM_REG_R2)
+            if callback in (0x2B651, 0x302F1):
+                return
             ticks = cpu.reg_read(arm.UC_ARM_REG_R3)
             self.timer_request = callback, ticks
-            n._return()
+            if not self.execute_timers:
+                n._return()
         else:
             self.next_services.append(address)
             n._return()

@@ -48,6 +48,7 @@ class BigiProbe:
         from unicorn import UC_HOOK_CODE
         if not messages.checks or not messages.checks[-1].accepted:
             raise ValueError("need accepted native C-MESSAGES1 parameters")
+        self.dispatcher = messages.dispatcher
         self.n = n = messages.native
         self.caps = messages.caps
         self.itf = itf = n._r32(messages.message + 4)
@@ -149,8 +150,19 @@ class BigiProbe:
                                      (0x2800+4*k, (error >> 8) & 0xFFFF),
                                      (0x2802+4*k, (error & 0xFF) << 8)):
                     n.cpu.mem_write(self.bus + offset, pack("<H", word))
-            n._call(SNR_CONVERTER, self.converter, r, 11)
-            q4 = unpack(f"<{self.count}h", n.cpu.mem_read(n._r32(r + 0x78), self.count * 2))
+            def q4_snapshot():
+                return unpack(f"<{self.count}h", n.cpu.mem_read(n._r32(r + 0x78), self.count * 2))
+
+            q4 = None
+            if self.dispatcher:
+                def at_capacity(*_):
+                    nonlocal q4
+                    q4 = q4_snapshot()
+
+                hooks.append(n.cpu.hook_add(UC_HOOK_CODE, at_capacity, begin=MAX_CAPACITY, end=MAX_CAPACITY))
+            else:
+                n._call(SNR_CONVERTER, self.converter, r, 11)
+                q4 = q4_snapshot()
             self.initial_bits = ()
             self.supported = None
             self.stopped = False
@@ -158,11 +170,18 @@ class BigiProbe:
             for entry in (INITIAL_LOAD_DONE, REPORT_CAPACITY, CLOCK_READ, CLOCK_DELTA, POWER_NOT_DECREASING):
                 hooks.append(n.cpu.hook_add(UC_HOOK_CODE, self._observe, begin=entry, end=entry))
             try:
-                n._call(MAX_CAPACITY, r, instruction_limit=100_000_000)
+                if self.dispatcher:
+                    from .training_medley_irq import dispatch_measurement
+
+                    self.measurement_events = dispatch_measurement(self)
+                else:
+                    n._call(MAX_CAPACITY, r, instruction_limit=100_000_000)
             except RuntimeError as exc:
                 if str(exc) != f"call {MAX_CAPACITY:#x} did not return":
                     raise
                 self.stopped = True
+            if q4 is None:
+                raise RuntimeError("native MEDLEY listener never entered the bit-budget routine")
             return CapacityProbe(lo, hi, pilot, q4, self.initial_bits, self._rows(),
                                  self.supported, self.stopped, self.stagnant)
         finally:

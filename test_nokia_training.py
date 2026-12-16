@@ -66,6 +66,34 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertIn(("subscribe training monitor", (0x128, 6)), pilot.requests)
         self.assertIn("C_PILOT detected", pilot.native.log)
 
+    def test_guest_pilot_timer_rearms_until_receiver_counter_reaches_three(self):
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training import WINDOW
+        from tools.nokia.training_timers import TimedPilot, RECEIVER_SERVICES
+
+        for completed in (0, 2):
+            pilot = TimedPilot(NativeHandshake(self.image))
+            samples = c_pilot()
+            for _ in range(WINDOW + 16):
+                ready = pilot.push(samples)
+            self.assertTrue(ready)
+            self.assertEqual(pilot.deadline, 150)
+            # Resume a second checkpoint one receiver update from completion.
+            counter = pilot.training + 0xC
+            pilot.native.cpu.mem_write(counter, pack("<H", completed))
+            for step in range(completed, 3):
+                delay = 150 if step == completed else 300
+                for _ in range(delay - 1):
+                    self.assertFalse(pilot.advance_quiet())
+                self.assertEqual(len(pilot.expiries), step - completed)
+                self.assertEqual(pilot.advance_quiet(), step == 2)
+                self.assertEqual(pilot.native.cpu.mem_read(counter, 2), pack("<H", step + 1))
+                self.assertEqual(pilot.next_services[-2:], list(RECEIVER_SERVICES))
+            self.assertIsNone(pilot.deadline)
+            with self.assertRaises(RuntimeError):
+                pilot.advance_quiet()
+
     def test_native_follow_up_scales_pilot_and_arms_timer(self):
         from tools.nokia.ghs import NativeHandshake
         from tools.nokia.training import WINDOW
@@ -105,6 +133,9 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertEqual(len(reverb.bins), 25)
         self.assertEqual(reverb.bins, r_reverb_bins("A"))
         self.assertEqual(reverb.samples, r_reverb("A"))
+        from gdmt_init import r_medley
+        from tools.nokia.training_tx import medley
+        self.assertEqual(tuple(medley(reverb)), tuple(r_medley(i) for i in range(63)))
 
     def test_c_messages1_native_crc_and_backup_votes(self):
         from gdmt_init import Profile
@@ -408,7 +439,156 @@ class NokiaTrainingTests(unittest.TestCase):
                 self.assertEqual(result.downstream["aal5_packets"], (down,))
                 self.assertEqual(result.upstream["aal5_packets"], (up,))
 
+    def test_dispatched_reverb_requires_broadband_tones(self):
+        from gdmt_training import c_reverb
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_acquisition import ReverbAcquisition
+        from tools.nokia.training_timers import TimedPilot
+
+        pilot = TimedPilot(NativeHandshake(self.image))
+        detector = ReverbAcquisition(pilot)
+        for block in (c_pilot(), (0.0,) * N, c_reverb()):
+            for _ in range(31):
+                self.assertFalse(detector.push(block))
+            accepted = detector.push(block)
+        self.assertTrue(accepted)
+        self.assertEqual(detector.decisions, [0, 0, 11])
+        self.assertEqual(pilot.monitor_writes, [0x1AB5] * 3)
+        self.assertIn("C_REVERB_FR1 detected", pilot.native.log)
+
+    def test_dispatch_wire_fault_reaches_peer(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        result, pilot = run(self.image, native_dispatch=True, allow_nokia_pilot=True,
+                            profile=Profile(faults=frozenset({"R-RATES1"})))
+        self.assertFalse(result.showtime)
+        self.assertIn("R-CRC1", result.central_reason)
+        from gdmt_messages import bytes_to_bits, check_crc
+        # The guest buffer is intact. Only the outgoing symbol was flipped.
+        check_crc(bytes_to_bits(pilot.rate1_replies[0][0])[32:400], "guest R-CRC1")
+        self.assertFalse(pilot.rate2_replies)
+        self.assertNotIn("SHOWTIME", pilot.dispatched)
+
+    def test_dispatch_stops_after_bad_adaptive_crc(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+
+        result, pilot = run(self.image, native_dispatch=True, allow_nokia_pilot=True,
+                            profile=Profile(faults=frozenset({"C-RATES-RA"})))
+        self.assertFalse(result.showtime)
+        self.assertEqual(result.remote_reason, "Nokia firmware rejected C-RATES-RA/C-MSG-RA CRC")
+        self.assertEqual(pilot.dispatched[-1], "C-MESSAGES-RA")
+        self.assertEqual(pilot.exchange.states, [0])
+        self.assertFalse(pilot.rate2_replies)
+        self.assertEqual(pilot.supervisor.state, 6)
+        self.assertIsNone(pilot.exchange.pending)
+        self.assertNotIn("SHOWTIME", pilot.dispatched)
+
+    def test_incompatible_runtime_program_blocks_showtime(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_irq import Interrupt
+
+        read = Interrupt.rd
+
+        def corrupt_count(irq, offset):
+            word = read(irq, offset)
+            if offset == 0x4200 + 15 * 2:
+                self.assertEqual(word, 0xC944)
+                return 0xC943
+            return word
+
+        with patch.object(Interrupt, "rd", corrupt_count):
+            with self.assertRaisesRegex(RuntimeError, "incompatible Nokia tx superframe count"):
+                run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+
+    def test_bad_runtime_mapper_tone_blocks_showtime(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_irq import Interrupt
+
+        read = Interrupt.rd
+
+        def corrupt_carrier(irq, offset):
+            word = read(irq, offset)
+            # First data row follows the odd-carrier trellis filler.
+            if offset == 0x3802:
+                self.assertEqual(word & 255, 7)
+                return word ^ 1
+            return word
+
+        with patch.object(Interrupt, "rd", corrupt_carrier):
+            with self.assertRaisesRegex(RuntimeError, "tx map disagrees with negotiated B&G"):
+                run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+
+    def test_runtime_gain_ram_affects_upstream_pcm_only(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_gain import GainRam
+
+        check = GainRam.check
+
+        def attenuate_after_upload(ram, cpu):
+            check(ram, cpu)
+            ram.values[:] = [v // 2 for v in ram.values]
+
+        with patch.object(GainRam, "check", attenuate_after_upload):
+            result, _ = run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+        self.assertTrue(result.link_up)
+        self.assertGreater(result.upstream["uncorrectable"], 0)
+        self.assertEqual(result.downstream["uncorrectable"], 0)
+
+    def test_bad_rx_interleaver_span_blocks_showtime(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_irq import Interrupt
+
+        read = Interrupt.rd
+
+        def corrupt_depth(irq, offset):
+            word = read(irq, offset)
+            if offset == 0x60C:
+                self.assertEqual(word, 32)
+                return 16
+            return word
+
+        with patch.object(Interrupt, "rd", corrupt_depth):
+            with self.assertRaisesRegex(RuntimeError, "RX deinterleaver span"):
+                run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+
+    def test_missing_transmit_completion_blocks_showtime(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_irq import Interrupt
+
+        signal = Interrupt.signal
+        def drop_tx(irq, status, bit, name, **kwargs):
+            if (status, bit) != (0x168, 2):
+                return signal(irq, status, bit, name, **kwargs)
+            self.assertEqual(irq.pilot.supervisor.state, 6)
+            self.assertTrue(irq.rd(status + 2) & (1 << bit))
+
+        with patch.object(Interrupt, "signal", drop_tx):
+            with self.assertRaisesRegex(RuntimeError, "missing Nokia showtime timer"):
+                run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+
     def test_cleaner_line_negotiates_more_than_544_kbps_upstream(self):
+        self._clean_link(False)
+
+    def test_dispatched_clean_link(self):
+        from unittest.mock import patch
+        import gdmt_init
+
+        def unexpected(*args, **kwargs):
+            raise AssertionError("bench transmitter used during native dispatch")
+
+        with patch.object(gdmt_init.Remote, "_transmit", unexpected), patch.multiple(
+                gdmt_init, R_SCHEDULE=(), up_signal=unexpected, r_medley=unexpected,
+                r_byte=unexpected, r_reverb=unexpected, r_segue=unexpected):
+            self._clean_link(True)
+
+    def _clean_link(self, dispatch):
         from random import Random
 
         from gdmt_init import Profile
@@ -417,16 +597,108 @@ class NokiaTrainingTests(unittest.TestCase):
         rng = Random(913)
         down, up = (bytes(rng.randrange(256) for _ in range(8192)) for _ in range(2))
         profile = Profile(showtime_superframes=48, aal5_down=(down,), aal5_up=(up,))
-        result, pilot = run(self.image, monitor=True, native_reverb=True, native_rate1=True,
-                            native_rate_ra=True, native_rate2=True, native_rbg=True,
-                            allow_nokia_pilot=True, shared_capabilities=True, noise=0.0002, profile=profile)
+        from unittest.mock import patch
+        from tools.nokia import training_reply
+
+        with patch.object(training_reply, "_transmit", wraps=training_reply._transmit) as transmit:
+            result, pilot = run(self.image, native_dispatch=dispatch, native_timers=True,
+                                native_reverb=True, native_rate1=True, native_rate_ra=True,
+                                native_rate2=True, native_rbg=True,
+                                allow_nokia_pilot=True, shared_capabilities=True, noise=0.0002, profile=profile)
+        self.assertEqual(pilot.expiries, [(t, 0x31335) for t in (150, 450, 750)])
+        times = {name: sample for sample, name in result.trace}
+        self.assertEqual(times["pilot timer complete"] - times["detected C-PILOT1"], 751 * N)
+        self.assertEqual(times["R-REVERB1"], times["pilot timer complete"])
+        self.assertEqual([(call.args[3], call.args[4]) for call in transmit.call_args_list],
+                         [(0x2DDB4, 29), (0x2E1F4, 15), (0x2E030, 9), (0x2DC80, 512)])
         self.assertTrue(result.link_up, result.trace[-20:])
-        self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (7616, 1024))
+        self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]),
+                         (7616, 928 if dispatch else 1024))
         self.assertEqual(pilot.rate1_replies[0][1]["max_bits"], 14)
         self.assertTrue(pilot.messages.shared_capabilities)
         probe = pilot.bigi.probes[6]
         self.assertEqual(probe.caps, pilot.messages.caps)
-        self.assertEqual(probe.supported, 3012)
+        if dispatch:
+            self.assertEqual(pilot.acquisition.decisions[-1], 11)
+            self.assertEqual(pilot.dispatched[-13:], [
+                "C-MESSAGES1", "R-RATES1 compare", "R-RATES1 sent",
+                "MEDLEY arm", "MEDLEY complete", "R-RATES-RA sent",
+                "C-MESSAGES-RA", "R-RATES2 sent", "C-MESSAGES2", "R-B&G sent",
+                "RX completion", "TX completion", "SHOWTIME"])
+            self.assertEqual(pilot.supervisor.tx_states, [1, 2, 3, 3])
+            self.assertEqual(pilot.supervisor.path, [0, 1, 2, 0xFFFFFFFF])
+            self.assertEqual(pilot.supervisor.state, 9)
+            self.assertEqual(pilot.supervisor.prepared, ["rx", "tx"])
+            self.assertEqual(pilot.final_messages.checks[-1].native_tones, (7, 29))
+            gains = pilot.supervisor.gains.values
+            self.assertEqual(len(gains), 256)
+            self.assertEqual([k for k, gain in enumerate(gains) if gain], list(range(7, 30)))
+            # With unity wire gain, the native coefficient also depends on
+            # the constellation size (13 bits on 11/29, 14 on the rest).
+            self.assertEqual(gains[7:30], [27208 if k in (11, 29) else 18935 for k in range(7, 30)])
+            self.assertEqual([k for k, entry in enumerate(result.up_table[0], 1) if entry.bits],
+                             list(range(7, 30)))
+            for side, tables in (("rx", result.down_table), ("tx", result.up_table)):
+                words = pilot.supervisor.maps[side]
+                self.assertEqual(words[-1], 0xFC00)
+                self.assertEqual([(w >> 10, w & 255) for w in words if 2 <= w >> 10 <= 15],
+                                 sorted((e.bits, k) for k, e in enumerate(tables[0], 1) if e.bits))
+            from struct import unpack_from
+            for direction, source, length in (("rx", 0x3F0E8, 45), ("tx", 0x3F50C, 37)):
+                self.assertEqual(pilot.supervisor.programs[direction],
+                                 unpack_from(f"<{length}H", self.image, source + 2))
+            self.assertEqual(pilot.supervisor.registers(), (68, 68))
+            self.assertIn("*** start RUNTIME ***", pilot.native.log)
+            from dmt import SYMBOL
+            device = pilot.sachem
+            import psd
+            from tools.nokia.training_gain import coefficient, qam_scale
+            feq = pilot.supervisor.feq
+            self.assertEqual(len(pilot.feq_transfers) - feq.start, 3 * 256)
+            self.assertEqual(len(feq.values), 256)
+            for k, entry in enumerate(result.down_table[1], 1):
+                if entry.bits:
+                    inverse = device.tx.remote.eq.inverse[k]
+                    self.assertEqual(inverse, feq.values[k] * qam_scale(entry))
+                    seed = coefficient(pilot.feq_rows[k + 256])
+                    self.assertLess(abs(inverse / seed - 1), 0.003)
+            for side, path, table, parity, depth in (
+                    ("C", device.downstream, result.down_table[1], 16, 32),
+                    ("R", device.upstream, result.up_table[1], 8, 8)):
+                self.assertEqual(path.frames, 68)
+                buffer = path.framing.interleaved
+                self.assertEqual((buffer.parity, buffer.depth), (parity, depth))
+                self.assertEqual(path.sync_bins(table, 1), psd.sync_bins(side, table, 1))
+            self.assertNotEqual(device.upstream.corrections[7], 1.0)
+            self.assertEqual(len(pilot.reverb.uploads), 2)
+            self.assertEqual(device.tx.stages, [1, 2, 3])
+            self.assertEqual(device.tx.serial_bits, 464)
+            self.assertEqual(device.tx.exchange_program[12], 0xC90A)
+            self.assertEqual(times["R-REVERB4"] - times["R-MEDLEY"], 16384 * SYMBOL)
+            self.assertEqual(times["R-MEDLEY"] - times["R-RATES1"], 464 * SYMBOL)
+            self.assertEqual(device.drains, [
+                ("R-RATES1 sent", 464), ("R-RATES-RA sent", 15),
+                ("R-RATES2 sent", 9), ("R-B&G sent", 512)])
+            self.assertEqual((device.rx_run, device.tx_run), (10, 10))
+            self.assertEqual(device.symbols - device.tx_complete, 50)
+            self.assertEqual(times["firmware approved showtime"] - times["R-SEGUE5"], 60 * SYMBOL)
+            self.assertTrue(device.online)
+            self.assertEqual(pilot.exchange.arm_symbol, 280)
+            self.assertEqual(device.completions, [474, 25, 19, 522])
+            self.assertIsNone(pilot.exchange.pending)
+            self.assertEqual(pilot.exchange.resumed, [
+                (0x2B4B0, 0x2DDB4), (0x2B2FA, 0x2E1F4),
+                (0x2B4B0, 0x2E030), (0x2B4B0, 0x2DC80)])
+            self.assertEqual(pilot.exchange.states, [0, 1, 2])
+            self.assertEqual(pilot.messages.rate1_expiry.symbol, 474)
+            self.assertEqual(probe.armed_control, 0xA07B)
+            self.assertEqual(probe.measurement_events, 1)
+            self.assertFalse(device.logging)
+            self.assertEqual(device.logger_stopped - device.logger_started, 511)
+            self.assertEqual(pilot.medley.symbols, 512)
+            self.assertEqual(probe.supported, 3010)
+        else:
+            self.assertEqual(probe.supported, 3012)
         self.assertEqual(probe.reply.table[63].bits, 0)
         for direction, expected in ((result.downstream, down), (result.upstream, up)):
             self.assertEqual(direction["aal5_packets"], (expected,))

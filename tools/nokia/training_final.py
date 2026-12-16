@@ -38,13 +38,50 @@ class NativeFinalMessages:
         self.native = n = messages.native
         self.itf = n._r32(messages.message + 4)
         self.checks = []
+        self.tx = None
+
+    def _tone_range(self, tx):
+        n = self.native
+        vtable = n._r32(tx)
+        return tuple(n._call(n._r32(vtable + off), tx) for off in (0x10, 0x14))
+
+    def upstream_plan(self):
+        """Create the dispatch TX channel before the peer budgets C-B&G."""
+        from unicorn import UC_HOOK_CODE
+
+        n = self.native
+        mode = self.messages.caps + 0x220
+        saved = n._r32(mode)
+        hook = n.cpu.hook_add(UC_HOOK_CODE, self._malloc, begin=BUFFER_ALLOC, end=BUFFER_ALLOC)
+        try:
+            n._w32(mode, saved & ~0x200)
+            self.tx = n._call(TX_CTOR, 0, self.itf)
+            lo, hi = self._tone_range(self.tx)
+            if not 1 <= lo <= hi <= 31:
+                raise RuntimeError("invalid Annex A TX carrier range")
+            return range(lo, hi + 1)
+        finally:
+            n._w32(mode, saved)
+            n.cpu.hook_del(hook)
 
     def _malloc(self, cpu, _address, _size, _user):
         n = self.native
         n._return(n._alloc(cpu.reg_read(n.arm.UC_ARM_REG_R0)))
 
+    def create_receiver(self):
+        from unicorn import UC_HOOK_CODE
+
+        n = self.native
+        hook = n.cpu.hook_add(UC_HOOK_CODE, self._malloc, begin=BUFFER_ALLOC, end=BUFFER_ALLOC)
+        try:
+            return n._call(C_FINAL_CTOR, 0, self.itf)
+        finally:
+            n.cpu.hook_del(hook)
+
     def _inspect(self, cpu, address, _size, _user):
         self._outcome = OUTCOMES[address]
+        if self._outcome == "accepted" and self.messages.dispatcher:
+            return  # continue into the rate task on this very stack
         # Observe the original caller's branch without invoking an absent
         # task scheduler. The checked decoder and its state writes run.
         cpu.reg_write(self.native.arm.UC_ARM_REG_PC, (address + 4) | 1)
@@ -52,12 +89,7 @@ class NativeFinalMessages:
     def receive(self, equalizer, symbols, carriers, down_option):
         if len(symbols) != ANNEX_A_SYMBOLS or len(carriers) != 2:
             raise ValueError("expected 73 Annex A symbols with two carrier banks")
-        words = []
-        for symbol in symbols:
-            lo, hi = (NativeMedley._pair_swap(equalizer.byte(symbol, (base,)))
-                      for base in carriers)
-            words.append(lo | hi << 8)
-        return self.decode(words, down_option)
+        return self.decode(NativeMedley.bank_words(equalizer, symbols, carriers), down_option)
 
     def decode(self, words, down_option):
         from unicorn import UC_HOOK_CODE
@@ -74,19 +106,22 @@ class NativeFinalMessages:
         self._outcome = None
         try:
             hooks.append(n.cpu.hook_add(UC_HOOK_CODE, self._malloc, begin=BUFFER_ALLOC, end=BUFFER_ALLOC))
-            tx = n._call(TX_CTOR, 0, itf)
+            tx = self.tx or n._call(TX_CTOR, 0, itf)
+            if self.messages.dispatcher:
+                # Keep the guest's C-RATES-RA framing options on the TX
+                # channel that consumes C-RATES2 and programs the mapper.
+                n.cpu.mem_write(tx + 0x10, bytes(n.cpu.mem_read(original_tx + 0x10, 32)))
             n._w32(itf + 0x74, tx)
             n.cpu.mem_write(rx + 0x48, pack("<H", down_option - 1))
-            receiver = n._call(C_FINAL_CTOR, 0, itf)
+            receiver = n._r32(itf + 0x48) if self.messages.dispatcher else n._call(C_FINAL_CTOR, 0, itf)
             count = n._call(n._r32(n._r32(receiver) + 0x10), receiver)
             if count != len(words):
                 raise RuntimeError("firmware requested an unexpected final-symbol count")
             for a in OUTCOMES:
                 hooks.append(n.cpu.hook_add(UC_HOOK_CODE, self._inspect, begin=a, end=a))
             buf = receiver + 0x14
-            n.cpu.mem_write(buf, pack("<73H", *words))
             log_mark = len(n.log)
-            n._call(C_FINAL_DONE, receiver, 0)
+            self.messages.complete(receiver, C_FINAL_DONE, buf, words)
             if self._outcome == "no upstream option":
                 self.checks.append(FinalCheck(self._outcome))
                 return {"option": None}, None
@@ -98,8 +133,7 @@ class NativeFinalMessages:
                 raise MessageError(f"Nokia rejected final training: {cause}")
             payload = bytes(n.cpu.mem_read(buf, count * 2))[::2]
             raw = decode("c", payload[9:71])
-            vtable = n._r32(tx)
-            lo, hi = (n._call(n._r32(vtable + off), tx) for off in (0x10, 0x14))
+            lo, hi = self._tone_range(tx)
             if not 1 <= lo <= hi <= len(raw):
                 raise RuntimeError("invalid upstream carrier plan from firmware")
             # The original TX channel only has rows for its usable carrier
@@ -119,6 +153,11 @@ class NativeFinalMessages:
             u16 = lambda offset: unpack("<H", n.cpu.mem_read(tx + offset, 2))[0]
             msg = dict(option=(down_option, u16(0x48) + 1), attenuation=u16(0x56),
                        margin=n.cpu.mem_read(tx + 0x5D, 1)[0] // 2, bmax=u16(0x52))
+            if self.messages.dispatcher:
+                self.messages.dispatcher.supervisor.tx = tx
+                # The runtime mapper calls the same carrier-range getters
+                # again. Keep the Annex A plan that allocated the TX rows.
+                original_annex &= ~0x200
             self.checks.append(FinalCheck("accepted", backup, (lo, hi), payload))
             return msg, tuple(table)
         finally:

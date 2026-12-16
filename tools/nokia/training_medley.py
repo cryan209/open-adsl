@@ -64,6 +64,11 @@ class NativeMedley:
             (messages.caps + 0x2EC, 8192),  # local Annex A downstream cap, kbps
         ):
             native._w32(address, value)
+        if messages.dispatcher:
+            # Runtime 0x14de4 loads the monitor count then sets bit 9.
+            bank = messages.dispatcher.exchange.irq.bank
+            for field, offset in ((0x5C, 0x728), (0x6C, 0x72A)):
+                native.cpu.mem_write(self.monitor + field, pack("<II", bank, offset // 2))
         # Neutral pilot-only FEQ seed at the measurement checkpoint. It
         # adjusts the pilot bin only, which is excluded from data loading.
         native.cpu.mem_write(self.pilot_feq + 0x88 + PILOT_BIN * 12,
@@ -126,6 +131,16 @@ class NativeMedley:
         return snr, power
 
     def _adaptive_accepted(self, _cpu, _address, _size, _user):
+        if self.messages.dispatcher:
+            exchange = self.messages.dispatcher.exchange
+            if exchange.sending:
+                return
+            if _cpu.reg_read(self.native.arm.UC_ARM_REG_R0) != exchange.owner:
+                raise RuntimeError("unexpected rate-exchange owner")
+            if self._ra_phase:
+                self._ra_ok = True
+            exchange.suspend(_address)
+            return
         if not self._ra_phase:
             raise RuntimeError("unexpected RA dispatch outside native receive")
         self._ra_ok = True
@@ -135,14 +150,18 @@ class NativeMedley:
     def _pair_swap(value):
         return ((value & 0x55) << 1) | ((value & 0xAA) >> 1)
 
+    @classmethod
+    def bank_words(cls, equalizer, symbols, carriers):
+        words = []
+        for symbol in symbols:
+            a, b = (cls._pair_swap(equalizer.byte(symbol, (base,))) for base in carriers)
+            words.append(a | b << 8)
+        return words
+
     def receive_adaptive(self, equalizer, symbols, carriers):
         if len(symbols) != 130 or len(carriers) != 2:
             raise ValueError("expected a 130-symbol C-MESSAGES-RA with two carrier banks")
-        words = []
-        for symbol in symbols:
-            a, b = (self._pair_swap(equalizer.byte(symbol, (base,))) for base in carriers)
-            words.append(a | b << 8)
-        return self.decode_adaptive(words)
+        return self.decode_adaptive(self.bank_words(equalizer, symbols, carriers))
 
     def decode_adaptive(self, words):
         if len(words) != 130:
@@ -151,8 +170,7 @@ class NativeMedley:
         self._ra_ok = False
         n = self.native
         try:
-            n.cpu.mem_write(self.ra + 0x14, pack("<130H", *words))
-            n._call(C_MESSAGES_RA_DONE, self.ra, 0)
+            self.messages.complete(self.ra, C_MESSAGES_RA_DONE, self.ra + 0x14, words)
         finally:
             self._ra_phase = False
         if not self._ra_ok:

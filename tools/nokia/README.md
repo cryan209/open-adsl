@@ -350,11 +350,158 @@ firmware, without implying that the modem is running autonomously.
   alternatives into modem memory and applies the peer max bits per tone, PSD,
   target margin and framing settings. It does not select the final rate.
 
-The combined run is still a **hybrid bench**: 7,616 / 544 kbit/s and 256
-byte-exact AAL5 bytes each way, but the later channel analysis and the rate
-choice are software results. Full Nokia-controlled training needs the
-remaining interrupt/timer-driven receiver/transmitter integration, then
-firmware-owned parameter application and rate exchanges through Showtime.
+With only these probes enabled, the bench reached 7616/544 kbps and
+carried 256 AAL5 bytes each way. Later channel analysis and rate choice
+run in software in this configuration. Use `--native-dispatch` below
+to keep the firmware involved through runtime entry.
+
+### Pilot timer and modem event dispatch
+
+```sh
+python -m tools.nokia.training "$ROM" --native-timers --native-reverb
+```
+
+`--native-timers` includes the monitor. It lets the original timer start
+routine (`0x1975c`) allocate its callback object and arm a one-shot timer.
+The bench supplies the RTOS clock and queue services. The firmware timer
+task (`0x703c`) builds a 16-byte event and frees the pool slot. The modem
+task (`0x14a70`) receives it and dispatches through `0x110d0` and the
+callback object's virtual method to `0x31334`. Each task runs until its
+next blocking wait. The checkpoint enables dispatch on an active modem.
+
+The callback increments the receiver counter, requests two receiver
+services (modeled as successful), and decides whether to rearm. From
+reset it fires at ticks 150, 450 and 750. Starting the counter at two
+in a test gives just the first expiry. The bench uses the cleared
+active flag to release R-QUIET2 and begin R-REVERB1. This mapping and
+one RTOS tick per unprefixed DMT symbol are bench assumptions. The
+physical tick duration and actual transmitter trigger remain unverified.
+Later training phases still use the bench schedule. The separate startup
+registers programmed during message transmission are outside this model.
+
+### Run the native dispatcher through SHOWTIME
+
+```sh
+python -m tools.nokia.training "$ROM" --native-dispatch --allow-nokia-pilot
+```
+
+`--native-dispatch` includes the pilot timers, native transmit mapper,
+shared capabilities and all four native replies. The separate pilot option
+relaxes the simulated peer's gain check. Strict checking remains the default.
+
+The bench seeds modem state 4 at the G.hs handoff. Event zero at
+`0x2cb80` enters state 6. The guest supervisor and modem task stay
+live through runtime entry. Pilot lock and REVERB acquisition signal
+the supervisor. The ROM dispatcher (`0x11a28`) posts events for the
+modem task (`0x14a70`).
+
+- **Upstream PCM.** The SACHEM transmitter in `training_tx.py` replaces
+  the bench remote transmitter for the full training interval. Startup
+  code at `0x31038` uploads a 73-word sequencer program and the
+  REVERB map. The emulator renders the mapped tones and reverses
+  their signs for SEGUE. MEDLEY advances 64 bits per symbol through
+  the 63-bit PRU period initialized by the guest at `0x15540`.
+  During MEDLEY the ROM rebuilds and uploads the next REVERB map
+  at `0x2b6ac` and `0x2b6b8`.
+- **REVERB acquisition.** The listener at `0x2adac` starts in state 2
+  after C-RECOV. The emulator invokes the initial logger arm with the
+  arguments from `0x2ac4e`. Each retry executes the ROM rearm at
+  `0x2aeda`. Monitor word `0x1ab5` selects 32 symbols per window.
+  The ROM checks tones 40, 56 and 64 plus a bench list of 72, 88 and
+  104. Its decision at `0x2d664` must return 11 and take the
+  C_REVERB_FR1 branch before equalizer training starts.
+- **Rate exchange.** A modeled demapper interrupt invokes the native
+  receiver through its virtual method at offset `0x18`. When the guest
+  needs a reply, the emulator saves its CPU context and stack, then
+  resumes that call when the wire is ready. The ROM selects the reply
+  and retains the negotiated options. `TrainingSachem` clocks the FIFO
+  from completed TX symbols. The four bursts drain in 464, 15, 9 and
+  512 symbols. The first waits for the guest compare at symbol 474.
+  The others signal the transmit sequencer at `0x31680` on drain
+  through register `0x168`, bit 0. The transmitter reads the guest
+  state to select adaptive rates, second rates or bits and gains.
+  It waits for a suspended guest callback before each reply.
+  The final SEGUE waits for the TX completion mask to be armed.
+- **MEDLEY.** The transmit sequencer starts the 280-tick timer.
+  The logger arms at R-MEDLEY symbol 290. The receiver counts only
+  samples taken while the logger is active, preserving the C-MEDLEY
+  reference sequence index. The 512th sample completes the window and
+  triggers the native capacity calculation. Rate selection reuses the
+  result when the wire is ready for R-MSG-RA.
+- **Runtime tone maps.** The TX channel constructor (`0x31488`) now runs
+  before rate selection. Its Annex A getters return carriers 7–29. The
+  simulated ATU-C uses this range for its offers and C-B&G, without
+  changing the measured MEDLEY power. This is a bench configuration,
+  not extra signalling over the wire. The same channel receives C-B&G
+  and keeps the Annex A selection for runtime. The native demapper
+  (`0xd374`) and mapper (`0x12298`) write SACHEM RAM at offsets `0x1400`
+  and `0x3800`. Before handoff, the emulator checks the QAM carrier order,
+  bit counts and odd-carrier padding against both negotiated tables.
+  `training_runtime.py` uses the PR sign bits to generate upstream sync
+  symbols and downstream sync references. The software peer computes
+  its own signs independently.
+- **Downstream equalizer.** At the REVERB measurement boundary the bench
+  supplies the complex inverse channel. Guest `0xf414` quantizes it and
+  `0xf868` writes 256 coefficients into the pilot monitor's indirect RAM.
+  The original `0xfefc` reads that bank, applies the bit and gain rows
+  and uploads the other bank. The emulator checks all 768 transfers.
+  It decodes the signed 20-bit components and shared exponent and uses
+  the new bank for data tones. The adapter accounts for normalization
+  already performed by the software QAM slicer. The bench still tracks
+  the pilot and supplies acquisition timing.
+- **Upstream gains.** The ROM computes 256 TX coefficients at `0x10d10`.
+  `training_gain.py` models the indirect RAM writes at `0x12044`: the
+  guest sends three halfwords per pair and polls for completion. The
+  emulator unpacks the pair and clears the busy bit on the first poll.
+  All 128 transfers must reproduce the guest's coefficient array. For
+  data symbols the emulator replaces the software mapper's gain and QAM
+  normalization with the uploaded coefficient, using the full-rate
+  reference at `0x10a18` and a constellation-dependent binary shift.
+  Analog scaling is unverified. Bit swaps fall back to software TX gains
+  and sync generation; the emulator does not reprogram RAM at runtime.
+- **Framing.** The RX and TX setup routines (`0x1781c`, `0x179c0`) run
+  through their returns. The bench transfers the four firmware-decoded
+  C-RATES-RA rows to each runtime channel. The guest selects a row and
+  programs RS byte counts and interleaver geometry at `0xcd78` and
+  `0xed0c`. The emulator also checks the RX span, trellis enables and
+  active-carrier monitor count. The remote's software framer and deframer
+  use the programmed parameters after checking them against the peer.
+  The modeled register descriptors are for the tested mode-3 configuration.
+- **SHOWTIME.** SACHEM counts ten consecutive C-SEGUE3 reversals
+  while the RX interrupt is armed. The ROM checks the options, selects
+  the channel mode at `0xc97c` and uploads both runtime programs through
+  `0x17cf4`. The receiver gets 45 words before C-SEGUE3 and the transmitter
+  gets 37 on RX completion. The emulator checks the inferred `0xc944`
+  counts (RX words 17 and 38, TX word 15) against the data path's 68
+  frames per superframe before accepting each upload. These counts drive
+  the remote's data/sync cadence, not a full sequencer interpreter. Ten outgoing R-SEGUE5 symbols trigger
+  TX completion. The 50-tick timer runs during the first 50 data
+  symbols. Upstream ATM sends idle cells until the guest enters
+  state 9 and finishes runtime startup.
+
+The emulator interprets a small subset of the uploaded programs. It
+treats the low bytes of `0xc90a` and `0xc93a` as a ten-symbol SEGUE
+and a 58-byte serial burst. These interpretations are inferred from
+the 2230 programs and wire lengths. Startup word 61 supplies the first
+SEGUE count. The 93-word exchange program uploaded at `0x31650`
+supplies subsequent counts at words 12 and 40, indexed from zero.
+
+The peripheral still models the fixed Annex A startup intervals,
+20/64-symbol guards, 16384-symbol MEDLEY and 128-symbol R-REVERB4.
+It assumes one tick per symbol and a 512-symbol measurement window.
+Physical IRQ routing, register offsets and clock rates are unverified.
+The bench supplies the peer, channel, equalizer scores and data path.
+The emulator uses a software IFFT and skips some board setup, DSP
+calls and background tasks.
+
+With the native TX range, dispatch reaches 7616/512 kbps on the default
+simulated line. At noise 0.0002 the link carried 8 KiB each way at
+7616/928 kbps. The earlier 544 and 1024 kbps upstream results included
+carriers 30 and 31, which the runtime mapper does not program. Starting
+the measurement at logger arm changed the clean-line gross bit budget
+from 3008 to 3004. A corrupt C-RATES-RA prevents the second rate reply.
+Withholding the final TX interrupt leaves the modem in state 6. These
+results use the 2230 slot 1 ROM.
 
 ### MEDLEY measurements and firmware-selected rates
 
@@ -432,8 +579,9 @@ the original receiver (`0x2a3d8`). The bench demaps both carrier banks,
 preserving their independent hard decisions. The firmware checks all
 three CRCs, tries the backup bank per block, verifies the DSLAM did not
 change the downstream choice, and loads the upstream bit/gain rows.
-The bench consumes those native rows on carriers 7–29; other entries come
-from the CRC-validated wire payload. Corrupting any of the three blocks on
+The standalone checkpoint consumes those native rows on carriers 7–29;
+other entries come from the CRC-validated wire payload. In dispatch mode
+only the native rows carry upstream data. Corrupting any of the three blocks on
 both banks in the waveform prevents Showtime.
 
 ### Send the firmware’s R-B&G unchanged
@@ -487,14 +635,42 @@ separate firmware-initialized local capability container. The original
 queue routine (`0x17e74`, refill `0x17e2c`) writes all 29 words through
 a modeled one-word FIFO; the bench clears the hardware-full bit after
 each drain. The original code also programs the modeled startup timer
-fields; the harness does not fire the timer or dispatch its events. The
+fields. Standalone `--native-rate1` leaves the timer pending. The
 58 transmitted bytes match the builder buffer exactly,
 including the prefix and both CRCs. The simulated receiver follows the
 advertised 14-bit upstream limit, rather than the bench's default 15.
 
-The bench still schedules training phases, models the SACHEM signal
-processing and carries the data. This is not autonomous training from
-cold boot or sync with a commercial DSLAM.
+Standalone probes use the bench transmitter and its phase schedule.
+The native dispatch test covers a simulated Annex A peer after G.hs.
+Cold boot and sync with a commercial DSLAM remain unverified.
+
+### Firmware transmit queue
+
+All four native replies run through the original timer and queue routines.
+The bench drains one word at a time until the guest clears its active
+pointer. It checks that a full FIFO stalls the sender, the remaining count
+falls to zero and every queued word matches the builder buffer. In native
+dispatch mode the builder buffer supplies the local parameter report.
+The live FIFO word drives PCM. The first burst shifts bits LSB first,
+selecting REVERB or SEGUE. Later bursts map each byte to its own
+four-tone bank with the quadrature bit first. SACHEM clears the full bit and
+calls the guest refill routine after 16 serial symbols for R-RATES1
+or one symbol for each later dual-bank word. Standalone probes drain
+the queue immediately.
+
+| Exchange | Message constructor | FIFO words |
+| --- | --- | ---: |
+| R-RATES1 / R-MSG1 | `0x15f38` | 29 |
+| R-MSG-RA / R-RATES-RA | `0x160bc` | 15 |
+| R-MSG2 / R-RATES2 | `0x15fbc` | 9 |
+| R-B&G | `0x15eb0` | 512 |
+
+The constructor selects the firmware's length getter. Reading a fixed
+prefix directly from the builder hid incorrect lengths for both later
+rate exchanges. Those exchanges and R-B&G carry duplicate carrier banks,
+so one FIFO word yields one carrier byte after bank and bit-order checks.
+The adaptive builder also posts request 11 via `0x18164`. The emulator
+checks that request before releasing the first word.
 
 ### Share the firmware capability state
 
@@ -518,6 +694,7 @@ shared container does not make that difference conformant.
 ### Upstream rate on the simulated line
 
 With all native reply options above and the lab-only pilot tolerance,
+but without `--native-dispatch` and its narrower TX carrier plan,
 the default line noise setting (0.002) and 6 dB target margin negotiate
 7616/544 kbps. Change the simulated noise to 0.0002 with the same gain,
 delay and target margin and the link negotiates 7616/1024 kbps. The
