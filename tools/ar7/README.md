@@ -596,3 +596,17 @@ TrainingPeer.emit(wide_showtime_pcm=True) exposes the verified headroom
 behavior as an opt-in for FFT-backed replay. It retains the signed
 16-bit FFT output and leaves training samples unchanged. The explicit
 one-IRQ sync swap remains specific to the diagnostic capture schedule.
+
+The apparent gap at IRQ 37719 was a capture filter, not missing payload.
+The native trace arms a 238-byte downstream DMA but takes a different
+upstream path (writes at 0x02090050 and 0x02090054, no usual 35-byte TX
+arm). The downstream buffer matched the expected block, and 136 native
+upstream waveform samples were still returned. Nine diagnostic replies
+to 0x02090048 left this distinction unchanged. Capture RX and TX arm
+events independently; absent TX alone is not a downstream failure.
+
+The upstream CRC failure occurs on the first tested superframe (wire
+CRC 0xc0, software 0x66), not the second (both 0xfc). The first decoded
+upstream block preceded the initial regular TX injection; subsequent
+numbered ATM payload passed. This locates the discrepancy to startup
+but does not yet show how to reproduce the hardware CRC initialization.

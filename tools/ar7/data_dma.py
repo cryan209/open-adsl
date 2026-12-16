@@ -16,11 +16,13 @@ class Buffer:
     octets: int
 
 
-def armed_buffers(frame_writes):
+def armed_buffers(frame_writes, *, require_both=True):
     """Return the upstream and downstream arms from one frame's MMIO log.
 
     Each arm needs its own pointer and matching unarmed count in this
-    frame. Missing, repeated, or inconsistent setup is not a transfer.
+    frame. Repeated or inconsistent setup is not a transfer. When
+    require_both is false, an absent arm yields None only in its own
+    direction: the other direction can still have a valid descriptor.
     """
     order = ((TX_POINTER, TX_ARM), (RX_POINTER, RX_ARM))
     pointers, counts, out = {}, {}, {}
@@ -44,9 +46,9 @@ def armed_buffers(frame_writes):
                 if not count or not 0x80000000 <= start < start + count <= 0x80020000:
                     raise ValueError("data DMA buffer outside shared RAM")
                 out[direction] = Buffer(start, count)
-    if len(out) != len(order):
+    if require_both and len(out) != len(order):
         raise ValueError("missing upstream or downstream data DMA arm")
-    return out[0], out[1]
+    return out.get(0), out.get(1)
 
 
 @dataclass(frozen=True)

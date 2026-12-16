@@ -74,6 +74,18 @@ class DataDmaTraceTests(unittest.TestCase):
         self.assertEqual((tx, rx), (Buffer(0x8000e901, 35), Buffer(0x8000e951, 238)))
         self.assertEqual((tx.octets * 32, rx.octets * 32), (1120, 7616))
 
+    def test_directions_can_arm_independently(self):
+        setup = writes()
+        self.assertEqual(armed_buffers(setup[:3], require_both=False),
+                         (None, Buffer(0x8000e951, 238)))
+        self.assertEqual(armed_buffers(setup[3:], require_both=False),
+                         (Buffer(0x8000e901, 35), None))
+        self.assertEqual(armed_buffers([], require_both=False), (None, None))
+        with self.assertRaises(ValueError):
+            armed_buffers(setup[:3])
+        with self.assertRaises(ValueError):
+            armed_buffers(setup[:1] + setup[2:3], require_both=False)
+
     def test_reject_missing_count_and_stale_pointer(self):
         for omitted in (0, 1, 2, 3, 4, 5):
             with self.subTest(omitted=omitted):
