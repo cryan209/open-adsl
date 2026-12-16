@@ -4,7 +4,7 @@ import struct
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
-from tools.ar7.line import PostSilencePeer, UpstreamMonitor, fft_bank, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
+from tools.ar7.line import CapabilityPeer, PostSilencePeer, UpstreamMonitor, fft_bank, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -242,6 +242,37 @@ class ResetTests(unittest.TestCase):
         cpu.reg[0][0], cpu.reg[0][4] = 0xffff, 3
         cpu.step()
         self.assertEqual(cpu.reg[0][0], 0xfffc)
+
+    def test_capability_reply_is_queued_on_a_flag_boundary(self):
+        from ghs import Signal, unframe
+        from ghs_negotiation import Message, DEFAULT_CAPABILITIES, decode_modes, encode_modes
+        peer = CapabilityPeer(0)
+        peer.observe(0, Signal.SILENCE)
+        peer.observe(1, Signal.R_TONE)
+        peer.observe(2, Signal.R_FLAG)
+        peer.receive_segment(3, b"invalid", "A")
+        self.assertEqual(peer.wire, b"")
+        clr = encode_modes(Message.CLR, {"A": DEFAULT_CAPABILITIES})
+        peer.receive_segment(3, clr, "A")
+        self.assertEqual(peer.wire[:1], b"~")
+        self.assertEqual(decode_modes(unframe(bytes(peer.wire[1:])))[0], Message.CL)
+        self.assertEqual(set(peer.phase_signs), {-1, 1})
+
+    def test_capability_reply_accepts_native_clr_without_silent_period_bit(self):
+        from ghs import Signal, unframe
+        from ghs_negotiation import AnnexA, Message, decode_modes
+        native = bytes.fromhex("0301b50054535443000080808089d1d1")
+        self.assertEqual(decode_modes(native), (Message.CLR, {"A": AnnexA.R_ACK1 | AnnexA.ATM}))
+        peer = CapabilityPeer(8)
+        peer.observe(0, Signal.SILENCE)
+        peer.observe(1, Signal.R_TONE)
+        peer.observe(2, Signal.R_FLAG)
+        peer.receive_segment(11, native, "A")
+        self.assertEqual(decode_modes(unframe(bytes(peer.wire[1:])))[0], Message.CL)
+        bad = bytearray(native)
+        bad[12] = 0x81  # Voiceband procedure is outside this bench's profile.
+        with self.assertRaises(ValueError):
+            decode_modes(bad)
 
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
