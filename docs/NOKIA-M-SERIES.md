@@ -379,6 +379,10 @@ established. The rate check is out of scope: no C-RATES-RA option is
 negotiated here. The report's other arguments (a float and a
 minimum-residual term) are not interpreted.
 
+[NOKIA-CONFORMANCE.md](NOKIA-CONFORMANCE.md) checks the transmitted reply
+from a full native-dispatch run, along with the firmware's other messages,
+against G.994.1 and G.992.1.
+
 ## Testing the modem arithmetic against Rust
 
 [The integration tests](../test_nokia_rust.py) require a loaded Rust library.

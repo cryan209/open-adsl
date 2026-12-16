@@ -503,6 +503,16 @@ from 3008 to 3004. A corrupt C-RATES-RA prevents the second rate reply.
 Withholding the final TX interrupt leaves the modem in state 6. These
 results use the 2230 slot 1 ROM.
 
+### Spec audit of the firmware's output
+
+`python -m tools.nokia.conformance "$ROM"` runs native dispatch and
+checks the firmware's G.hs messages, four G.dmt replies, R-REVERB1 map
+and runtime carriers against G.994.1 and G.992.1. It uses its own CRC,
+parser and PRU code. It finds three deviations: two reserved R-MSG1
+bits, the R-MSG-RA Bmax/K relation and the R-B&G pilot gain. Carriers 30
+and 31 are unverified. See
+[docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).
+
 ### MEDLEY measurements and firmware-selected rates
 
 ```sh

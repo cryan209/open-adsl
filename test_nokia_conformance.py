@@ -1,0 +1,341 @@
+"""The Nokia spec audit: each rule passes spec-built input and catches its violation.
+
+Synthetic messages come from the bench's own encoders, so the audit's
+independent CRC, field and PRU code is checked against a second
+implementation. The ROM test pins every verdict for the 2230 firmware.
+"""
+from importlib.util import find_spec
+import os
+from pathlib import Path
+from random import Random
+import unittest
+
+import bitloading
+import gdmt_messages as gm
+import ghs_negotiation as g
+from gdmt_init import Profile
+from gdmt_training import pru as bench_pru, r_reverb_bins
+from tools.nokia import conformance as c
+
+ROM_DIR = os.environ.get("NOKIA_ROM_DIR")
+
+
+def verdicts(findings):
+    return {f.rule: f.verdict for f in findings}
+
+
+def deviations(findings):
+    return sorted(f.rule for f in findings if f.verdict != c.CONFORMS)
+
+
+def to_bytes(bits):
+    return gm.bits_to_bytes(bits)
+
+
+class Peer:
+    """A conformant simulated ATU-C's messages, encoded by the bench."""
+
+    def __init__(self, n_down_max=15, margin=6):
+        options = Profile().c_rates1
+        self.c_rates1 = gm.encode_c_rates(options)
+        self.options = options
+        c_msg1 = gm.C_MSG1.encode(margin=margin, trellis=1, framing=3, psd=2, max_bits=n_down_max)
+        c_msg_ra = gm.C_MSG_RA.encode(margin=margin, min_margin=0, max_margin=31)
+        up = [bitloading.Entry(0, 0)] * 6 + [bitloading.Entry(4, 512)] * 23 + [bitloading.Entry(0, 0)] * 2
+        c_bg = bitloading.encode("c", up)
+        self.messages1 = to_bytes(gm.prefixed(self.c_rates1) + gm.with_crc(c_msg1))
+        self.messages_ra = to_bytes(gm.with_crc(gm.bytes_to_bits(gm.encode_c_rates(options, extended=True)))
+                                    + gm.with_crc(c_msg_ra))
+        self.final = to_bytes(gm.with_crc(gm.C_MSG2.encode(attenuation=10, margin=6, bmax=100))
+                              + gm.with_crc(gm.bits_of(gm.select_pattern(1, 1), 8))
+                              + gm.with_crc(gm.bytes_to_bits(c_bg)))
+
+    def parsed(self):
+        return c.peer_messages(self.messages1, self.messages_ra, self.final)
+
+
+def rates1(peer, **fields):
+    msg1 = dict(trellis=1, half_s=1, dual_down=1, dual_up=1, framing=3, max_bits=14)
+    msg1.update(fields)
+    return to_bytes(gm.prefixed(gm.encode_r_rates1(peer.options)) + gm.with_crc(gm.R_MSG1.encode(**msg1)))
+
+
+def flip(data, bit):
+    out = bytearray(data)
+    out[bit // 8] ^= 1 << bit % 8
+    return bytes(out)
+
+
+def set_message_bit(wire, start, bit, crc_end):
+    """Set message bit m_bit (m0 at byte `start`) and recompute the CRC that follows."""
+    body = flip(wire[start:crc_end], bit)
+    return wire[:start] + body + to_bytes(gm.crc16(gm.bytes_to_bits(body))) + wire[crc_end + 2:]
+
+
+def rate_ra(k=200, r=16, loaded=200, bmax=None, pattern=0x11, margin=6, **extra):
+    bmax = 8 * (k + r) + (loaded + 1) // 2 + 4 if bmax is None else bmax
+    msg = gm.R_MSG_RA.encode(r=r, k=k, loaded=loaded, attenuation=20, coding_gain=6,
+                             margin=margin, bmax=bmax, **extra)
+    return to_bytes(gm.with_crc(msg) + gm.with_crc(gm.bits_of(pattern, 8)))
+
+
+def rate2(pattern=0x11, margin=9, bmax=2000):
+    msg = gm.R_MSG2.encode(attenuation=20, margin=margin, bmax=bmax)
+    return to_bytes(gm.with_crc(msg) + gm.with_crc(gm.bits_of(pattern, 8)))
+
+
+def bits_gains(rows):
+    payload = bitloading.encode("r", rows)
+    return payload + to_bytes(gm.crc16(gm.bytes_to_bits(payload)))
+
+
+def down_rows(pilot=None, overrides=()):
+    rng = Random(5)
+    rows = [bitloading.Entry(0, 0)] * 37 + [
+        bitloading.Entry(rng.choice((2, 4, 8, 12)), rng.randrange(420, 640)) for _ in range(38, 256)]
+    rows[63] = bitloading.Entry(0, 0)
+    for k, entry in overrides:
+        rows[k - 1] = entry
+    gsync = c.gsync_code([(e.bits, e.gain) for e in rows])
+    rows[63] = bitloading.Entry(0, round(gsync) if pilot is None else pilot)
+    return rows
+
+
+class PrimitiveTests(unittest.TestCase):
+    def test_crc_matches_the_bench_lfsr(self):
+        rng = Random(1)
+        for length in (0, 1, 8, 48, 352, 4080):
+            bits = [rng.randrange(2) for _ in range(length)]
+            self.assertEqual(c.crc16(bits), gm.crc16(bits))
+
+    def test_pru_period_and_bench_agreement(self):
+        d = c.pru()
+        self.assertEqual(d[63], d[0])
+        self.assertEqual(tuple(d), bench_pru())
+        self.assertEqual(len({tuple(d[i:i + 6]) for i in range(58)}), 58)
+
+    def test_peer_split_rejects_a_misplaced_crc(self):
+        peer = Peer()
+        peer.parsed()
+        with self.assertRaisesRegex(ValueError, "fails its CRC"):
+            c.peer_messages(peer.messages1, flip(peer.messages_ra, 8 * 125), peer.final)
+
+
+class GdmtReplyTests(unittest.TestCase):
+    def setUp(self):
+        self.peer = Peer()
+        self.parsed = self.peer.parsed()
+
+    def test_rates1_and_msg1(self):
+        wire = rates1(self.peer)
+        self.assertEqual(deviations(c.check_rates1(wire, self.parsed)), [])
+        reserved = set_message_bit(wire, 50, 30, 56)
+        self.assertEqual(deviations(c.check_rates1(reserved, self.parsed)), ["R-MSG1 reserved bits zero"])
+        ntr_text = set_message_bit(wire, 50, 4, 56)
+        self.assertEqual(deviations(c.check_rates1(ntr_text, self.parsed)),
+                         ["R-MSG1 bit 4 zero (NTR by the text, reserved by the table)"])
+        no_m15 = set_message_bit(wire, 50, 15, 56)
+        self.assertEqual(deviations(c.check_rates1(no_m15, self.parsed)), ["R-MSG1 m15 = 1"])
+        low = rates1(self.peer, max_bits=7)
+        self.assertEqual(deviations(c.check_rates1(low, self.parsed)), ["Nupmax within 8-15"])
+        changed = set_message_bit(wire, 4, 8, 48)     # One upstream BI byte differs from C-RATES1.
+        self.assertEqual(deviations(c.check_rates1(changed, self.parsed)),
+                         ["R-RATES1 copies the C-RATES1 upstream fields"])
+        fs = set_message_bit(wire, 4, 8 * 10, 48)     # FS(LS2) of option 1.
+        self.assertEqual(deviations(c.check_rates1(fs, self.parsed)),
+                         ["R-RATES1 FS(LS2) fields zero", "R-RATES1 copies the C-RATES1 upstream fields"])
+        self.assertEqual(deviations(c.check_rates1(flip(wire, 8 * 52), self.parsed)), ["R-CRC2"])
+        self.assertEqual(deviations(c.check_rates1(b"\x54" + wire[1:], self.parsed)), ["R-RATES1 prefix"])
+
+    def test_rate_ra(self):
+        trellis = True
+        self.assertEqual(deviations(c.check_rate_ra(rate_ra(), self.parsed, trellis)), [])
+        no_trellis = rate_ra(bmax=8 * 216)
+        self.assertEqual(deviations(c.check_rate_ra(no_trellis, self.parsed, False)), [])
+        rule = "Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]"
+        self.assertEqual(deviations(c.check_rate_ra(no_trellis, self.parsed, trellis)), [rule])
+        half_s = rate_ra(bmax=8 * (200 + 32) + 104)   # S = 1/2 doubles R/S.
+        self.assertEqual(deviations(c.check_rate_ra(half_s, self.parsed, trellis)), [])
+        self.assertEqual(deviations(c.check_rate_ra(rate_ra(bmax=1833), self.parsed, trellis)), [rule])
+        self.assertEqual(deviations(c.check_rate_ra(rate_ra(pattern=0x33), self.parsed, trellis)),
+                         ["R-RATES-RA pattern defined"])
+        reserved = set_message_bit(rate_ra(), 0, 60, 10)
+        self.assertEqual(deviations(c.check_rate_ra(reserved, self.parsed, trellis)),
+                         ["R-MSG-RA reserved bits zero"])
+        none = "Margin 0, or 0-3 dB above the requested margin, with no option selected"
+        for margin, bad in ((0, False), (9, False), (10, True), (3, True)):
+            wire = rate_ra(pattern=0x01, margin=margin)
+            self.assertEqual(deviations(c.check_rate_ra(wire, self.parsed, trellis)), [none] if bad else [])
+        self.assertEqual(deviations(c.check_rate_ra(flip(rate_ra(), 8 * 13), self.parsed, trellis)),
+                         ["R-CRC-RA2"])
+
+    def test_rate2(self):
+        self.assertEqual(deviations(c.check_rate2(rate2(), self.parsed)), [])
+        self.assertEqual(deviations(c.check_rate2(rate2(pattern=0x01), self.parsed)),
+                         ["R-RATES2 pattern defined", "R-RATES2 selects an option C-RATES-RA offered"])
+        self.assertEqual(deviations(c.check_rate2(rate2(margin=5), self.parsed)),
+                         ["Selected option's margin meets C-MSG-RA"])
+        reserved = set_message_bit(rate2(), 0, 13, 4)
+        self.assertEqual(deviations(c.check_rate2(reserved, self.parsed)), ["R-MSG2 reserved bits zero"])
+        empty = Peer()     # C-RATES-RA with no downstream bytes in any option.
+        empty.messages_ra = bytes(120) + to_bytes(gm.crc16([0] * 960)) + empty.messages_ra[122:]
+        self.assertEqual(deviations(c.check_rate2(rate2(), empty.parsed())),
+                         ["R-RATES2 selects an option C-RATES-RA offered"])
+
+    def test_bits_and_gains(self):
+        check = lambda rows, bmax=None: deviations(c.check_bits_gains(bits_gains(rows), self.parsed, bmax))
+        self.assertEqual(check(down_rows()), [])
+        total = sum(e.bits for e in down_rows())
+        self.assertEqual(check(down_rows(), total), [])
+        self.assertEqual(check(down_rows(), total - 1), ["Sum of bi within R-MSG2 Bmax"])
+        gsync = round(c.gsync_code([(e.bits, e.gain) for e in down_rows()]))
+        self.assertEqual(check(down_rows(pilot=gsync - 1)), ["Pilot g64 = gsync (RMS of loaded gi)"])
+        self.assertEqual(check(down_rows(pilot=512 if gsync != 512 else 511)),
+                         ["Pilot g64 = gsync (RMS of loaded gi)"])
+        one_bit = down_rows(overrides=[(100, bitloading.Entry(1, 512))])
+        self.assertEqual(check(one_bit), ["bi is 0 or 2..Ndownmax"])
+        rows = down_rows()
+        rows[63] = bitloading.Entry(2, rows[63].gain)
+        self.assertIn("Pilot b64 = 0", check(rows))
+        low_gain = down_rows(overrides=[(100, bitloading.Entry(4, c.G_MIN - 1))])
+        self.assertIn("gi is 0 or in 0.19-1.33", check(low_gain))
+        monitored = down_rows(overrides=[(30, bitloading.Entry(0, 50))])
+        self.assertEqual(check(monitored), ["gi is 0 or in 0.19-1.33"])
+        self.assertEqual(check(down_rows(overrides=[(30, bitloading.Entry(0, c.G_MIN))])), [])
+        spread = down_rows(overrides=[(100, bitloading.Entry(4, c.G_MIN))])
+        self.assertIn("Loaded gi within 2.5 dB of gsync", check(spread))
+        self.assertEqual(c.check_bits_gains(bits_gains(spread), self.parsed)[-1].level, "should")
+        tight = Peer(n_down_max=11).parsed()
+        self.assertEqual(deviations(c.check_bits_gains(bits_gains(down_rows()), tight)),
+                         ["bi is 0 or 2..Ndownmax"])
+        self.assertEqual(deviations(c.check_bits_gains(flip(bits_gains(down_rows()), 8 * 510), self.parsed)),
+                         ["R-CRC5"])
+
+    def test_reverb(self):
+        bins = r_reverb_bins()
+        self.assertEqual(deviations(c.check_reverb(c.pru()[:63], bins)), [])
+        wrong = dict(bins)
+        wrong[12] = -wrong[12].conjugate()
+        self.assertEqual(deviations(c.check_reverb(c.pru()[:63], wrong)),
+                         ["R-REVERB1 4-QAM points follow the PRU"])
+        gap = {k: v for k, v in bins.items() if k != 20}
+        self.assertEqual(deviations(c.check_reverb(c.pru()[:63], gap)),
+                         ["R-REVERB1 sends every carrier from its first to 31"])
+        scaled = {k: 2 * v for k, v in bins.items()}
+        self.assertIn("No gain scaling in R-REVERB1", deviations(c.check_reverb(c.pru()[:63], scaled)))
+        self.assertEqual(deviations(c.check_reverb([1 - b for b in c.pru()[:63]], bins)),
+                         ["Firmware PRU equals (A-5)/(A-6)"])
+
+    def test_upstream_runtime(self):
+        coefficients = [0] * 7 + [1000] * 23 + [0] * 226
+        trained = range(7, 32)
+        findings = c.check_upstream_runtime(self.parsed, coefficients, trained)
+        self.assertEqual(verdicts(findings), {
+            "Every C-B&G carrier with bits gets a transmit coefficient": c.CONFORMS,
+            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper": c.UNVERIFIED})
+        short = [0] * 7 + [1000] * 20 + [0] * 229
+        self.assertEqual(deviations(c.check_upstream_runtime(self.parsed, short, range(7, 27))),
+                         ["Every C-B&G carrier with bits gets a transmit coefficient"])
+
+
+class GhsTests(unittest.TestCase):
+    A = g.AnnexA
+
+    def session(self, clr=None, ms=None, cl=None):
+        clr = clr or g.encode_modes(g.Message.CLR, {"A": self.A.R_ACK2 | self.A.ATM})
+        cl = cl or g.encode_modes(g.Message.CL, {"A": g.DEFAULT_CAPABILITIES})
+        ms = ms if ms is not None else g.encode(g.Message.MS, self.A.R_ACK2 | self.A.ATM)
+        return [("nokia", clr), ("bench", cl), ("nokia", bytes([0x10, 1])), ("nokia", ms),
+                ("bench", bytes([0x10, 1]))]
+
+    def test_bench_encoded_session_conforms(self):
+        self.assertEqual(deviations(c.check_ghs(self.session())), [])
+
+    def test_empty_ms_clears_ns_bit_and_tables(self):
+        empty = g.encode(g.Message.MS)
+        self.assertEqual(empty.hex(), "000180808080")
+        rule = "MS without a common mode clears the NS bit and Tables 10-11"
+        self.assertEqual(verdicts(c.check_ghs(self.session(ms=empty)))[rule], c.CONFORMS)
+        ns_bit = bytes.fromhex("0001c080808001060f0000000000")
+        self.assertIn(rule, deviations(c.check_ghs(self.session(ms=ns_bit))))
+
+    def test_ms_beyond_the_common_capabilities(self):
+        stm = g.encode(g.Message.MS, self.A.R_ACK2 | self.A.STM)
+        self.assertEqual(deviations(c.check_ghs(self.session(ms=stm))),
+                         ["MS uses only code points in both CLR and CL"])
+
+    def test_structure_and_reserved_points(self):
+        clr = g.encode_modes(g.Message.CLR, {"A": self.A.R_ACK2 | self.A.ATM})
+        undelimited = clr[:-1] + bytes([clr[-1] & 0x3F])
+        self.assertIn("parse " + undelimited.hex(), deviations(c.check_ghs(self.session(clr=undelimited))))
+        trailing = clr + b"\x00"
+        self.assertIn("parse " + trailing.hex(), deviations(c.check_ghs(self.session(clr=trailing))))
+        reserved = clr[:-1] + bytes([clr[-1] | 0x04])     # Table 11-a bit 3.
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=reserved))), ["CLR reserved code points zero"])
+        no_silent = clr[:12] + bytes([0x80]) + clr[13:]
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=no_silent))), ["CLR silent period bit set"])
+        g9971 = clr[:12] + bytes([0x8C]) + clr[13:]
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=g9971))), ["CLR G.997.1 bit zero"])
+        bad_vendor = clr[:2] + bytes([0x00, 0x01]) + clr[4:]   # Table 7 Note 1.
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=bad_vendor))), ["CLR vendor ID country code"])
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=bytes([0x03, 2]) + clr[2:]))),
+                         ["Message types and revision 1"])
+
+    def test_non_standard_block(self):
+        clr = bytes.fromhex("03010000000000000000c0808489d2ca010e0f00414c434281890103c00103c0")
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=clr))), [])
+        bad_country = clr.replace(bytes.fromhex("0f00414c"), bytes.fromhex("0f01414c"))
+        self.assertEqual(deviations(c.check_ghs(self.session(clr=bad_country))),
+                         ["CLR NS block country code"])
+        missing = clr[:16]
+        self.assertTrue(any(r.startswith("parse") for r in deviations(c.check_ghs(self.session(clr=missing)))))
+
+    def test_ms_spectrum_and_transactions(self):
+        # Annex A NPar(2) 0x12, SPar(2) spectrum upstream, then its two NPar(3) octets.
+        spectrum = bytes.fromhex("00018080808152420041")
+        self.assertIn("MS carries no spectrum information", deviations(c.check_ghs(self.session(ms=spectrum))))
+        trace = self.session()
+        self.assertEqual(deviations(c.check_ghs(trace[:2] + trace[3:])),
+                         ["Transactions C then A initiated by the HSTU-R"])
+
+
+@unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
+class NokiaConformanceTests(unittest.TestCase):
+    """One native-dispatch run of the 2230 slot 1 firmware, every verdict pinned."""
+
+    @classmethod
+    def setUpClass(cls):
+        from tools.nokia.ghs import late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        cls.findings, cls.result = c.audit(image, noise=0.0002)
+
+    def test_link_and_coverage(self):
+        self.assertTrue(self.result.link_up)
+        rules = [f.rule for f in self.findings]
+        self.assertEqual(len(rules), len(set(rules)))
+        self.assertEqual(len(rules), 46)
+
+    def test_every_verdict(self):
+        departures = {f.rule: f.verdict for f in self.findings if f.verdict != c.CONFORMS}
+        self.assertEqual(departures, {
+            "R-MSG1 reserved bits zero": c.DEVIATES,
+            "Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]": c.DEVIATES,
+            "Pilot g64 = gsync (RMS of loaded gi)": c.DEVIATES,
+            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper": c.UNVERIFIED,
+        })
+        self.assertTrue(all(f.level == "shall" for f in self.findings if f.verdict == c.DEVIATES))
+
+    def test_deviation_details(self):
+        detail = {f.rule: f.detail for f in self.findings}
+        self.assertEqual(detail["R-MSG1 reserved bits zero"], "set: [29, 33]")
+        self.assertTrue(detail["Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]"]
+                        .startswith("Bmax 3010; K 361, R 0, ncloaded 217, trellis True give 3001"))
+        self.assertTrue(detail["Pilot g64 = gsync (RMS of loaded gi)"].startswith("g64 483, gsync 528.18"))
+        self.assertIn("carriers [30, 31]", detail[
+            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper"])
+        self.assertIn("provider b'ALCB'", detail["CLR NS block country code"])
+
+
+if __name__ == "__main__":
+    unittest.main()

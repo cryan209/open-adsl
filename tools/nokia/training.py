@@ -181,6 +181,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
     else:
         detector_class = NativePilot
     detector = detector_class(handshake[0].negotiation.native)
+    detector.handshake = handshake   # (remote, central) G.hs session, for audits.
     if native_dispatch:
         from .training_acquisition import ReverbAcquisition
 
