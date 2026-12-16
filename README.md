@@ -4,12 +4,18 @@ Open ADSL is a Python test bench for developing DSL modems.
 It models both ends of a DSL link so you can run the handshake, inspect
 training and check the recovered data without line hardware.
 
+New to DSL? Start with the [xDSL wiki](docs/xdsl/README.md) to compare
+[ADSL generations](docs/xdsl/adsl.md), [VDSL2 profiles](docs/xdsl/vdsl.md) and
+[SHDSL](docs/xdsl/shdsl.md). See [how far ADSL can reach](docs/xdsl/loop-reach.md)
+or [read a modem's line statistics](docs/xdsl/line-stats.md).
+
 ## Current status
 
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
 | **ADSL2+ and VDSL2** | Simulated links run channel discovery, training, channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 also bit swaps in showtime. Neither Python initialization bench runs G.hs. |
+| **SHDSL (G.991.2)** | [Symbol bench](docs/xdsl/shdsl-lab.md) sends one aligned activation frame and tests synchronous data over 16- or 32-TCPAM. Includes a programmable trellis, modulo precoder and Viterbi receiver, not a full startup sequence or copper link. |
 | **Firmware research** | Original vendor firmware runs in emulators against the bench. Two [Metanoia VDSL2](docs/PLANET-METANOIA.md) DSP endpoints reach SHOWTIME, carry PTM and bit swap with each other. The [Nokia M1122](tools/nokia/README.md) ARM firmware negotiates G.hs and trains against the G.dmt bench. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies a host upload byte for byte. None of this is a hardware test. See the [firmware references](docs/FIRMWARE.md) and [verified downloads for older modems](docs/EARLY-ADSL-FIRMWARE.md#get-the-exact-firmware-inputs). |
 
 **Live interoperability has not been verified.** The bench has not been
@@ -225,6 +231,18 @@ python3 vdsl2_init.py --metres 1200 --upbo 53 16.2
 python3 vdsl2_init.py --profile 12a --metres 800 --no-trellis --margin 8
 python3 vdsl2_init.py --profile 17a --no-trellis --interferer 1500.5 35 --superframes 8
 ```
+
+### Run the SHDSL symbol bench
+
+```sh
+python3 shdsl.py --kbps 2048 --levels 16
+python3 shdsl.py --kbps 2048 --levels 32
+python3 shdsl.py --kbps 5696 --levels 32 --sender R --noise .01
+```
+
+Compare nearest-level mistakes with payload errors after sequence decoding
+and descrambling. The [experiment guide](docs/xdsl/shdsl-lab.md) explains
+why three frames give only two CRC checks and what `--no-precoder` changes.
 
 ### Generate and inspect WAV vectors
 

@@ -331,6 +331,8 @@ limits, are outside the simulation.
 
 ### Overlapped spectrum and echo cancelling (§§10.1.2, 10.4.7, 10.5.4)
 
+For the V.34 comparison and a reproducible [shared-tone experiment](docs/xdsl/echo-cancellation.md), see the xDSL wiki.
+
 By default the bench separates the directions by FDM: upstream on tones
 7-31 and downstream on 33-255. `Profile.hybrid_echo` adds a near-end
 echo path at each ATU, made of (delay, gain) taps from its own transmit

@@ -4,6 +4,8 @@ A field guide to G.dmt (ITU-T G.992.1 Annex A), with V.34 as the point of
 comparison. The [startup notes](../STARTUP.md) cover the implementation. For
 hardware pitfalls and capture plans, see the [bench notes](ADSL-BENCH-NOTES.md).
 
+Duplex V.34 and G.dmt also share a trick: [subtracting the local transmitter's echo](xdsl/echo-cancellation.md) lets both ends send on the same frequencies at the same time.
+
 ## One ADSL tone really does look like a little QAM modem
 
 Both V.34 and one G.dmt tone send a point with two coordinates: in-phase
