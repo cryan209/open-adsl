@@ -101,6 +101,23 @@ class ResetTests(unittest.TestCase):
         cpu.step()
         self.assertEqual(cpu.reg[0][1], (-2 * 65534) & 0xffffffff)
 
+    def test_mpylhu_uses_unsigned_opposite_halves_with_m_unit_delay(self):
+        data = struct.pack("<II", 0x021CCB82, 0)  # MPYLHU .M2 B6,B7,B4
+        cpu = CPU(parse(fixture([(0, 8, 28, 0)], data)))
+        cpu.reg[1][6], cpu.reg[1][7] = 0x1234FFFF, 0xFFFF5678
+        cpu.step()
+        self.assertIsNone(cpu.reg[1][4])
+        cpu.step()
+        self.assertEqual(cpu.reg[1][4], 0xFFFE0001)
+
+    def test_cl_profile_dma_descriptor_is_logged_without_transferring(self):
+        data = struct.pack("<I", 0x01900274)  # STW .D1T1 A3,*+A4(0)
+        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)), trace_mmio=True)
+        cpu.reg[0][3], cpu.reg[0][4] = 0x160412E8, 0x02000580
+        cpu.step()
+        self.assertEqual(cpu.mmio, [(0, 0x02000580, 0x160412E8)])
+        self.assertFalse(cpu.ram_bytes)
+
     def test_mpylh_and_sat_reached_by_acquisition(self):
         data = struct.pack("<III", 0x0414A880, 0, 0x02100818)
         cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))

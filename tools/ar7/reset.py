@@ -15,6 +15,9 @@ from .tidsl import Image, parse
 MASK = 0xffffffff
 # Observed in the AU V1 guest's startup. These addresses may be *logged*,
 # not read back or given side effects. 0x02000600 is ADSLSS_PRCR in the HAL.
+# This DMA channel's descriptor is observed on CL parsing. Record writes
+# only; neither transfer completion nor a returned value is assumed.
+CL_DMA_MMIO = {0x02000580, 0x02000584, 0x02000588}
 STARTUP_MMIO = {
     0x02000600, 0x020007a0, 0x020007a4, 0x02000300, 0x02000304, 0x02000500, 0x02000504, 0x02000508, 0x02000540, 0x02000544, 0x02000548, 0x02000200, 0x02000204, 0x02000208,
     0x02090010, 0x02090014, 0x02090040, 0x02090240, 0x02090140, 0x02090340,
@@ -406,7 +409,7 @@ class CPU:
             if not unknown_result:
                 update = signed(((hi & 255) << 32) | lo, 40) >> src1
             name = "SHR"
-        elif w & 0xffc in (0x0c00, 0x0c80, 0x0480, 0x0f80):
+        elif w & 0xffc in (0x0c00, 0x0c80, 0x0480, 0x0b80, 0x0f80):
             rhs = self.read(side ^ ((w >> 12) & 1), src2) & 0xffff
             if w & 0xffc == 0x0c00:
                 product = signed(src1, 5) * signed(rhs, 16)
@@ -417,6 +420,10 @@ class CPU:
             elif w & 0xffc == 0x0480:
                 product = signed(self.read(side, src1) >> 16, 16) * signed(rhs, 16)
                 name = "MPYHL"
+            elif w & 0xffc == 0x0b80:
+                high = self.read(side ^ ((w >> 12) & 1), src2) >> 16
+                product = (self.read(side, src1) & 0xffff) * high
+                name = "MPYLHU"
             else:
                 product = (self.read(side, src1) & 0xffff) * rhs
                 name = "MPYU"
@@ -526,7 +533,7 @@ class CPU:
                     for i in range(size):
                         self.ram_bytes[addr + i] = None if value is None else (value >> (8 * i)) & 255
                 elif value is not None and self.trace_mmio and (
-                    0x02040000 <= addr < 0x02040180 or size == 4 and (addr in STARTUP_MMIO or 0x02010000 <= addr < 0x02032000 or 0x02090000 <= addr < 0x02091000)
+                    0x02040000 <= addr < 0x02040180 or size == 4 and (addr in STARTUP_MMIO or addr in CL_DMA_MMIO or 0x02010000 <= addr < 0x02032000 or 0x02090000 <= addr < 0x02091000)
                 ):
                     self.mmio.append((pc, addr, value))
                     name = f"MMIO {name}"
