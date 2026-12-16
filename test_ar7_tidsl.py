@@ -209,6 +209,13 @@ class ResetTests(unittest.TestCase):
             half.observe(frame + 1, signal)
         self.assertEqual(half.events, [(5, "silence")])
 
+    def test_subaw_immediate_uses_word_stride(self):
+        data = struct.pack("<I", 0x018d1dc0)  # SUBAW .D1 A3,8,A3
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][3] = 0x80001000
+        cpu.step()
+        self.assertEqual(cpu.reg[0][3], 0x80000fe0)
+
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
         for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),
