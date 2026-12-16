@@ -432,6 +432,9 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertEqual(probe.caps, pilot.messages.caps)
         self.assertEqual(probe.supported, 3012)
         self.assertEqual(probe.measurement_events, 1)
+        arm = probe.acquisition
+        self.assertEqual((arm.delay_ticks, arm.initial_control, arm.armed_control, arm.next_pc),
+                         (280, 0xA045, 0xA07B, 0x2B688))
         self.assertEqual(probe.reply.table[63].bits, 0)
         for direction, expected in ((result.downstream, down), (result.upstream, up)):
             self.assertEqual(direction["aal5_packets"], (expected,))

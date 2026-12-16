@@ -81,6 +81,8 @@ class NativePilotMonitor(NativePilot):
             self.feq_gain, = unpack("<f", pack("<I", cpu.reg_read(arm.UC_ARM_REG_R1)))
         elif address == TIMER_START:
             callback = cpu.reg_read(arm.UC_ARM_REG_R2)
+            if callback == 0x2B651:
+                return  # MEDLEY probe models the OS queue, not this earlier timer.
             ticks = cpu.reg_read(arm.UC_ARM_REG_R3)
             self.timer_request = callback, ticks
             n._return()

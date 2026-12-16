@@ -561,8 +561,22 @@ runs native bit budgeting. The harness checks that no deferred event or
 capacity calculation occurs before completion and that the masked IRQ
 does not post again. The measured Q4 SNR is read before bit budgeting.
 
-This still begins at a prepared receive-channel checkpoint: the bench
-supplies the initial MEDLEY accumulation, and the IRQ subscription is
-recreated from `0x2b650`. It does not yet show the original DSP starting
-acquisition on the wire. The callback is stopped at the boundary before
-it schedules the next transmit reply.
+This still begins at a prepared receive-channel checkpoint, but the guest
+now creates its own 280-tick timer via `0x1975c`; only the OS queue and expiry
+delivery are modeled. The timer's original virtual event method dispatches
+`0x2b650`, clears the pending flag and installs `0x128:7` itself. The
+guest's `0x14ea4(11, 1, 3)` then changes the modeled control halfword from
+`0xa045` to `0xa07b`, preserving everything outside the low six bits.
+The interrupt is not enabled and the control word is unchanged before
+timer expiry. This is a descriptor-relative register operation, not proof
+of its absolute address or analog effect.
+
+The original caller is the state-zero branch of the category-8
+`0x168:0` handler `0x31680`, which calls `0x2b5f0`. Its RX setup and
+logger startup before timer creation are not run in this checkpoint.
+The timer handler is deliberately stopped at `0x2b688`, where it next
+loads the `itf+0x74` TX channel and its vtable bounds for the `0x2c000`
+table builder; `itf+0xdc` supplies the following command/FIFO object.
+Neither this code nor the analog acquisition is modeled here. The bench
+still provides the initial MEDLEY accumulation and measurement-complete
+event.
