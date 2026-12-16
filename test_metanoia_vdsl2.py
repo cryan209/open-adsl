@@ -355,10 +355,11 @@ class NativeSelection(unittest.TestCase):
             for port in ports:
                 port.ethernet.enabled = True
             clock = native.symbol_clock((ot, rt), profile, ports)
-            swap = native.FirmwareTxSwap(rt, request, profile, slot_driven=True)
+            swap = native.FirmwareTxSwap(rt, request, profile, slot_driven=True, detect=False)
+            bank = native.GuestRxBank(ot, profile)
             paths = (native.payload(down, ot[0], range(33, 161), None, *ports, slots=ot),
                      native.payload(up, rt[0], us, None, *reversed(ports), swap=swap,
-                                    slots=rt, fft=ot))
+                                    slots=rt, fft=ot, rx=bank))
             seen = {}
             for n in range(1, 1290):
                 next(clock)
@@ -374,7 +375,8 @@ class NativeSelection(unittest.TestCase):
             # slot (1025) and switches at Syncflag + 10 (1035).
             self.assertEqual(swap.commands, [(1009, 0), (1266, 0)])
             self.assertEqual(swap.syncflag, 1025)
-            self.assertEqual((swap.tx_switch, swap.rx_switch), (1035, 1035))
+            self.assertEqual((swap.tx_switch, bank.switches), (1035, [1035]))
+            self.assertEqual(bank.table, swap._tx_table)
             # The OT's detector sees all five tones flip to the all-zeros
             # pattern two ticks later. It flags the Syncflag (X:14 bit 19),
             # flips its expected polarity (bit 18) and starts its receive
@@ -591,8 +593,12 @@ class NativeSelection(unittest.TestCase):
             for port in ports:
                 port.ethernet.enabled = True
             clock = native.symbol_clock((ot, rt), profile, ports)
-            swap = native.FirmwareTxSwap(ot, request, profile, slot_driven=True)
-            paths = (native.payload(down, ot[0], ds, None, *ports, swap=swap, slots=ot, fft=rt),
+            # The bench correlates no Sync symbols: the RT guest's detector
+            # finds the Syncflag and its bank switch selects the receive map.
+            swap = native.FirmwareTxSwap(ot, request, profile, slot_driven=True, detect=False)
+            bank = native.GuestRxBank(rt, profile)
+            paths = (native.payload(down, ot[0], ds, None, *ports, swap=swap, slots=ot, fft=rt,
+                                    rx=bank),
                      native.payload(up, rt[0], us, None, *reversed(ports), slots=rt))
             frames = [native.ethernet_frame(1518, 0, seq) for seq in range(3)]
             request_wire = bytearray()
@@ -602,7 +608,7 @@ class NativeSelection(unittest.TestCase):
                     ports[0].ethernet.send(frames[0])
                 if swap.syncflag is not None and n == swap.syncflag + 7:
                     ports[0].ethernet.send(frames[1])
-                if swap.rx_switch is not None and n == swap.rx_switch + 16:
+                if bank.switches and n == bank.switches[0] + 16:
                     ports[0].ethernet.send(frames[2])
                 next(clock)
                 request_wire.extend(ports[1].wire)
@@ -619,7 +625,7 @@ class NativeSelection(unittest.TestCase):
             self.assertIn(eoc_frame(request, priority="high"), request_wire)
             # The OT transmits the Syncflag at its slot 511 and switches at 521.
             self.assertEqual(swap.commands, [(256, 0), (513, 0), (770, 0)])
-            self.assertEqual((swap.syncflag, swap.tx_switch, swap.rx_switch), (511, 521, 521))
+            self.assertEqual((swap.syncflag, swap.tx_switch, bank.switches), (511, 521, [521]))
             # The RT detector sees all five tones flip to the zeros pattern
             # two ticks later. With its own request pending it flags the
             # Syncflag (X:14 bit 19) and flips its expected polarity (bit 18)
@@ -633,7 +639,10 @@ class NativeSelection(unittest.TestCase):
                 522: (0xc0, [5, 0], 0x90000),
                 770: (0xc0, [5, 0], 0x10000)})
             self.assertEqual(native.peek(rt, "X", 0x4096), [0])
-            # The post-switch task P:b09b rebuilt the RT's receive bit table.
+            # P:b09b, scheduled after the Syncflag, rebuilt the RT's receive
+            # bit table at tick 517, before the toggle. The receive model
+            # demaps with it from symbol 521: the OT's transmitted table.
+            self.assertEqual(bank.table, swap._tx_table)
             table = native.peek(rt, "X", 0x18bc, 128)
             self.assertEqual([table[k - 33] for k in (34, 47)], [0xc080, 0xe080])
             self.assertEqual(native.peek(rt, "X", 0x2d, 2), [0x694d, 0x694d])
@@ -665,14 +674,20 @@ class NativeSelection(unittest.TestCase):
             for port in ports:
                 port.ethernet.enabled = True
             clock = native.symbol_clock((ot, rt), profile, ports)
-            dswap = native.FirmwareTxSwap(ot, olr.request_type1(downstream), profile, slot_driven=True)
-            uswap = native.FirmwareTxSwap(rt, olr.request_type1(upstream), profile, slot_driven=True)
+            # Each receive map follows its firmware's own Syncflag detection
+            # and bank switch; the bench correlates no Sync symbols.
+            dswap = native.FirmwareTxSwap(ot, olr.request_type1(downstream), profile,
+                                          slot_driven=True, detect=False)
+            uswap = native.FirmwareTxSwap(rt, olr.request_type1(upstream), profile,
+                                          slot_driven=True, detect=False)
+            dbank, ubank = native.GuestRxBank(rt, profile), native.GuestRxBank(ot, profile)
             native.publish_olr_plan(rt, downstream)
             native.publish_feq(ot, up, us)
             native.publish_feq(rt, down, ds)
-            paths = (native.payload(down, ot[0], ds, None, *ports, swap=dswap, slots=ot, fft=rt),
+            paths = (native.payload(down, ot[0], ds, None, *ports, swap=dswap, slots=ot, fft=rt,
+                                    rx=dbank),
                      native.payload(up, rt[0], us, None, *reversed(ports), swap=uswap,
-                                    slots=rt, fft=ot))
+                                    slots=rt, fft=ot, rx=ubank))
             wire = [bytearray(), bytearray()]
             eoc = [EocReceiver(), EocReceiver()]
             reads = []  # (first group, RT ACK) for each answered Block Read.
@@ -706,13 +721,14 @@ class NativeSelection(unittest.TestCase):
                         reads.append((int.from_bytes(read[2:4], "big"), message))
                     if message[:2] == b"\x81\x81":
                         rt_single.append(message)
-                if uswap.rx_switch is not None and n > uswap.rx_switch + 2:
+                if ubank.switches and n > ubank.switches[0] + 2:
                     break
             frames = [olr.request_type1(downstream), olr.request_type1(upstream)]
             # Downstream: the RT's request, the OT's Syncflag at 511 and
             # both endpoints switching at 521.
             self.assertEqual(bytes(wire[1]).count(eoc_frame(frames[0], priority="high")), 1)
-            self.assertEqual((dswap.syncflag, dswap.tx_switch, dswap.rx_switch), (511, 521, 521))
+            self.assertEqual((dswap.syncflag, dswap.tx_switch, dbank.switches), (511, 521, [521]))
+            self.assertEqual(dbank.table, dswap._tx_table)
             # After the switch the RT measures for 96 + 32 + 32 superframes
             # (P:a95e-a9dc, one step per superframe). Y:21 bit 0 marks the
             # window, and the RT defers any OLR request as busy (P:9dd8).
@@ -725,8 +741,9 @@ class NativeSelection(unittest.TestCase):
             # Syncflag and both endpoints switch ten symbols later.
             self.assertEqual(retry, 42409)
             self.assertEqual(bytes(wire[0]).count(eoc_frame(frames[1], priority="high")), 2)
-            self.assertEqual((uswap.syncflag, uswap.tx_switch, uswap.rx_switch),
-                             (42659, 42669, 42669))
+            self.assertEqual((uswap.syncflag, uswap.tx_switch, ubank.switches),
+                             (42659, 42669, [42669]))
+            self.assertEqual(ubank.table, uswap._tx_table)
             utable, dtable = native.peek(ot, "X", 0x183c, 128), native.peek(rt, "X", 0x18bc, 128)
             self.assertEqual([utable[k - 870] for k in (870, 886)], [0xc199, 0xe1b4])
             self.assertEqual([dtable[k - 33] for k in (34, 47)], [0xc080, 0xe080])

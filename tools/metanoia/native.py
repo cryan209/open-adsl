@@ -766,22 +766,25 @@ class GuestRxBank:
     The receiving guest detects the Syncflag with its own Sync detector and,
     when its switch countdown expires, toggles its receive bank selects
     (Y:a bits 6 and 7, Award OT P:3836). The line engine then demaps with
-    the guest's receive bit table (X:183c: bit count in the top nibble, gain
-    in the low twelve bits, in tone position order), read at the toggle.
+    the guest's receive bit table (OT X:183c, RT X:18bc: bit count in the
+    top nibble, gain in the low twelve bits, in tone position order), read
+    at the toggle. Both guests rewrite it a few ticks before they toggle.
     A bank select written during tick N + 1 applies from line symbol N, so
     payload() decodes each data symbol after the next tick.
     """
 
     BANKS = 0xc0
-    TABLE = 0x183c
 
     def __init__(self, endpoint, profile):
         self.endpoint, self.profile = endpoint, profile
+        # The RT's receive (downstream) table follows its 128 upstream entries.
+        rt = callbacks(endpoint[0]) == STATE_HANDLERS["8d11"]
+        self.address = 0x18bc if rt else 0x183c
         self.bank = self.table = None
         self.switches = []  # Line symbols from which a toggled bank applies.
 
     def guest_table(self, tones):
-        words = peek(self.endpoint, "X", self.TABLE, len(tones))
+        words = peek(self.endpoint, "X", self.address, len(tones))
         pairs = tuple((w >> 12, w & 4095) for w in words)
         return v.table_from(v.msg.OPmd(bits_gains=pairs), tones, self.profile)
 

@@ -919,7 +919,8 @@ OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
   from X:3a58 (10). At tick 1036 the count expires and P:3836 toggles
   Y:a bits 6 and 7, the receive bank selects. Allowing for the detector's
   two-tick pipeline (latch, then detect), the new bank applies from line
-  symbol 1035, the bench's switch symbol.
+  symbol 1035, the RT's transmit switch. The receive model follows that
+  toggle (`native.GuestRxBank`) and does not correlate Sync itself.
 - The next Sync, at 1282, keeps the zeros polarity. The OT detects it
   with no second flag, and X:4095 stays zero.
 - After the Syncflag the OT schedules P:ad03 through P:5b7. P:ad03 rebuilds
@@ -1046,7 +1047,9 @@ upstream PMS-TC carries it to the OT guest.
   would give 256 and 266. Both readings keep the G.993.2 spacing, and the
   bench cannot tell them apart. The test uses the slot-driven model chosen
   for the RT.
-- The model receiver finds the flipped Sync independently. It applies the
+- The RT here has host loading and no committed detector tables, so this
+  is the one Award bit-swap test whose receive model still finds the flipped
+  Sync by correlating it itself. It applies the
   requested map at the same symbol as the guest's PHY table, which holds
   tone 33 at 2 bits and tones 34 and 35 at 14. Three 1,518-byte downstream
   Ethernet frames arrive intact: one before, one across and one after the
@@ -1098,8 +1101,17 @@ sends the request and detects the OT's Syncflag with its own detector.
   sets X:14 bit 19 and toggles its expected polarity (bit 18), and counts no
   unexpected flip. The RT switches its receive bank (Y:a bits 6 and 7) at
   tick 522, which is line symbol 521, the same symbol as the OT's transmit
-  switch. Its post-switch task P:b09b rewrites X:18bc, so tone 34 has 12 bits
-  and tone 47 has 14. Three 1,518-byte frames cross the switch intact.
+  switch. After the Syncflag the RT's task P:b09b rewrites X:18bc at tick
+  517, five ticks before the toggle, so tone 34 has 12 bits and tone 47 has
+  14.
+- The receive model follows the RT's own switch, as in the upstream
+  sample-line test: `native.GuestRxBank` watches the RT's Y:a bits 6 and 7
+  and, at the toggle, demaps with X:18bc. The RT's receive table follows its
+  128 upstream entries (0x183c + 128). The bench correlates no Sync. The
+  test requires the switch at line symbol 521 and the RT's table to equal
+  the OT's transmitted one. Three 1,518-byte frames cross the switch intact.
+  A probe whose receive model kept the old map stopped at tick 530 with an
+  uncorrectable codeword.
 
 Background tasks that read line memory in blocks post a line-service job as
 an X:16 bit and poll it with `nop; brset #n,x:$16`. Examples are the RT's
@@ -1127,6 +1139,11 @@ transmitter for the other's request.
 | 42,409 | The window closes. The OT is asked again and sends the request at once. |
 | 42,659 | The RT sends the Syncflag. |
 | 42,669 | Both endpoints switch the upstream tables. |
+
+Both receive maps follow the receiving firmware's own Syncflag detection
+and bank switch (`native.GuestRxBank` on each side). The bench correlates
+no Sync symbols in this test. Each receiving guest's table equals the
+transmitter's new table at the switch.
 
 Two pieces of firmware behaviour decide this schedule:
 
