@@ -657,36 +657,78 @@ bits-and-gains RAM. The test reads that RAM and checks that no other entry
 changed.
 
 `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_firmware_bit_swap_over_sample_line`
-also runs the Award OT EOC requester. The fixture supplies two candidate
-rows at the guest planner's result hand-off. The OT guest serializes the
-Type 1 request and generates the HDLC frame and FCS; the bench checks those
-bytes and forwards them through the downstream PMS-TC/DMT sample path. The
-runner observes the RT firmware's PHY transmit command, tone table uploads,
-and bank-select register. The upstream sample model renders the Sync
-polarity and takes its bit counts from the selected firmware bank; the
-receiver independently correlates the received Sync samples and activates
-its requested map at data symbol count 9 (counting from zero). The test
-requires the maps and switch times to agree and checks delivery of three
-1,518-byte Ethernet frames: queued at startup, just before the switch, and
-after the switch.
+runs the whole upstream exchange over the sample line with both guests
+doing their own part. The OT allocates the upstream loading during training
+(`guest_loading=True`, see "Award OT upstream bit allocation"), which also
+builds its Sync detector tables. The fixture supplies two candidate rows at
+the guest planner's hand-off: one bit moves from tone 886 (15 bits) to tone
+870 (11 bits). The OT guest serializes the Type 1 request and generates the
+HDLC frame and FCS. The bench checks those bytes, forwards them through the
+downstream PMS-TC/DMT sample path, and sees the RT guest's EOC receiver hold
+the request before it acts.
 
-Both Award guests now handle the EOC exchange, but the OT firmware does
-not yet choose the candidate tones or detect Syncflag. Its detector at
-P:3675 is gated off in the replayed SHOWTIME state, the correlation table
-at X:4060 is uninitialized, and the receive coefficient port at Y:ffffcd/cc
-is not modelled. The software PHY still detects Syncflag and applies the
-requested receive map before handing the recovered bearer to the OT PTM
-peripheral. Modulation, demodulation, and the unchanged gain coefficients
-are still modelled; this is not a
+- The runner observes the RT firmware's PHY transmit command, tone table
+  uploads and bank-select register. The upstream sample model sends Sync at
+  the RT's slot with the polarity of its latest command, and takes its bit
+  counts from the selected firmware bank. The RT commands the flipped frame
+  at 1009 and writes its bank select at 1019. The Syncflag goes out at 1025
+  and the transmit map changes at 1035, data symbol count 9 (counting from
+  zero).
+- The bench does not correlate the received Sync symbols. It writes each
+  received Sync symbol's FFT output into the OT's line memory, and the OT's
+  own detector (P:3675) reads it. At tick 1027 all five detector tones flip
+  to the all-zeros pattern: the OT sets X:14 bits 15 and 19 (Syncflag),
+  flips bit 18 (the expected polarity) and loads the receive switch
+  countdown X:3a59, which reads 9. X:4095 (unexpected flips) stays zero.
+- The receive map follows the OT's own switch (`native.GuestRxBank`). When
+  the countdown expires, P:3836 toggles the receive bank selects, Y:a bits 6
+  and 7, at tick 1036. The receive model then demaps with the OT's receive
+  bit table X:183c, read at the toggle. The OT rewrote that table at tick
+  1031, five ticks earlier, with tone 870 at 12 bits and tone 886 at 14.
+  The test requires the toggle to apply from line symbol 1035, the RT's
+  transmit switch, and the OT's table to equal the RT's transmitted one.
+- Three 1,518-byte Ethernet frames cross the 60-deep interleaver intact:
+  queued at startup, just before the switch, and after the switch. A probe
+  whose receive model kept the old map stopped at tick 1042 with
+  uncorrectable Reed-Solomon codewords, so the traffic depends on the OT's
+  switch.
+
+Bench assumptions in this test:
+
+- The bench supplies the FFT output and the FEQ coefficients the detector
+  reads. FFT output is written only for Sync symbols, at the receive level
+  `RECEIVE_RMS`. The FEQ is the line model's ideal phase correction (see
+  "Sync slots, Y:a and the Sync detector" below). The power meter for the
+  loss-of-signal monitor is also modelled.
+- The runner sets the quadrant scrambler flag X:10 bit 2, commits the
+  detector tables as the skipped SHOWTIME entry would, and writes the
+  identity tone map into both line-map banks.
+- A bank select written during tick N + 1 applies from line symbol N. The
+  receive model therefore decodes each data symbol one tick after it is
+  sent. This is the same two-tick detector pipeline (latch, then detect)
+  described in "Award OT following an upstream bit swap".
+- The demapper's bit table is the guest's X:183c. The hardware register or
+  line memory that holds the active receive bit loading has not been
+  identified. Between ticks 1000 and 1059 the OT writes nothing to the
+  line-map banks (0x120000 to 0x1217ff) or to the first 256 words of either
+  FEQ bank.
+- The OT does not choose the candidate tones. Its planner hand-off is the
+  `OLR PLAN` fixture.
+- The transmitter's switch point uses the line engine's record of the
+  flipped Sync it sent, not a receive-side detection.
+
+Modulation and demodulation are still modelled; this is not a
 physical-hardware test. The opt-in DMA clock also runs an RT training
-callback left pending by the replay, so the fixture's first upstream Sync
-is at harness tick 1009 and the switch at tick 1019. Those are fixture
+callback left pending by the replay, so the first flipped Sync command is
+at harness tick 1009 and the switch at tick 1035. Those are fixture
 coordinates, not a claim about live training or absolute line phase.
 
-### Award OT Sync detector: inputs still missing
+### Award OT Sync detector: inputs in the default replay
 
 `python3 -m unittest test_metanoia_vdsl2.NativeSelection.test_award_ot_sync_detector_inputs`
-records why the OT firmware does not yet detect Syncflag itself. The
+records why the OT firmware cannot detect Syncflag in the default replay,
+which uses host loading. With guest loading the inputs exist (see the
+sections that follow). The
 runner now keeps the line memory behind Y:ffffcd (address, auto-increment)
 and Y:ffffcc (data) instead of discarding writes. `PEEK X|Y|P addr n` and
 `LINE addr n` read guest RAM and that memory without side effects.
@@ -880,9 +922,10 @@ OT guest's Type 1 request. One bit moves from tone 886 (15 bits) to tone
   symbol 1035, the bench's switch symbol.
 - The next Sync, at 1282, keeps the zeros polarity. The OT detects it
   with no second flag, and X:4095 stays zero.
-- After the switch the OT schedules P:ad03 through P:5b7. P:ad03 rebuilds
+- After the Syncflag the OT schedules P:ad03 through P:5b7. P:ad03 rebuilds
   the receive bit table X:183c from the new loading and commits the
-  detector tables. Two runner gaps got in the way. Boot parks the
+  detector tables. X:183c changes at tick 1031, five ticks before the bank
+  toggle. Two runner gaps got in the way. Boot parks the
   deferred-task slot X:2e on the idle task (P:6401–6403); in the replayed
   state X:2e was 0, so P:5b7's check sent the OT to its crash handler
   P:584, which saves a register dump at X:6d53 and restarts the line.

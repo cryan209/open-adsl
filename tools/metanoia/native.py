@@ -644,9 +644,15 @@ def publish_olr_plan(endpoint, changes):
 
 
 class FirmwareTxSwap:
-    """One bit-only Type 1 request, with separate firmware TX and model RX state."""
+    """One bit-only Type 1 request, with separate firmware TX and model RX state.
 
-    def __init__(self, endpoint, request, profile, *, slot_driven=False):
+    With detect=False the bench does not correlate the received Sync symbols:
+    syncflag is then the line engine's record of the flipped Sync it sent,
+    used only for the transmitter's switch point, and the receive map must
+    come from elsewhere (GuestRxBank, the receiving firmware's own switch).
+    """
+
+    def __init__(self, endpoint, request, profile, *, slot_driven=False, detect=True):
         message = olr.parse(request)
         if message is None or message[0] != "request1" or message[2] != olr.LAST_SEGMENT:
             raise ValueError("expected an unsegmented Type 1 request")
@@ -661,6 +667,7 @@ class FirmwareTxSwap:
         # bank select written by the firmware takes effect on the line at the
         # G.993.2 switch point after the flagged Sync.
         self.slot_driven = slot_driven
+        self.detect = detect
         self.bank_write = None
         self.bank = self.syncflag = self.tx_switch = self.rx_switch = None
         self._tx_words = self._tx_table = self._rx_table = None
@@ -712,6 +719,14 @@ class FirmwareTxSwap:
         return self.polarity if slot else None
 
     def observe_sync(self, line, index, table, tones, frame):
+        if not self.detect:
+            line.symbol(v.sync_points(table, tones, line.profile.size//2, frame))
+            if frame != self.frame:
+                if self.syncflag is not None:
+                    raise RuntimeError("unexpected second Syncflag")
+                self.syncflag = index
+            self.frame = frame
+            return
         p = line.profile
         expected = v.sync_points(table, tones, p.size//2)
         start = line.end
@@ -730,6 +745,8 @@ class FirmwareTxSwap:
         self.frame = received
 
     def rx(self, index, tones, initial):
+        if not self.detect:
+            raise RuntimeError("the bench detects no Syncflag in this mode")
         # The first data symbol after Sync has count zero.
         if self.syncflag is None or index <= self.syncflag + olr.SWITCH_SYMBOL:
             return initial
@@ -743,6 +760,45 @@ class FirmwareTxSwap:
         return self._rx_table
 
 
+class GuestRxBank:
+    """Receive map that follows the receiving firmware's own bank switch.
+
+    The receiving guest detects the Syncflag with its own Sync detector and,
+    when its switch countdown expires, toggles its receive bank selects
+    (Y:a bits 6 and 7, Award OT P:3836). The line engine then demaps with
+    the guest's receive bit table (X:183c: bit count in the top nibble, gain
+    in the low twelve bits, in tone position order), read at the toggle.
+    A bank select written during tick N + 1 applies from line symbol N, so
+    payload() decodes each data symbol after the next tick.
+    """
+
+    BANKS = 0xc0
+    TABLE = 0x183c
+
+    def __init__(self, endpoint, profile):
+        self.endpoint, self.profile = endpoint, profile
+        self.bank = self.table = None
+        self.switches = []  # Line symbols from which a toggled bank applies.
+
+    def guest_table(self, tones):
+        words = peek(self.endpoint, "X", self.TABLE, len(tones))
+        pairs = tuple((w >> 12, w & 4095) for w in words)
+        return v.table_from(v.msg.OPmd(bits_gains=pairs), tones, self.profile)
+
+    def __call__(self, index, tones, initial):
+        bank = peek(self.endpoint, "Y", 0xa)[0] & self.BANKS
+        if self.bank is None:
+            if self.guest_table(tones) != initial:
+                raise RuntimeError("guest receive table differs from the negotiated PMD")
+            self.bank, self.table = bank, initial
+        elif bank != self.bank:
+            if bank ^ self.bank != self.BANKS:
+                raise RuntimeError("guest toggled only one receive bank select")
+            self.bank, self.table = bank, self.guest_table(tones)
+            self.switches.append(index)
+        return self.table
+
+
 def sync_slot(endpoint):
     """Whether the firmware marked this symbol as its Sync slot (X:a bit 1).
 
@@ -753,7 +809,7 @@ def sync_slot(endpoint):
 
 
 def payload(line, output, tones, choice, source, destination, *, swap=None, slots=None,
-            fft=None):
+            fft=None, rx=None):
     """Drive the sample model from the transmitting DSP's decoded peer RAM.
 
     With slots (the transmitting endpoint) Sync symbols follow its X:a slot
@@ -761,6 +817,9 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
     With fft (the receiving endpoint) each Sync symbol's received FFT output
     is stored in its line memory for the firmware's Sync detector, and every
     symbol's received power meter for its loss monitor.
+    With rx (a GuestRxBank) the receive map follows the receiving
+    firmware's own bank switch, and each data symbol is decoded one tick
+    after it is sent, once the guest has handled its boundary.
     """
     b0, b1, t, g, f, m, length, rs, block, depth = (int(x, 16) for x in field(output, "PATH"))
     nfec = m * (-(-g // t) + b0 + b1) + rs
@@ -791,7 +850,20 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
     encode, decode = transmitter(table), receiver(table)
     meter = peek(fft, "X", meter_count(fft))[0] if fft is not None else 0
     index = 0
+    pending = None  # (index, received window) of a data symbol not yet decoded.
+
+    def deliver(value):
+        deframer.symbol(value)
+        if deframer.report.uncorrectable or deframer.report.crc_errors or deframer.report.sync_errors:
+            raise ValueError(f"SHOWTIME packet failed {deframer.report}")
+
     while True:
+        if pending is not None:
+            rows = rx(pending[0], tones, table)
+            if rows != rx_table:
+                rx_table, decode = rows, receiver(rows)
+            deliver(decode(pending[1]))
+            pending = None
         framer.overhead.messages.extend(source.wire)
         index += 1
         if swap is None:
@@ -803,7 +875,7 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
             new_tx, frame = swap.tx(index, tones, table)
             if slots is not None:
                 frame = swap.slot_frame(sync_slot(slots))
-            new_rx = swap.rx(index, tones, table)
+            new_rx = swap.rx(index, tones, table) if rx is None else rx_table
             if new_tx != tx_table:
                 tx_table, encode = new_tx, transmitter(new_tx)
             if new_rx != rx_table:
@@ -826,13 +898,13 @@ def payload(line, output, tones, choice, source, destination, *, swap=None, slot
             start = line.end
             line.prefixed(encode(value, filler))
             window = line.window(start + p.prefix, p.size)
-            value = decode(window)
             if meter:
                 publish_power(fft, dmt.spectrum_at(window), tones, meter)
             line.discard(line.end)
-            deframer.symbol(value)
-        if deframer.report.uncorrectable or deframer.report.crc_errors or deframer.report.sync_errors:
-            raise ValueError(f"SHOWTIME packet failed {deframer.report}")
+            if rx is None:
+                deliver(decode(window))
+            else:
+                pending = index, window
         yield
 
 
