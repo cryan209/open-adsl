@@ -1,0 +1,76 @@
+[
+  {
+    "family": "nokia",
+    "path": "legacy/nokia/mrouter/Gx1x2230.R04",
+    "url": "https://web.archive.org/web/20040925052938id_/http://www.nzdsl.co.nz:80/software/nokia/private/Gx1x2230.R04",
+    "bytes": 910126,
+    "sha256": "ad649bb32c6bce9f21d61a6832de6bdd4ec4911d4359050f0105a9667ac75cc9"
+  },
+  {
+    "family": "502t",
+    "path": "ar7/dlink-nz-v3.exe",
+    "url": "https://files.dlink.com.au/DSL-502T_NZ/REV_A/Firmware/Firmware_3.00B02.NZ.20060710_EXE/DSL-502T_V3.00B02.NZ.20060710.exe",
+    "bytes": 3043328,
+    "sha256": "7b6008f2154a9f2104ac7b1c7f5edc7213e6403abd6a911bb4c104c95280fa94"
+  },
+  {
+    "family": "302g",
+    "path": "viking/TEPatch.bin",
+    "url": "https://files.dlink.com.au/DSL-302G_NZ/REV_C/Firmware/Firmware_R2.01M.B2NZ/TEPatch.bin",
+    "bytes": 1412400,
+    "sha256": "3cc3d8516fe1ee658867ba2c9daf07eee474cac2f0244aa01f26c365d3295f2e"
+  },
+  {
+    "family": "302g",
+    "path": "viking/TEImage.bin",
+    "url": "https://files.dlink.com.au/DSL-302G_NZ/REV_C/Firmware/Firmware_R2.01M.B3NZ/TEImage.bin",
+    "bytes": 1689072,
+    "sha256": "d289e3e10b83edc684ed087e0eefcef4f02a9bb8e979d4c928ef132c6e2ec471"
+  },
+  {
+    "family": "speedtouch",
+    "path": "speedtouch/KQD6_R204.zip",
+    "url": "https://steve-parker.org/speedtouchconf/firmware/KQD6_R204.zip",
+    "bytes": 338676,
+    "sha256": "acdae12348b4e66301813ec8c161cfdfb2d04c7251429790d2f31f99c1dddeff"
+  },
+  {
+    "family": "speedtouch",
+    "path": "speedtouch/rev4fw.zip",
+    "url": "https://steve-parker.org/speedtouchconf/firmware/rev4fw.zip",
+    "bytes": 385230,
+    "sha256": "b3f628dc0a0fefd51413a76f7b0b8c503c28ae0d026b5db0efed0b48e972bf2a"
+  },
+  {
+    "family": "eagle",
+    "path": "eagle/eagleI.fw",
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/3ee099cd4a2091e0395a05b8fe27099ad2398aea/ueagle-atm/eagleI.fw?format=TEXT",
+    "bytes": 10981,
+    "sha256": "8c5047be3b02ed4a8b98c22ed03c010afae1782f6056d8bf2f32bbdde834a74a",
+    "encoding": "base64"
+  },
+  {
+    "family": "eagle",
+    "path": "eagle/DSPep.bin",
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/3ee099cd4a2091e0395a05b8fe27099ad2398aea/ueagle-atm/DSPep.bin?format=TEXT",
+    "bytes": 427697,
+    "sha256": "5ec01c9808ec61e79a871cefe8a3272d1fc729beb8f51998f91aecd0427819b8",
+    "encoding": "base64"
+  },
+  {
+    "family": "eagle",
+    "path": "eagle/adi930.fw",
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/3ee099cd4a2091e0395a05b8fe27099ad2398aea/ueagle-atm/adi930.fw?format=TEXT",
+    "bytes": 7759,
+    "sha256": "fbfbfdd8d014a7767a5603243b3a15077e61a8c9f717efcb8c40c75a27905d94",
+    "encoding": "base64"
+  },
+  {
+    "family": "eagle",
+    "path": "eagle/DSP9p.bin",
+    "url": "https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/3ee099cd4a2091e0395a05b8fe27099ad2398aea/ueagle-atm/DSP9p.bin?format=TEXT",
+    "bytes": 436947,
+    "sha256": "2d61e7d7106f33489c0f22bed5da33b0bff2401591c79a31c61566c29daf43e1",
+    "encoding": "base64"
+  }
+]

@@ -20,3 +20,25 @@ in the Git-ignored `specs/pdfs/dsl-cpe/local/` tree.
 
 Long term, these subscriber-side images can serve as independent peers
 for the exchange side. None has yet produced line samples in this harness.
+
+## Get the exact firmware inputs
+
+From the repository root, select `nokia`, `502t`, `302g`, `speedtouch`,
+`eagle`, or `all`:
+
+```sh
+python3 tools/firmware_inputs/fetch.py nokia
+python3 tools/firmware_inputs/fetch.py nokia --check-only
+```
+
+The [manifest](../tools/firmware_inputs/legacy.json) pins ten original
+inputs by size and SHA-256. Downloads go under the ignored
+`specs/pdfs/dsl-cpe/local/` tree, and the tool neither runs installers
+nor overwrites existing files. The 502T package is D-Link NZ, not the
+unrecovered ISP-branded Xtra build. For unpacking and bench steps see
+the model-specific notes above and the [Nokia notes](NOKIA-ADSL-ARCHIVES.md).
+
+The public repository contains links, not copies of these third-party
+images: a downloadable update is not itself a redistribution grant.
+The Eagle I–III/ADI930 references point at the historical Linux firmware
+tree; [upstream removed these particular files after reviewing their licence](https://kernel.googlesource.com/pub/scm/linux/kernel/git/firmware/linux-firmware/+/e0a3f55f139c624fb074fb97ce6c3fb49acc3ef4%5E!/).
