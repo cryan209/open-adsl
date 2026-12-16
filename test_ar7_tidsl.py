@@ -274,6 +274,24 @@ class ResetTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             decode_modes(bad)
 
+    def test_upstream_clr_needs_a_complete_leading_flag_run(self):
+        from ghs import Signal, frame
+        from ghs_pcm import Transmitter
+        clr = bytes.fromhex("0301b50054535443000080808089d1d1")
+        tx = Transmitter("r")
+        tx.pending.extend(b"~~" + frame(clr))
+        complete, late = UpstreamMonitor(), UpstreamMonitor()
+        # 64 grid periods per octet. Starting four flags late leaves only
+        # one lead flag before the body, insufficient to start a frame.
+        periods = (len(tx.pending) + 2) * 64
+        for i in range(periods):
+            block = tuple(round(x * 4096) for x in tx.emit(Signal.R_FLAG)[::2])
+            complete.observe(i + 1, block)
+            if i >= 4 * 64:
+                late.observe(i + 1, block)
+        self.assertEqual([payload for _, payload in complete.segments], [clr.hex()])
+        self.assertEqual(late.segments, [])
+
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
         for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),

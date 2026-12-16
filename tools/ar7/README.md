@@ -344,3 +344,11 @@ per G.994.1 (06/99), Table 10. The experimental `--negotiate` switch
 queues capability replies only after the peer validates a full CRC from
 samples. Building the CLR in guest memory does not prove it was decoded
 by the peer or that the modem reached training.
+
+Capture the upstream flags before the first capability payload. A receiver
+started late from the state-10 snapshot after the third peer flag does not
+necessarily see enough leading flags to verify the first frame, even if
+part of its payload is visible in the transmit samples. G.994.1 §8.2
+requires at least three leading flags. The software monitor deliberately
+keeps that framing check; for transaction tests, start it before the
+state-10 preamble rather than relaxing it or seeding a carrier lock.
