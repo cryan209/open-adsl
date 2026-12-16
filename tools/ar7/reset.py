@@ -36,6 +36,7 @@ class CPU:
         self.amr = 0
         self.ram = {}
         self.ram_bytes = {}
+        self.overlay_window = None
         self.trace_mmio = trace_mmio
         self.mmio = []
         self.icr = None
@@ -43,6 +44,7 @@ class CPU:
         self.ier = 0
         self.isr = 0
         self.irp = None
+        self.nrp = None
         self.irq_return_pending = False
         self.irq_returns = 0
         self.active_irq = None
@@ -58,7 +60,26 @@ class CPU:
             raise ValueError(f"unknown register {'AB'[bank]}{index}")
         return self.reg[bank][index]
 
+    def mapped_overlay(self, addr, size):
+        """Read the staged program page, trapping unbacked transfer padding."""
+        if self.overlay_window is None:
+            return None
+        base, window, payload = self.overlay_window
+        if addr >= base + window or addr + size <= base:
+            return None
+        first = addr - base
+        if not 0 <= first <= len(payload) - size:
+            raise ValueError(f"unknown overlay backing at {addr:08x}+{size:x}")
+        return payload[first:first + size]
+
+    def program(self, addr, size):
+        span = self.mapped_overlay(addr, size)
+        return self.image.read_resident(addr, size) if span is None else span
+
     def guest_byte(self, addr: int):
+        span = self.mapped_overlay(addr, 1)
+        if span is not None:
+            return span[0]
         if addr in self.ram_bytes:
             return self.ram_bytes[addr]
         try:
@@ -91,7 +112,7 @@ class CPU:
 
     def step(self):
         pc = self.pc
-        w, = unpack("<I", self.image.read_resident(pc, 4))
+        w, = unpack("<I", self.program(pc, 4))
         if w & 1:
             return self.packet()
         self.word(w)
@@ -102,7 +123,7 @@ class CPU:
         lanes = []
         packet_cycles = 1
         while point & ~31 == self.pc & ~31:
-            encoded, = unpack("<I", self.image.read_resident(point, 4))
+            encoded, = unpack("<I", self.program(point, 4))
             lane = copy(self)
             lane.pc, lane.branch = point, []
             lane.reg = [bank[:] for bank in self.reg]
@@ -132,7 +153,7 @@ class CPU:
             changes = {(b, r): v for b, bank in enumerate(lane.reg) for r, v in enumerate(bank)
                        if self.reg[b][r] != v}
             merge(regs, changes)
-            merge(control, {r: getattr(lane, r) for r in ("amr", "icr", "csr", "ier", "isr", "irp")
+            merge(control, {r: getattr(lane, r) for r in ("amr", "icr", "csr", "ier", "isr", "irp", "nrp")
                             if getattr(lane, r) != getattr(self, r)})
             merge(mem, {a: v for a, v in lane.ram.items() if a not in self.ram or self.ram[a] != v})
             merge(byte_writes, {a: v for a, v in lane.ram_bytes.items()
@@ -212,8 +233,9 @@ class CPU:
         elif w & 0xffc in (0x5a0, 0xd8):
             update = signed(src1, 5) - self.read(side ^ ((w >> 12) & 1), src2)
             name = "SUB"
-        elif w & 0xffc == 0x5e0 and src1 == src2 and not w & 0x1000:
-            update = 0
+        elif w & 0xffc == 0x5e0:
+            update = (0 if src1 == src2 and not w & 0x1000 else
+                      self.read(side, src1) - self.read(side ^ ((w >> 12) & 1), src2))
             name = "SUB"
         elif w & 0xffc in (0x08f8, 0x0af8):
             lhs, rhs = self.read(side, src1), self.read(side ^ ((w >> 12) & 1), src2)
@@ -312,17 +334,18 @@ class CPU:
             else:
                 update = rhs ^ signed(src1, 5)
                 name = "XOR"
-        elif w & 0x003ffffe in (0x000403e2, 0x001803e2):
-            if w & 0x003ffffe == 0x001803e2:
-                if self.irp is None:
-                    raise ValueError("IRP not known")
-                update = self.irp
-                name = "MVC IRP"
+        elif w & 0x003ffffe in (0x000403e2, 0x001803e2, 0x001c03e2):
+            if w & 0x003ffffe in (0x001803e2, 0x001c03e2):
+                field = "nrp" if w & 0x003ffffe == 0x001c03e2 else "irp"
+                update = getattr(self, field)
+                if update is None:
+                    raise ValueError(f"{field.upper()} not known")
+                name = f"MVC {field.upper()}"
             else:
                 update = self.csr
                 name = "MVC CSR"
-        elif w & 0x0003effe == 0x3a2 and dst in (0, 1, 2, 3, 4, 6):
-            field = ("amr", "csr", "isr", "icr", "ier", None, "irp")[dst]
+        elif w & 0x0003effe == 0x3a2 and dst in (0, 1, 2, 3, 4, 6, 7):
+            field = ("amr", "csr", "isr", "icr", "ier", None, "irp", "nrp")[dst]
             value = self.read(1 ^ ((w >> 12) & 1), src2)
             if field == "csr":
                 value &= 3
@@ -341,10 +364,12 @@ class CPU:
             mode = 1 if long else (w >> 9) & 15
             if dst >= 16 or (self.amr != 0 and src2 in (4, 5, 6, 7)):
                 raise ValueError("addressing mode not modeled")
-            if mode not in ((0, 1, 5, 10, 11) if store else (0, 1, 5, 9, 10, 11)):
+            if mode not in ((0, 1, 5, 10, 11, 14, 15) if store else (0, 1, 5, 9, 10, 11, 14, 15)):
                 raise ValueError(f"memory mode {mode} not modeled")
-            offset = self.read(base_bank, src1) if mode == 5 else src1
-            addr = (base + (size * offset * (1 if mode in (1, 5, 9) else -1) if mode not in (10, 11) else 0)) & MASK
+            offset = self.read(base_bank, src1) if mode in (5, 14, 15) else src1
+            post = mode in (10, 11, 14, 15)
+            adjusted = (base + size * offset * (1 if mode & 1 else -1)) & MASK
+            addr = base if post else adjusted
             if addr % size:
                 raise ValueError(f"unaligned access at {addr:08x}")
             name = {0x04: "LDHU", 0x14: "LDBU", 0x34: "STB", 0x44: "LDH", 0x54: "STH", 0x64: "LDW", 0x74: "STW"}[op]
@@ -363,8 +388,8 @@ class CPU:
                 else:
                     value_text = "unknown" if value is None else f"{value:08x}"
                     raise ValueError(f"unmodeled write {addr:08x}={value_text}")
-                if mode in (10, 11):
-                    self.reg[base_bank][src2] = (base + size * src1 * (1 if mode == 11 else -1)) & MASK
+                if post:
+                    self.reg[base_bank][src2] = adjusted
             else:
                 if (pc, addr, size) == (0xe1b4, 0x02000300, 4) and self.probe_0300 is not None:
                     value = self.probe_0300
@@ -403,8 +428,8 @@ class CPU:
                     raw = [self.guest_byte(a) for a in range(addr, addr + size)]
                     value = None if None in raw else int.from_bytes(bytes(raw), "little", signed=op == 0x44) & MASK
                 self.loads.append((self.cycles + 5, side, dst, value))
-                if mode in (9, 10, 11):
-                    self.reg[base_bank][src2] = addr if mode == 9 else (addr + (size * src1 if mode == 11 else -size * src1)) & MASK
+                if post or mode == 9:
+                    self.reg[base_bank][src2] = adjusted
             name += f" [{addr:08x}]=" + ("unknown" if value is None else f"{value:08x}")
         else:
             raise ValueError(f"unsupported instruction: {w:08x}")

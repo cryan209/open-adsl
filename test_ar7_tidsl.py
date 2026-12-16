@@ -5,6 +5,7 @@ import unittest
 
 from tools.ar7.activation import overlay_requests, run
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
+from tools.ar7.overlay import complete, request, word, DMA_ARMED
 from tools.ar7.reset import CPU
 from tools.ar7.tidsl import parse
 
@@ -37,6 +38,41 @@ class TidslTests(unittest.TestCase):
 
 
 class ResetTests(unittest.TestCase):
+    def test_overlay_window_does_not_invent_padding(self):
+        words = struct.pack("<3I", 0x0080102A, 0x0080006A, 0xFFFFFFFF)
+        cpu = CPU(parse(fixture([(0, len(words), 28, 0)], words)))
+        cpu.overlay_window = (0, 8, words[4:8])
+        self.assertEqual(cpu.program(0, 4), words[4:8])
+        self.assertEqual(cpu.guest_byte(0), words[4])
+        with self.assertRaisesRegex(ValueError, "unknown overlay backing"):
+            cpu.program(4, 4)
+        with self.assertRaisesRegex(ValueError, "unknown overlay backing"):
+            cpu.guest_byte(4)
+        self.assertEqual(cpu.program(8, 4), words[8:12])
+
+    def test_nrp_save_is_independent_of_irp(self):
+        data = struct.pack("<2I", 0x038C03A2, 0x019C03E2)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[1][3] = 0x11004
+        cpu.irp = 0xF9B8
+        cpu.step()
+        self.assertEqual((cpu.nrp, cpu.irp), (0x11004, 0xF9B8))
+        cpu.reg[1][3] = None
+        cpu.step()
+        self.assertEqual(cpu.reg[1][3], 0x11004)
+
+    def test_register_indexed_load_reads_before_increment(self):
+        data = struct.pack("<II", 0x073C7E66, 0x00006000)  # LDW .D1T2 *A15++[A3],B14; NOP 4
+        cpu = CPU(parse(fixture([(0, 8, 44, 0), (0x80000100, 16, 0xFFFFFFFF, 0)], data)))
+        cpu.reg[0][15] = 0x80000100
+        cpu.reg[0][3] = 3
+        cpu.ram_bytes[0x80000100] = 0x5A
+        cpu.step()
+        self.assertEqual(cpu.reg[0][15], 0x8000010C)
+        self.assertIsNone(cpu.reg[1][14])
+        cpu.step()
+        self.assertEqual(cpu.reg[1][14], 0x5A)
+
     def test_native_branch_waits_five_cycles_and_honors_delay_slots(self):
         words = (0x0080102A, 0x0080006A, 0x00040362, 0x018000AA, 0x00006000,
                  0, 0, 0, 0xFFFFFFFF)
@@ -149,8 +185,20 @@ class ResetTests(unittest.TestCase):
         from hashlib import sha256
         self.assertEqual(sha256(image.payload(section)).hexdigest(),
                          "181e3b9cf0416dba8e3a0bfef8707aac2aeb8cecef58fae40f254e2b7947ecc3")
-        self.assertEqual(cpu.pc, 0x10840)
-        self.assertIn("038c03a2", stop)
+        self.assertEqual(cpu.pc, 0x108E0)
+        self.assertIn("unknown register B12", stop)
+        transfer = request(cpu)
+        self.assertEqual((transfer.window, len(transfer.payload)), (0x5000, 0x4820))
+        control, held = complete(cpu, transfer, False)
+        finished, delivered = complete(cpu, transfer, True)
+        self.assertEqual(held, replies)
+        self.assertEqual(delivered, (*replies, b"\x0d\x01\0\0"))
+        self.assertEqual((word(cpu, DMA_ARMED), word(control, DMA_ARMED),
+                          word(finished, DMA_ARMED)), (1, 1, 2))
+        self.assertIsNone(cpu.overlay_window)
+        self.assertEqual(finished.program(transfer.dst, 0x4820), image.payload(section))
+        with self.assertRaisesRegex(ValueError, "unknown overlay backing"):
+            finished.program(transfer.dst + 0x4820, 4)
 
         missing, positions, replies, stop = run(image)
         self.assertEqual((missing.pc, positions, replies), (0xFC28, (1, 0, 0, 0), ()))
