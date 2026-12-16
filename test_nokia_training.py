@@ -357,12 +357,23 @@ class NokiaTrainingTests(unittest.TestCase):
 
         down, up = bytes(range(256)), bytes(reversed(range(256)))
         for allow, fault in ((False, None), (True, "R-B&G"), (True, "R-RATES2"),
+                             (True, "R-RATES1"), (True, "R-MSG1"),
                              (True, "R-MSG-RA"), (True, "R-RATES-RA"), (True, None)):
             profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,),
                               faults=frozenset({fault}) if fault else frozenset())
             result, pilot = run(self.image, monitor=True, native_reverb=True,
                                 native_rbg=True, allow_nokia_pilot=allow, native_rate2=True,
-                                native_rate_ra=True, profile=profile)
+                                native_rate_ra=True, native_rate1=True, profile=profile)
+            first_wire, first_header = pilot.rate1_replies[0]
+            self.assertEqual(len(first_wire), 58)
+            self.assertEqual(first_wire[:4], b"UUUU")
+            self.assertEqual((first_header["framing"], first_header["max_bits"]), (3, 14))
+            self.assertEqual((first_header["half_s"], first_header["ntr"]), (1, 0))
+            if fault in ("R-RATES1", "R-MSG1"):
+                self.assertFalse(result.showtime)
+                self.assertIn("R-CRC1" if fault == "R-RATES1" else "R-CRC2", result.central_reason)
+                self.assertEqual(pilot.rate2_replies, [])
+                continue
             ra_wire, ra_header = pilot.rate_ra_replies[0]
             self.assertEqual(len(ra_wire), 15)
             self.assertEqual(ra_header["bmax"], 2774)

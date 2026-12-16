@@ -439,7 +439,7 @@ both banks in the waveform prevents Showtime.
 ### Send the firmware’s R-B&G unchanged
 
 ```sh
-python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-rate-ra --native-rate2 --native-rbg --allow-nokia-pilot
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-rate1 --native-rate-ra --native-rate2 --native-rbg --allow-nokia-pilot
 ```
 
 `--native-rbg` sends all 512 bytes from the original builder (`0x2dc80`),
@@ -481,6 +481,20 @@ offers enabled and the explicit pilot tolerance, the bench negotiated
 7616/544 kbps and carried 8 KiB byte-for-byte each way, with zero frame
 CRC errors or uncorrectable blocks.
 
-The bench still composes R-RATES1/R-MSG1, provides scheduling and signal
-processing, and carries the data. This is a staged simulator, not
-autonomous firmware training from cold boot or sync with a commercial DSLAM.
+`--native-rate1` runs the original R-RATES1/R-MSG1 constructor and
+builder (`0x15f38`, `0x2ddb4`) against the accepted peer offers and a
+separate firmware-initialized local capability container. The original
+queue routine (`0x17e74`, refill `0x17e2c`) writes all 29 words through
+a modeled one-word FIFO; the bench clears the hardware-full bit after
+each drain. The original code also programs the modeled startup timer
+fields; the harness does not fire the timer or dispatch its events. The
+58 transmitted bytes match the builder buffer exactly,
+including the prefix and both CRCs. The simulated receiver follows the
+advertised 14-bit upstream limit, rather than the bench's default 15.
+
+The bench still schedules training phases, models the SACHEM signal
+processing and carries the data. Sharing the full capability container
+with the existing Bigi checkpoint changes its tone budget and prevented
+final allocation in a trial, so the two checkpoints still have separate
+capability state. This is not autonomous training from cold boot or
+sync with a commercial DSLAM.

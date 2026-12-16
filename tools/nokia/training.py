@@ -151,7 +151,7 @@ class NativePilot:
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
         monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
-        native_rate_ra=False, **options):
+        native_rate_ra=False, native_rate1=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
@@ -175,11 +175,22 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
     native_bits_gains |= native_final
     native_bigi |= native_bits_gains or native_rate2 or native_rate_ra
     native_medley |= native_bigi
-    if native_messages or native_medley:
+    if native_messages or native_medley or native_rate1:
         from .training_messages import NativeMessages1
 
         detector.messages = NativeMessages1(detector.native)
         options["remote_c_messages1"] = detector.messages.receive
+    if native_rate1:
+        from .training_reply import capture_rate1
+
+        detector.rate1_replies = []
+
+        def rate1_reply():
+            result = capture_rate1(detector.messages)
+            detector.rate1_replies.append(result)
+            return result[0]
+
+        options["remote_rate1_reply"] = rate1_reply
     if native_medley:
         from .training_medley import NativeMedley
 
@@ -251,12 +262,13 @@ def main():
     parser.add_argument("--allow-nokia-pilot", action="store_true", help="lab-only: accept a pilot within 1 dB of RMS")
     parser.add_argument("--native-rate2", action="store_true", help="transmit native R-MSG2/R-RATES2 and both CRCs")
     parser.add_argument("--native-rate-ra", action="store_true", help="transmit native R-MSG-RA/R-RATES-RA and both CRCs")
+    parser.add_argument("--native-rate1", action="store_true", help="transmit native R-RATES1/R-MSG1 and both CRCs")
     args = parser.parse_args()
     result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
-                        native_rate_ra=args.native_rate_ra)
+                        native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
     if args.monitor:
@@ -265,7 +277,7 @@ def main():
         print(f"Native R-REVERB1: {len(pilot.reverb.bins)} active tones, {len(pilot.reverb.schedule)} uploaded words")
     bigi = args.native_bigi or args.native_bits_gains or args.native_final or args.native_rbg
     bigi = bigi or args.native_rate2 or args.native_rate_ra
-    if args.native_messages or args.native_medley or bigi:
+    if args.native_messages or args.native_medley or args.native_rate1 or bigi:
         print(f"Native C-MESSAGES1 accepted: {[c.accepted for c in pilot.messages.checks]}")
         for check in pilot.messages.checks:
             if check.parameters:
@@ -284,6 +296,8 @@ def main():
             if probe.reply:
                 print(f"Native R-B&G: pilot gain {probe.reply.pilot_gain}, "
                       f"RMS data gain {probe.reply.rms_gain}; data tones match: {probe.reply.data_tones_match}")
+    if args.native_rate1:
+        print(f"Native R-MSG1: {[header for _, header in pilot.rate1_replies]}")
     if args.native_rate_ra:
         print(f"Native R-MSG-RA: {[header for _, header in pilot.rate_ra_replies]}")
     if args.native_rate2:

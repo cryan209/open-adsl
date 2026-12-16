@@ -1451,6 +1451,8 @@ class Remote(Endpoint):
         self.down_reply = None
         self.rate2_reply = None
         self.rate_ra_reply = None
+        self.rate1_reply = None
+        self.local_msg1 = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1490,13 +1492,17 @@ class Remote(Endpoint):
             yield reverb, None
         for i in range(SEGUE):
             yield segue, "R-SEGUE2" if i == 0 else None
-        msg1 = with_crc(R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
-                                      dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
-                                      half_s=int(p.r_half_s), ntr=int(p.r_ntr),
-                                      echo_cancel=int(self.canceller is not None),
-                                      max_bits=p.n_up_max))
-        bits = (flipped(prefixed(encode_r_rates1(self.c_rates1)), "R-RATES1", p.faults, 32)
-                + flipped(msg1, "R-MSG1", p.faults))
+        if self.rate1_reply is None:
+            msg1 = R_MSG1.encode(framing=p.r_framing, trellis=int(p.r_trellis),
+                                  dual_down=int(p.r_dual[0]), dual_up=int(p.r_dual[1]),
+                                  half_s=int(p.r_half_s), ntr=int(p.r_ntr),
+                                  echo_cancel=int(self.canceller is not None), max_bits=p.n_up_max)
+            bits = prefixed(encode_r_rates1(self.c_rates1)) + with_crc(msg1)
+        else:
+            bits = bytes_to_bits(self.rate1_reply())
+            self.local_msg1 = R_MSG1.decode(check_crc(bits[400:], "native R-CRC2"), "R-MSG1")
+        bits = (flipped(bits[:400], "R-RATES1", p.faults, 32)
+                + flipped(bits[400:], "R-MSG1", p.faults))
         labels = {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"}
         for i, bit in enumerate(bits):
             yield segue if bit else reverb, labels.get(i)
@@ -1637,20 +1643,28 @@ class Remote(Endpoint):
                                   max_bits=self.c_msg1["max_bits"], **self.code)
 
     def best_down(self, options, data):
-        return best_option(options, "down", data, self.mode, self.profile.r_dual[0],
-                           self.profile.r_half_s)
+        caps = self.local_msg1
+        return best_option(options, "down", data, self.mode,
+                           caps["dual_down"] if caps else self.profile.r_dual[0],
+                           caps["half_s"] if caps else self.profile.r_half_s)
 
     @property
     def mode(self):
-        return min(self.profile.r_framing, self.c_msg1["framing"])
+        framing = self.local_msg1["framing"] if self.local_msg1 else self.profile.r_framing
+        return min(framing, self.c_msg1["framing"])
 
     @property
     def coded(self):
-        return self.profile.r_trellis and bool(self.c_msg1["trellis"])
+        trellis = self.local_msg1["trellis"] if self.local_msg1 else self.profile.r_trellis
+        return bool(trellis and self.c_msg1["trellis"])
 
     @property
     def code(self):
         return bitloading.coding(self.coded, self.profile.rs_coding_gain_db[0])
+
+    @property
+    def up_max_bits(self):
+        return self.local_msg1["max_bits"] if self.local_msg1 else self.profile.n_up_max
 
     def make_maintenance(self):
         """ATU-R maintenance state with the Table 9-3 data registers."""
@@ -1661,10 +1675,10 @@ class Remote(Endpoint):
                                      self.rates.get("down_margin", 0))
         return maintenance.Maintenance(
             "R", registers=registers, target_margin=self.c_msg_ra["margin"],
-            coded=self.coded, gap_db=self.code["gap_db"], tx_max=p.n_up_max,
+            coded=self.coded, gap_db=self.code["gap_db"], tx_max=self.up_max_bits,
             rx_max=self.c_msg1["max_bits"], swap=p.bit_swap,
             attenuation=self.rates.get("down_attenuation", 0.0), stm=self.stm,
-            ntr=bool(self.c_msg1["ntr"]) and p.r_ntr,
+            ntr=bool(self.c_msg1["ntr"]) and bool(self.local_msg1["ntr"] if self.local_msg1 else p.r_ntr),
             clear_eoc_frames=p.r_clear_eoc if self.eoc_clear else None)
 
     # ATU-R receiver ----------------------------------------------------------
@@ -1812,7 +1826,7 @@ class Remote(Endpoint):
             up = self.c_rates_ra[msg2["option"][1] - 1].bits("up", self.mode)
             if table_data_bits(table, self.coded) != up:
                 raise MessageError("C-B&G does not carry the selected upstream rate")
-            if any(e.bits == 1 or e.bits > self.profile.n_up_max for e in table):
+            if any(e.bits == 1 or e.bits > self.up_max_bits for e in table):
                 raise MessageError("C-B&G exceeds the upstream constellation limits")
         except (MessageError, ValueError) as exc:
             self.reset(str(exc))
@@ -1943,7 +1957,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
                remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
                remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None,
-               remote_rate_ra_reply=None):
+               remote_rate_ra_reply=None, remote_rate1_reply=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -2007,6 +2021,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r.down_reply = remote_down_reply
     r.rate2_reply = remote_rate2_reply
     r.rate_ra_reply = remote_rate_ra_reply
+    r.rate1_reply = remote_rate1_reply
     if not 0 <= down_pilot_tolerance_db <= 1.0:
         raise ValueError("invalid simulated downstream pilot tolerance")
     c.down_pilot_tolerance_db = r.down_pilot_tolerance_db = down_pilot_tolerance_db
