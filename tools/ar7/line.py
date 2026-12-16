@@ -10,6 +10,7 @@ from math import cos, sin, tau
 from pathlib import Path
 from struct import pack
 
+from dmt import python_fft
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal
 from ghs_pcm import Receiver
 
@@ -39,7 +40,7 @@ def waveform(case, rate, level):
 
 
 def pcm_block(wave, frame, onset=0, samples=BANK_SAMPLES):
-    if not wave or frame < 0 or onset < 0 or samples not in (272, BANK_SAMPLES):
+    if not wave or frame < 0 or onset < 0 or samples not in (272, 512, BANK_SAMPLES):
         raise ValueError("expected a waveform and nonnegative frame indexes")
     if frame < onset:
         return (0,) * samples
@@ -75,6 +76,19 @@ def phase_block(values, frame, case, after, rate):
     if case == "drop":
         return (0,) * len(values)
     return octet_phase(values, (frame - after) * len(values), rate, GALF)
+
+
+def fft_bank(values):
+    """Candidate receive adapter: one 512-sample period to signed I/Q pairs.
+
+    Scale the unnormalised FFT by 1/128, then pack DC through bin 255.
+    This is bench reconstruction, not verified hardware gain or byte order.
+    """
+    if len(values) != 512:
+        raise ValueError("expected one full 512-sample FFT period")
+    transformed = python_fft(values)
+    return tuple(max(-32768, min(32767, round(y / 128)))
+                 for z in transformed[:256] for y in (z.real, z.imag)) + (0,) * 32
 
 
 def tx_copy_samples(trace):
@@ -187,14 +201,17 @@ class Result:
     upstream_events: tuple
     downstream_events: tuple
     upstream_segments: tuple
+    native_rx_octets: tuple
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
-           handshake=None):
+           handshake=None, fft_input=False):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
+    if fft_input and (samples != BANK_SAMPLES or rate != 2 * FS):
+        raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
     cpu = deepcopy(initial_cpu)
     transitions, replies = [], []
     last_state = cpu.guest_byte(STATE)
@@ -202,7 +219,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     matching_reads = contribution_sum = rejected = accepted = completed = 0
     tx_samples = tx_nonzero = first_silence = first_restart = 0
     first_tx_bins = previous = ()
-    flips = []
+    flips, native_octets = [], []
     effective_onset = None if respond_to_tx else onset
     reason = "frame count reached"
     upstream = UpstreamMonitor()
@@ -212,15 +229,23 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
         del cpu.probe_reads[:]
         bank = next_frame(cpu)
         base = 0x8000CE54 + 1088 * (1 - bank)
-        values = phase_block((0,) * samples if effective_onset is None
-                             else pcm_block(wave, frame, effective_onset, samples),
+        use_fft = fft_input and last_state in (9, 10, 11)
+        width = 512 if use_fft else samples
+        values = phase_block((0,) * width if effective_onset is None
+                             else pcm_block(wave, frame, effective_onset, width),
                              frame, phase_case, phase_after, rate)
         if peer is not None:
             values = peer.emit(values, frame, rate)
+        if use_fft:
+            values = fft_bank(values)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
         returned = cpu.irq_returns
         try:
             for _ in range(budget):
+                if cpu.pc == 0x1F218:  # Return from the guest's phase decoder.
+                    octet = cpu.reg[0][4]
+                    if octet is not None and 0 <= octet <= 255:
+                        native_octets.append((frame + 1, octet))
                 cpu.step()
                 if cpu.irq_returns != returned:
                     completed += 1
@@ -276,7 +301,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
                   0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else (),
-                  tuple(upstream.segments))
+                  tuple(upstream.segments), tuple(native_octets))
 
 
 def boot(image):
@@ -312,6 +337,8 @@ def main():
                    help="hold quiet until native candidate upstream tones reverse phase")
     p.add_argument("--handshake", choices=("duplex", "half-duplex"),
                    help="after the request, respond only to classified upstream signals")
+    p.add_argument("--fft-input", action="store_true",
+                   help="probe the G.hs decoder with packed RX FFT pairs in states 9–11")
     args = p.parse_args()
     if not 1 <= args.frames <= 2600 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
         p.error("require 1–2600 frames with onset and phase change inside replay")
@@ -324,7 +351,8 @@ def main():
             result = replay(cpu, waveform(case, args.rate, args.level), args.frames,
                             onset=args.onset, samples=args.block_size, phase_case=phase_case,
                             phase_after=args.phase_after, rate=args.rate,
-                            respond_to_tx=args.respond_to_tx, handshake=args.handshake)
+                            respond_to_tx=args.respond_to_tx, handshake=args.handshake,
+                            fft_input=args.fft_input)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
