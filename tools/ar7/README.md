@@ -317,3 +317,20 @@ Extending the same state-8 replay through state 10 produced a native
 then switched from GALF to `C-FLAG1` at frame 404. This observation alone
 does not yet establish that the firmware accepted the peer flag or entered
 capability negotiation.
+
+A matched replay from the native state-10 snapshot varied only the peer's
+switch from GALF to the repeated C flag. Starting at the original instant
+gave the guest a recurring `0x3f`; starting eight grid periods earlier
+gave `0x9f`. Holding GALF for one additional G.hs bit (eight FFT grid
+periods) gave recurring, correctly aligned `0x7e`. The optional
+`--flag-delay-blocks 8` reproduces that timing when used with the
+`--fft-input --handshake duplex` peer. It changes peer PCM, not firmware
+state, and is a measured bench alignment rather than a general PHY rule.
+
+The aligned run decoded `0x7e` at relative frames 475, 539, 603, 667 and
+731. At frame 731 its native path called the CRC helper at `0x1ab00` with
+first byte `0x03`. That call exposed an unimplemented .L-unit register
+XOR, now covered both by an instruction test and by a direct comparison
+of the original firmware CRC helper against the bench's G.hs FCS.
+This is evidence of entering native frame generation, not evidence of an
+emitted or accepted CRC-valid capability segment.
