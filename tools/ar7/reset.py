@@ -355,6 +355,11 @@ class CPU:
             else:
                 update = self.adjust_address(side, src2, self.read(side, src2), -self.read(side, src1))
             name = "SUBAB"
+        elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x35, 0x37):
+            idx = src1 if (w >> 7) & 63 == 0x37 else self.read(side, src1)
+            base = self.read(side, src2)
+            update = self.adjust_address(side, src2, base, -2 * idx)
+            name = "SUBAH"
         elif w & 0xffc == 0x1a0:
             lhs = signed(src1, 5)
             update = self.read(side ^ ((w >> 12) & 1), src2) + lhs

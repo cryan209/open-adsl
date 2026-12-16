@@ -233,3 +233,38 @@ The source-only probe reports exact load matches, native accumulator
 writes and candidate decisions separately from state changes and host
 mailbox replies. It does not supply detector results or skip the boot
 timer.
+
+### Separate transmit observation and phase controls
+
+```sh
+python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
+    --frames 360 --cases c-tones --phase-after 139 --phase-case steady galf drop
+python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
+    --frames 450 --cases c-tones --respond-to-tx
+```
+
+The receive stimulus does not touch the separately observed output region.
+The guest writes 128 signed samples per observed frame via its native copy
+at `0x4ec` into alternating blocks within `0x8000cc34..0x8000ce53`. An
+exact 128-point transform of the initial output peaks at bins 9, 17 and 25:
+the Annex A upstream G.hs carriers on a candidate 552-kS/s output clock.
+The native output also reverses polarity. The peer-triggered case starts
+its three downstream tones only after observing that carrier combination
+and a reversal. In a replay from the native state-4 entry, the first
+reversal was frame 59, the response started on frame 60, and the guest
+reached states 5, 6, and 7 on frames 92, 148, and 167. The transmit copy
+was quiet from frame 167 through 450.
+
+This is an acquisition probe, not a full G.hs peer. The fixed-frame GALF
+case is a phase stimulus, not the standard duplex sequence: the exchange
+end should maintain C-TONES while the modem is silent, and wait for
+R-TONE1 before sending GALF (ITU-T G.994.1 (02/2001), §11.1.1).
+
+In state 7, the phase detector consumes the injected adjacent signed words
+at receive bank offsets `+0x100` and `+0x102` before the later transform
+overwrites those same addresses for the transmit path. A 180-degree flip
+and scripted GALF alter the native phase observation; silence keeps it
+zero. None of these alone establishes framing. The transmit tap sees zeros
+after the fixed-tone run enters state 7; it measures one native copy, not
+every possible hardware output. The correct modem input representation
+and receive timing during this phase are not verified.
