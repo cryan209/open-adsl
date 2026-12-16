@@ -406,6 +406,28 @@ The next task is to validate which external transaction or receive
 indication the board uses to request start from this state. The trace
 has not reached G.hs, training, or SHOWTIME from reset.
 
+### DrayTek comparison from reset
+
+The [Vigor2750 v1.5.4.2 update](https://fw.draytek.com.tw/Vigor2750/Firmware/v1.5.4.2/)
+contains a distinct Metanoia package (header tag `1412f0`, not a verified
+MT5311 image). Extract `firmware_package.b` from the update's SquashFS and
+place it at `specs/pdfs/dsl-cpe/local/draytek-metanoia/firmware_package.b`
+for the optional comparison. The decoder verifies the package SHA-256.
+
+Both roles use the same time and register sequence as the Planet Award
+probe up to the start gate. The branch PCs are seven words earlier in
+the DrayTek image:
+
+| Role | Dispatcher (DSP step) | Start gate (modeled tick) |
+|---|---|---|
+| OT | `P:0061dd` (5694) | `P:003153`, bit 1 of `X:003c1c` (1176) |
+| RT | `P:00672f` (6033) | `P:0031b0`, bit 1 of `X:003c19` (1177) |
+
+The fixtures supply the same synthetic peripheral responses, interrupt
+clock and DMA completion as for Award. Neither build received a real
+line signal or performed G.hs; the shared result is a repeatable wait
+for activation, not validated electrical calibration or Showtime.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit

@@ -709,12 +709,21 @@ int main(int argc, char** argv) {
         bus.step = i;
         cpu.execInterpreter();
         auto next = cpu.getPC().toWord();
+        // Recognize the taken start-gate branch relative to the callback
+        // installed by the guest. Absolute PCs differ between firmware builds.
         if (activationTicks && !activationWaitReported && op == 0x0cc481
-            && (pc == 0x315a || pc == 0x31b7) && next == pc + 13) {
-            activationWaitReported = true;
+            && next == pc + 13 && pc == mem.get(MemArea_X, 0x22) + 2
+            && program.count(pc - 2) && program.count(pc - 1)
+            && mem.get(MemArea_P, pc - 2) == 0x44f000) {
             const TWord gateAddress = mem.get(MemArea_P, pc - 1);
-            printf("ACTIVATION-WAIT tick=%u pc=%06x X:%06x=%06x missing bit 1\n",
-                   tick + 1, pc, gateAddress, mem.get(MemArea_X, gateAddress));
+            if (gateAddress == 0x3c1c || gateAddress == 0x3c19) {
+                const TWord gateValue = mem.get(MemArea_X, gateAddress);
+                if (!(gateValue & 2)) {
+                    activationWaitReported = true;
+                    printf("ACTIVATION-WAIT tick=%u pc=%06x X:%06x=%06x missing bit 1\n",
+                           tick + 1, pc, gateAddress, gateValue);
+                }
+            }
         }
         if (!countersReported && bus.counterReads == 6) {
             countersReported = true;

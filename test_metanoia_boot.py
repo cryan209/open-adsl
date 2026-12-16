@@ -10,6 +10,7 @@ ROOT = Path(__file__).parent / 'specs/pdfs/dsl-co'
 RUNNER = ROOT / 'metanoia-local/metaTrace'
 AWARD = ROOT / 'metanoia-local/award.b'
 XENOS = ROOT / 'public-archives/planet-xenos-v1416c4-firmware_package.b'
+DRAYTEK = ROOT.parent / 'dsl-cpe/local/draytek-metanoia/firmware_package.b'
 
 
 @unittest.skipUnless(RUNNER.is_file(), 'local metaTrace with interpreter bus patch required')
@@ -360,19 +361,24 @@ class BootTraceTests(unittest.TestCase):
                  '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
                  '--probe-first-symbol', '--probe-symbol-latches', '--probe-rx-mailbox',
                  '--probe-rx-counters=low', '--probe-rx-line-counters', '--probe-activation-clock')
-        package = AWARD.read_bytes()
-        for role, milestones, gate in (
-            ('ot', ['tick=250 X:20=000000 X:21=000a74 X:22=000a81 X:2a=003aa1',
+        for package, role, milestones, gate in (
+            (AWARD, 'ot', ['tick=250 X:20=000000 X:21=000a74 X:22=000a81 X:2a=003aa1',
                     'tick=1175 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3',
                     'tick=1300 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3'],
              'tick=1176 pc=00315a X:003c1c=000000 missing bit 1'),
-            ('rt', ['tick=251 X:20=000000 X:21=000a7e X:22=000a8b X:2a=003ed6',
+            (AWARD, 'rt', ['tick=251 X:20=000000 X:21=000a7e X:22=000a8b X:2a=003ed6',
                     'tick=1176 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8',
                     'tick=1300 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8'],
              'tick=1177 pc=0031b7 X:003c19=000000 missing bit 1'),
+            (DRAYTEK, 'ot', ['tick=1175 X:20=000000 X:21=0003c3 X:22=003151 X:2a=003a9c'],
+             'tick=1176 pc=003153 X:003c1c=000000 missing bit 1'),
+            (DRAYTEK, 'rt', ['tick=1176 X:20=000000 X:21=0003c5 X:22=0031ae X:2a=003ed1'],
+             'tick=1177 pc=0031b0 X:003c19=000000 missing bit 1'),
         ):
-            with self.subTest(role=role):
-                events = self.trace(decode(package, role), *flags, steps=1000000, status=5)
+            if not package.is_file():
+                continue
+            with self.subTest(package=package.name, role=role):
+                events = self.trace(decode(package.read_bytes(), role), *flags, steps=1000000, status=5)
                 for milestone in milestones:
                     self.assertIn('ACTIVATION-TICK '+milestone, events)
                 self.assertIn('ACTIVATION-WAIT '+gate, events)

@@ -1,4 +1,4 @@
-"""Emit a DSP56300 word map for verified Planet packages."""
+"""Emit a DSP56300 word map for verified Metanoia packages."""
 import argparse
 import hashlib
 from pathlib import Path
@@ -7,6 +7,8 @@ import sys
 PACKAGES = {
     "26a4510894400f20fff663b8d485123d597e0d1c97813ee7174b7aacd2cf8f41",
     "9062bd473093150c26e21d43d191cdc26003221a6530fda19335d5059348f15b",
+    # DrayTek Vigor2750 v1.5.4.2 firmware_package.b
+    "cff18eeea2ae613f163d0f376ab5ec9b3376ba016f1977be26898c6de375159e",
 }
 
 
