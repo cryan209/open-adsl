@@ -261,6 +261,44 @@ def _plan(table, order):
     return plan
 
 
+class WaveformTransmitter:
+    """Native coded symbol with the default G.dmt grid, prefix and PSD stats."""
+
+    def __init__(self, table, scale, pilot):
+        self.table = table
+        self.scale = scale
+        self.lib = dmt.native_float_fft(dmt.N)
+        if self.lib is None:
+            raise RuntimeError("native DMT transform is not available")
+        groups, self.x, self.y, self.gain, _, self.capacity = _plan(table, None)
+        self.tones = array("I", (k or 0 for pair in groups for k in pair))
+        if any(k >= dmt.N // 2 for k in self.tones) or (pilot is not None and
+                not 0 < pilot < min(dmt.N // 2, len(table) + 1)):
+            raise ValueError("coded tone outside the DMT grid")
+        self.pilot = pilot or 0
+        self.pilot_gain = table[pilot - 1].gain / 512 if pilot else 0.0
+        self.loaded = tuple(dict.fromkeys(k for k in (*self.tones, self.pilot) if k))
+        self.rev, self.tw = dmt.native_plan(dmt.N)
+        self.constellations = _constellations()
+        self.scratch = array("d", [0.0]) * (2 * dmt.N)
+        self.power = array("d", [0.0]) * (dmt.N // 2)
+        self.stats = array("d", [0.0, 0.0])
+        a = dmt.address
+        self.plan = (self.constellations, len(groups), a(self.x), a(self.y), a(self.gain))
+        self.output_plan = (a(self.tones), dmt.N, dmt.CP, self.scale, a(self.rev), a(self.tw),
+                            dmt.native_fused(), self.pilot, self.pilot_gain,
+                            a(self.scratch), a(self.power))
+
+    def __call__(self, frame):
+        if 8 * len(frame) != self.capacity:
+            raise ValueError(f"frame has {8 * len(frame)} bits, table carries {self.capacity}")
+        out = array("d", [0.0]) * dmt.SYMBOL
+        if self.lib.oa_trellis_transmit(*self.plan, frame, len(frame), *self.output_plan,
+                                       dmt.address(out), dmt.address(self.stats)):
+            raise AssertionError("trellis did not return to state 0")
+        return out
+
+
 def decode(points, table):
     """Viterbi decoding of equalized points back to the data frame bytes."""
     size = data_bits({i: e.bits for i, e in enumerate(table, 1)})

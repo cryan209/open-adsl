@@ -301,6 +301,45 @@ class NativeG992Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trellis.encode_bits(1 << 4000, table)
 
+    def test_coded_waveform_and_psd(self):
+        from bitloading import Entry
+        from psd import TransmitMonitor
+        from trellis import data_bits, encode
+
+        rng = random.Random(561)
+        for pilot in (None, 64):
+            fast = TransmitMonitor("C" if pilot else "R", 0.2)
+            reference = TransmitMonitor(fast.rules.side, 0.2)
+            fast.g_sync = reference.g_sync = 1.0
+            for usable in (30, 99, 179):
+                loading = [Entry(rng.choice((0, 2, 6, 9, 13, 15)), rng.randrange(0, 1000))
+                           for _ in range(200)]
+                loading = loading[:usable] + [Entry(0, 512)] * (200 - usable)
+                loading[0] = Entry(3, 462)
+                need = data_bits({k: e.bits for k, e in enumerate(loading, 1)})
+                loading[0] = Entry(3 + (-need) % 8, 462)
+                table = tuple(loading)
+                for _ in range(9):
+                    frame = rng.randbytes((need + 7) // 8)
+                    pcm = fast.coded_symbol(frame, table, pilot)
+                    previous = dmt.use_native(False)
+                    try:
+                        bins = encode(frame, table)
+                        if pilot is not None:
+                            bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
+                        expected = reference.data_symbol(
+                            bins, table, dmt.with_prefix(dmt.synthesize(bins, 0.2)))
+                    finally:
+                        dmt.use_native(previous)
+                    self.assertEqual([v.hex() for v in pcm], [v.hex() for v in expected])
+                self.assertEqual(fast.psd().keys(), reference.psd().keys())
+                for k, p in fast.psd().items():
+                    if p == -math.inf:
+                        self.assertEqual(p, reference.psd()[k])
+                    else:
+                        self.assertAlmostEqual(p, reference.psd()[k], delta=1e-12)
+                self.assertEqual(fast.report(), reference.report())
+
     def test_reed_solomon_and_crc(self):
         import gdmt_data
         import rs

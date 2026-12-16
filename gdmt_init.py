@@ -881,6 +881,8 @@ class Endpoint:
         for n, (name, _, count) in enumerate(() if mux else streams(config)):
             cells = traffic(vci + 2 * n, packets if n == 0 else None)
             sources.append((name, count, atm.CellSource(lead_in=8, bit_offset=offset), cells))
+        fast_waveform = (coded and sampler is None and monitor.clip_db is None
+                         and dmt.native_float_fft(N) is not None)
         frame = 0
         while True:
             if self.showtime_exit:
@@ -908,13 +910,16 @@ class Endpoint:
                         source.submit(*cell)
                     payload[name] += source.take(count)
                 line = framer.push(payload["fast"], payload["interleaved"])
-                bins = (trellis.encode(line, table) if coded
-                        else gdmt_data.map_frame(line, table))
-                if pilot is not None:
-                    bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
-                samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
-                if sampler is not None:
-                    samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
+                if fast_waveform:
+                    samples = monitor.coded_symbol(line, table, pilot)
+                else:
+                    bins = (trellis.encode(line, table) if coded
+                            else gdmt_data.map_frame(line, table))
+                    if pilot is not None:
+                        bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
+                    samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
+                    if sampler is not None:
+                        samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
                 self.tx_frame_times.append(self.tx_time)
                 yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1

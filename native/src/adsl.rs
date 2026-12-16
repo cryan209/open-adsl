@@ -495,11 +495,17 @@ pub unsafe extern "C" fn oa_trellis_decode(c: *const Constellations, n: usize, x
 pub unsafe extern "C" fn oa_trellis_encode(c: *const Constellations, n: usize, x: *const u8,
                                            y: *const u8, gain: *const f64, stream: *const u8,
                                            nstream: usize, out: *mut f64) -> i32 {
-    let c = &*c;
-    let (xs, ys) = (slice::from_raw_parts(x, n), slice::from_raw_parts(y, n));
-    let gain = slice::from_raw_parts(gain, 2 * n);
-    let stream = slice::from_raw_parts(stream, nstream);
     let out = slice::from_raw_parts_mut(out, 4 * n);
+    encode_trellis(&*c, slice::from_raw_parts(x, n), slice::from_raw_parts(y, n),
+                   slice::from_raw_parts(gain, 2 * n), slice::from_raw_parts(stream, nstream),
+                   |i, re, im| { out[2 * i] = re; out[2 * i + 1] = im; })
+}
+
+unsafe fn encode_trellis(
+    c: &Constellations, xs: &[u8], ys: &[u8], gain: &[f64], stream: &[u8],
+    mut emit: impl FnMut(usize, f64, f64),
+) -> i32 {
+    let n = xs.len();
     let mut pos = 0usize;
     let mut take = |count: usize| -> u32 {
         let mut t = 0u32;
@@ -558,15 +564,69 @@ pub unsafe extern "C" fn oa_trellis_encode(c: *const Constellations, n: usize, x
         }
         if bx != 0 {
             let (re, im) = place(bx, v, gain[2 * g]);
-            out[4 * g] = re;
-            out[4 * g + 1] = im;
+            emit(2 * g, re, im);
         }
         let (re, im) = place(by, w, gain[2 * g + 1]);
-        out[4 * g + 2] = re;
-        out[4 * g + 3] = im;
+        emit(2 * g + 1, re, im);
         state = next_state(state, u[1], u[2]);
     }
     (state != 0) as i32
+}
+
+/// Encode an unclipped coded SHOWTIME symbol directly into the conjugate
+/// spectrum used by the IFFT and accumulate transmitter monitor statistics.
+/// The argument layout follows oa_trellis_encode, with 2n tone indices (0
+/// for the absent tone of a (0,y) pair) and one optional fixed pilot.
+/// The work spectrum and accumulator hold 2*size and size/2 doubles.
+/// Output holds size+prefix doubles; stats holds peak and sum of squares.
+/// All buffers must be disjoint. All nonzero tone indices are below size/2.
+#[no_mangle]
+pub unsafe extern "C" fn oa_trellis_transmit(
+    c: *const Constellations, n: usize, x: *const u8, y: *const u8,
+    gain: *const f64, stream: *const u8, nstream: usize, tones: *const u32,
+    size: usize, prefix: usize, scale: f64, rev: *const u32, tw: *const f64,
+    fused: i32, pilot: usize, pilot_gain: f64,
+    scratch: *mut f64, power: *mut f64, out: *mut f64, stats: *mut f64,
+) -> i32 {
+    let bins = slice::from_raw_parts_mut(scratch, 2 * size);
+    bins.fill(0.0);
+    let tones = slice::from_raw_parts(tones, 2 * n);
+    let status = encode_trellis(&*c, slice::from_raw_parts(x, n), slice::from_raw_parts(y, n),
+                                slice::from_raw_parts(gain, 2 * n),
+                                slice::from_raw_parts(stream, nstream), |i, re, im| {
+        let k = tones[i] as usize;
+        (bins[2*k], bins[2*k+1]) = (re, -im);
+    });
+    if status != 0 { return status; }
+    if pilot != 0 {
+        (bins[2*pilot], bins[2*pilot+1]) = (pilot_gain, -pilot_gain);
+    }
+    let power = slice::from_raw_parts_mut(power, size / 2);
+    let factor = C { re: scale, im: 0.0 };
+    for k in 1..size / 2 {
+        let tone = C { re: bins[2*k], im: -bins[2*k+1] };
+        if tone.re != 0.0 || tone.im != 0.0 {
+            let z = if fused != 0 { mul::<true>(factor, tone) }
+                    else { mul::<false>(factor, tone) };
+            let amplitude = z.re.hypot(z.im);
+            power[k] += amplitude * amplitude / 2.0;
+        }
+    }
+    let a = transform(size, bins.as_ptr(), true, rev, tw, fused != 0);
+    let out = slice::from_raw_parts_mut(out, size + prefix);
+    let (cp, body) = out.split_at_mut(prefix);
+    for (sample, v) in body.iter_mut().zip(a) {
+        *sample = scale * v.re;
+    }
+    cp.copy_from_slice(&body[size-prefix..]);
+    let (mut peak, mut squares) = (0.0f64, 0.0);
+    for &v in out.iter() {
+        peak = peak.max(v.abs());
+        squares += v * v;
+    }
+    *stats = peak;
+    *stats.add(1) = squares;
+    0
 }
 
 // --- Reed-Solomon over GF(256), x^8 + x^4 + x^3 + x^2 + 1 ---------------------------
