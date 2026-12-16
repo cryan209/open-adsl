@@ -394,3 +394,14 @@ did deliver CRC-valid mode-select bytes `00 01 80 80 80 81 d1` at frame
 therefore emitted at the native sample tap; sufficient uninterrupted
 leading flags and receiver delivery are separate checks. This is not
 training or Showtime.
+
+A waveform capture started at frame 2268 included 18 complete opening
+flags before ACK; restarting the decoder at frame 3355 gave it only
+one. The same bit-lane parser accepted ACK at frame 3803 in the early
+capture and rejected the late capture without relaxing framing rules.
+In a continuous continuation from the received CL header, the ATU-C
+peer accepted ACK(1) at frame 3803 and Mode Select at 5467, then queued
+its final ACK(1). Both replies were decoded from native output samples,
+with the peer’s CL recreated from the previously measured valid CLR.
+This run ended at the queue event; it does not show the final ACK being
+accepted by the modem, the transition to G.dmt training, or Showtime.
