@@ -314,6 +314,33 @@ class GhsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
+class Msg1ReservedBitsTests(unittest.TestCase):
+    """Where R-MSG1 bits 29 and 33 come from in the 2230 builder (0x2ddb4)."""
+
+    def test_t1413_branch_writes_the_bits(self):
+        from struct import unpack
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        n, manager = messages.native, messages.caps + 8
+        word = lambda: unpack("<H", n.cpu.mem_read(messages.caps + 0x220, 2))[0]
+        # The bench writes mode word 0x0200 directly, so isITU (0xc454,
+        # bit 0x400) is clear and the builder takes its T1.413 branch. That
+        # branch writes the constant from 0xc5e8 into m28-m35.
+        self.assertEqual((word(), n._call(0xC454, manager)), (0x0200, 0))
+        constant = n._call(0xC5E8, manager)
+        self.assertEqual(constant, 0x22)
+        self.assertEqual([28 + i for i in range(8) if constant >> i & 1], [29, 33])
+        # The firmware's own G.hs-result setters (0xc2b0 for G.dmt, then
+        # 0xc660 for ITU) select the G.992.1 branch, which leaves m18-m47 zero.
+        n._call(0xC2B0, manager, 0, 2)
+        n._call(0xC660, manager, 1)
+        self.assertEqual((word(), n._call(0xC454, manager), n._r32(messages.caps + 0x210)), (0x0602, 1, 2))
+
+
+@unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
 class NokiaConformanceTests(unittest.TestCase):
     """One native-dispatch run of the 2230 slot 1 firmware, every verdict pinned."""
 
