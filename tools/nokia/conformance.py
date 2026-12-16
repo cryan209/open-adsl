@@ -464,20 +464,46 @@ def check_reverb(firmware_pru, bins):
     ]
 
 
-def check_upstream_runtime(peer, coefficients, trained):
+def check_upstream_runtime(peer, coefficients):
     """C-B&G carriers against what the firmware programs for SHOWTIME (10.8.13, A.2.4.3.3)."""
     loaded = {i for i, (b, _) in enumerate(peer.c_bg, 1) if b}
     programmed = {i for i, c in enumerate(coefficients) if c}
-    unreachable = sorted(set(trained) - programmed)
-    findings = [_finding("G.992.1 10.8.13", "Every C-B&G carrier with bits gets a transmit coefficient",
-                         loaded <= programmed, f"loaded {min(loaded)}-{max(loaded)}, "
-                         f"programmed {min(programmed)}-{max(programmed)}")]
-    if unreachable:
-        findings.append(Finding(
-            "G.992.1 10.8.13", "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper",
-            UNVERIFIED, f"carriers {unreachable}: the bench keeps C-B&G off them; whether the "
-            "firmware rejects or ignores bits there is untested"))
-    return findings
+    return [_finding("G.992.1 10.8.13", "Every C-B&G carrier with bits gets a transmit coefficient",
+                     loaded <= programmed, f"loaded {min(loaded)}-{max(loaded)}, "
+                     f"programmed {min(programmed)}-{max(programmed)}")]
+
+
+WIDE_RULE = "C-B&G bits on every trained carrier are transmitted"
+
+
+def map_rows(words):
+    """(carrier, bits) QAM rows of a runtime mapper upload, as 0x12298 writes them."""
+    return [(w & 255, w >> 10) for w in words if 2 <= w >> 10 <= 15]
+
+
+def check_wide_upstream(trained, negotiated, programmed=(), rejected=None):
+    """10.8.13 when the peer may load every carrier R-REVERB1 trained.
+
+    `negotiated` is the accepted C-B&G as (carrier, bits), `programmed` the
+    rows the firmware's runtime TX mapper wrote, and `rejected` the reason
+    if the firmware refused C-B&G instead.
+    """
+    clause = "G.992.1 10.8.13, A.2.4.3.1"
+    if rejected is not None:
+        return [_finding(clause, WIDE_RULE, False, f"firmware rejected C-B&G: {rejected}")]
+    loaded = {k: b for k, b in negotiated if b}
+    sent = {k: b for k, b in programmed if b}
+    missing = sorted(k for k, b in loaded.items() if sent.get(k) != b)
+    if missing:
+        carried = sum(b for k, b in loaded.items() if sent.get(k) == b)
+        return [_finding(clause, WIDE_RULE, False,
+                         f"C-B&G loads {', '.join(f'{k} ({loaded[k]} bits)' for k in missing)}; "
+                         f"the firmware accepted it but maps only {min(sent)}-{max(sent)}: "
+                         f"{carried} of {sum(loaded.values())} bits per symbol")]
+    if max(loaded) < max(trained):
+        return [Finding(clause, WIDE_RULE, UNVERIFIED,
+                        f"the peer loaded only {min(loaded)}-{max(loaded)} of {min(trained)}-{max(trained)}")]
+    return [_finding(clause, WIDE_RULE, True, f"carriers {min(loaded)}-{max(loaded)} mapped as negotiated")]
 
 
 # --- Run ---------------------------------------------------------------------
@@ -495,8 +521,30 @@ def audit_pilot(pilot):
     findings += check_rate2(rate2, peer)
     findings += check_bits_gains(reply.wire, peer, _field(value(bits(rate2[:4])), 0, 12))
     findings += check_reverb(pilot.reverb.pru, pilot.reverb.bins)
-    findings += check_upstream_runtime(peer, pilot.supervisor.gains.values, pilot.reverb.bins)
+    findings += check_upstream_runtime(peer, pilot.supervisor.gains.values)
     return findings
+
+
+def probe_wide_upstream(image, trained, **line):
+    """Rerun dispatch with the peer free to load every carrier the firmware trained."""
+    from gdmt_messages import MessageError
+
+    from .training import run
+    from .training_showtime import MapMismatch
+
+    try:
+        result, pilot = run(image, native_dispatch=True, allow_nokia_pilot=True,
+                            mask_upstream=False, **line)
+    except MapMismatch as mismatch:
+        if mismatch.direction != "tx":
+            raise
+        return check_wide_upstream(trained, mismatch.negotiated, mismatch.programmed)
+    except MessageError as error:
+        return check_wide_upstream(trained, (), rejected=str(error))
+    if not result.showtime:
+        return check_wide_upstream(trained, (), rejected=result.remote_reason or result.central_reason)
+    negotiated = [(k, e.bits) for k, e in enumerate(result.up_table[0], 1)]
+    return check_wide_upstream(trained, negotiated, map_rows(pilot.supervisor.maps["tx"]))
 
 
 def audit(image, **line):
@@ -515,6 +563,7 @@ def audit(image, **line):
     empty, _, _ = transaction(image, a.R_ACK1 | a.R_ACK2 | a.STM)
     findings += [f for f in check_ghs(empty) if f.clause == "G.994.1 10.1.1"]
     findings += audit_pilot(pilot)
+    findings += probe_wide_upstream(image, pilot.reverb.bins, **line)
     return findings, result
 
 

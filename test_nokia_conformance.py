@@ -228,14 +228,28 @@ class GdmtReplyTests(unittest.TestCase):
 
     def test_upstream_runtime(self):
         coefficients = [0] * 7 + [1000] * 23 + [0] * 226
-        trained = range(7, 32)
-        findings = c.check_upstream_runtime(self.parsed, coefficients, trained)
-        self.assertEqual(verdicts(findings), {
-            "Every C-B&G carrier with bits gets a transmit coefficient": c.CONFORMS,
-            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper": c.UNVERIFIED})
+        self.assertEqual(deviations(c.check_upstream_runtime(self.parsed, coefficients)), [])
         short = [0] * 7 + [1000] * 20 + [0] * 229
-        self.assertEqual(deviations(c.check_upstream_runtime(self.parsed, short, range(7, 27))),
+        self.assertEqual(deviations(c.check_upstream_runtime(self.parsed, short)),
                          ["Every C-B&G carrier with bits gets a transmit coefficient"])
+
+    def test_wide_upstream(self):
+        trained = range(7, 32)
+        wide = [(k, 14 if k >= 7 else 0) for k in range(1, 32)]
+        narrow = [(k, b) for k, b in wide if b and k <= 29]
+        verdict = lambda *args, **kw: c.check_wide_upstream(trained, *args, **kw)[0]
+        self.assertEqual(verdict(wide, narrow).verdict, c.DEVIATES)
+        self.assertEqual(verdict(wide, narrow).detail,
+                         "C-B&G loads 30 (14 bits), 31 (14 bits); the firmware accepted it but "
+                         "maps only 7-29: 322 of 350 bits per symbol")
+        self.assertEqual(verdict(wide, [(k, b) for k, b in wide if b]).verdict, c.CONFORMS)
+        self.assertEqual(verdict(narrow, narrow).verdict, c.UNVERIFIED)
+        wrong_bits = [(k, 13 if k == 12 else b) for k, b in wide if b]
+        self.assertEqual(verdict(wide, wrong_bits).verdict, c.DEVIATES)
+        rejected = verdict((), rejected="Nokia rejected final training: Invalid")
+        self.assertEqual((rejected.verdict, rejected.detail),
+                         (c.DEVIATES, "firmware rejected C-B&G: Nokia rejected final training: Invalid"))
+        self.assertEqual(c.map_rows([0x3807, 0x0401, 0x340A, 0x8420, 0xFC00]), [(7, 14), (10, 13)])
 
 
 class GhsTests(unittest.TestCase):
@@ -322,7 +336,7 @@ class NokiaConformanceTests(unittest.TestCase):
             "R-MSG1 reserved bits zero": c.DEVIATES,
             "Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]": c.DEVIATES,
             "Pilot g64 = gsync (RMS of loaded gi)": c.DEVIATES,
-            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper": c.UNVERIFIED,
+            c.WIDE_RULE: c.DEVIATES,
         })
         self.assertTrue(all(f.level == "shall" for f in self.findings if f.verdict == c.DEVIATES))
 
@@ -332,8 +346,8 @@ class NokiaConformanceTests(unittest.TestCase):
         self.assertTrue(detail["Bmax = 8(K + R/S) [+ roundup(ncloaded/2) + 4 with trellis]"]
                         .startswith("Bmax 3010; K 361, R 0, ncloaded 217, trellis True give 3001"))
         self.assertTrue(detail["Pilot g64 = gsync (RMS of loaded gi)"].startswith("g64 483, gsync 528.18"))
-        self.assertIn("carriers [30, 31]", detail[
-            "Carriers trained in R-REVERB/R-MEDLEY but outside the runtime mapper"])
+        self.assertEqual(detail[c.WIDE_RULE], "C-B&G loads 30 (14 bits), 31 (14 bits); the firmware "
+                         "accepted it but maps only 7-29: 317 of 345 bits per symbol")
         self.assertIn("provider b'ALCB'", detail["CLR NS block country code"])
 
 

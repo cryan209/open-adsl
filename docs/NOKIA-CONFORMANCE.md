@@ -25,18 +25,20 @@ The run uses `--native-dispatch` on the simulated Annex A line at noise
 0.0002 (7616/928 kbps). It also runs two G.hs transactions without PCM: one
 with the non-standard field enabled and one against an STM-only CL. The
 lab-only pilot tolerance lets the run reach SHOWTIME, so every reply is
-available. The audit then judges the pilot itself, strictly.
+available. The audit then judges the pilot itself, strictly. A second
+dispatch run, `run(..., mask_upstream=False)`, lets the simulated ATU-C load
+every upstream carrier the firmware trained.
 
 ## Results
 
-46 checks: 42 conform, 3 deviate and 1 cannot be judged on the bench.
+46 checks: 42 conform and 4 deviate.
 
 | Clause | Rule | Result |
 | --- | --- | --- |
 | G.992.1 Table 10-9 Note 2 | R-MSG1 reserved bits are zero | **Deviates.** Bits 29 and 33 are set. |
 | G.992.1 10.9.2.8 | Bmax = 8(K + R/S) + roundup(ncloaded/2) + 4 with trellis | **Deviates.** Bmax 3010, but K 361, R 0, 217 tones give 3001. |
 | G.992.1 10.9.14, A.1.2.3.4 | R-B&G pilot g64 = gsync | **Deviates.** g64 is 483 against an RMS of 528.18 (−0.78 dB). |
-| G.992.1 10.8.13 | C-B&G carriers can all be transmitted | **Unverified.** R-REVERB1 trains 7–31; the runtime mapper covers 7–29. |
+| G.992.1 10.8.13, A.2.4.3.1 | C-B&G bits on every trained carrier are transmitted | **Deviates.** The firmware accepts 14 bits on carriers 30 and 31 but maps only 7–29: 317 of 345 bits per symbol. |
 | G.994.1 9–11, Tables 5–13 | CLR and MS structure, reserved points, silent period, MS ⊆ CLR ∩ CL, empty MS | Conforms |
 | G.994.1 9.5 | NS block: Belgium (`0f 00`), provider `ALCB` | Conforms |
 | G.992.1 10.7.4–10.7.7 | R-RATES1 copies C-RATES1 upstream fields; prefix, FS(LS2), both CRCs, m15, Nupmax 14 | Conforms |
@@ -76,12 +78,20 @@ default. The audit passes the pilot only when g64 equals the rounded gsync.
 ### Upstream carriers 30 and 31
 
 The firmware's R-REVERB1 map covers carriers 7–31, as A.2.4.3.1 requires
-from the first carrier up. The bench supplies the first carrier. The TX
-channel getters cover only 7–29, and the mapper programs nothing above
-29. The bench therefore limits its C-B&G to 7–29. An ATU-C that gave bits
-to 30 or 31 could not have them transmitted, but whether the firmware
-then rejects C-B&G or ignores those bits is untested. Any C-B&G carrier
-with bits receives a coefficient in this run.
+from the first carrier up. The bench supplies the first carrier. Its
+full-rate TX channel getters cover only 7–29, so the bench normally limits
+its C-B&G to 7–29. With that limit, every loaded carrier gets a coefficient.
+
+The probe run removes the limit. The simulated ATU-C measures R-MEDLEY on
+carriers 30 and 31 and gives each 14 bits. The firmware's C-MESSAGES2
+receiver (`0x2a3d8`) accepts the message: both CRCs pass, nothing is
+logged and the backup bank is not used. Its TX rows still end at 29. It
+sends R-B&G and prepares both SHOWTIME paths. Its runtime mapper (`0x12298`)
+then writes 23 QAM rows for carriers 7–29 and nothing for 30 or 31. That is
+317 bits per symbol against the 345 the ATU-C will decode. The firmware
+neither transmits the negotiated table nor rejects it, so a real link would
+lose upstream framing. The bench's map check stops the run at C-SEGUE3,
+before any data symbol.
 
 ## What the audit cannot judge
 

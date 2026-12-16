@@ -158,7 +158,8 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         monitor=False, native_timers=False, native_dispatch=False, native_reverb=False,
         native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
-        native_rate_ra=False, native_rate1=False, shared_capabilities=False, **options):
+        native_rate_ra=False, native_rate1=False, shared_capabilities=False, mask_upstream=True,
+        **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
@@ -239,7 +240,11 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
 
         detector.final_messages = NativeFinalMessages(detector.messages)
         if native_dispatch:
-            options["upstream_mask"] = detector.final_messages.upstream_plan()
+            # The firmware's TX channel covers fewer carriers than it trains;
+            # mask_upstream=False lets the peer load the rest (an audit probe).
+            plan = detector.final_messages.upstream_plan()
+            if mask_upstream:
+                options["upstream_mask"] = plan
         options["remote_c_final"] = detector.final_messages.receive
     if native_rbg:
         options["remote_down_reply"] = detector.bigi.wire_reply

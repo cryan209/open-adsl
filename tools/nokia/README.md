@@ -508,9 +508,10 @@ results use the 2230 slot 1 ROM.
 `python -m tools.nokia.conformance "$ROM"` runs native dispatch and
 checks the firmware's G.hs messages, four G.dmt replies, R-REVERB1 map
 and runtime carriers against G.994.1 and G.992.1. It uses its own CRC,
-parser and PRU code. It finds three deviations: two reserved R-MSG1
-bits, the R-MSG-RA Bmax/K relation and the R-B&G pilot gain. Carriers 30
-and 31 are unverified. See
+parser and PRU code. It finds four deviations: two reserved R-MSG1
+bits, the R-MSG-RA Bmax/K relation, the R-B&G pilot gain, and a C-B&G
+with bits on carriers 30 and 31 that the firmware accepts but never maps.
+`run(..., mask_upstream=False)` reproduces the last one. See
 [docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).
 
 ### MEDLEY measurements and firmware-selected rates

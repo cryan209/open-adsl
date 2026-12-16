@@ -9,6 +9,16 @@ from .training_timers import TIMER_TASK, MODEM_TASK
 from .training_tx import immediate
 
 
+class MapMismatch(RuntimeError):
+    """The guest programmed a runtime QAM map that differs from the negotiated table."""
+
+    def __init__(self, direction, programmed, negotiated):
+        super().__init__(f"Nokia {direction} map disagrees with negotiated B&G")
+        self.direction = direction
+        self.programmed = tuple(programmed)    # (carrier, bits) in mapper order
+        self.negotiated = tuple(negotiated)    # (carrier, bits) in tone order
+
+
 # Direction, controller descriptor, modeled aperture, C9 count locations.
 RUNTIME_PORTS = {
     0x178D0: ("rx", 0x22FC, 0x4000, (17, 38)),
@@ -123,8 +133,9 @@ class Supervisor:
         # Exclude pilot/monitor commands and the odd-carrier pair filler.
         rows = [(w & 255, w >> 10) for w in words if 2 <= w >> 10 <= 15]
         bits = {k: entry.bits for k, entry in enumerate(table, 1)}
-        if rows != [(k, bits[k]) for k in tone_order(bits)] or words.count(0x0401) != len(rows) % 2:
-            raise RuntimeError(f"Nokia {direction} map disagrees with negotiated B&G")
+        expected = [(k, bits[k]) for k in tone_order(bits)]
+        if rows != expected or words.count(0x0401) != len(rows) % 2:
+            raise MapMismatch(direction, rows, expected)
         self.maps[direction] = tuple(words)
 
     @property
