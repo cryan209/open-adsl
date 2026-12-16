@@ -69,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 11
+NATIVE_VERSION = 12
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -134,6 +134,8 @@ def native():
                 lib.oa_vdsl_deinterleave.restype = n
                 lib.oa_gdmt_deinterleave.argtypes = [n, p, i, n, n, n, n, p, p, p, p, n, p, p]
                 lib.oa_gdmt_deinterleave.restype = n
+                lib.oa_gdmt_interleave.argtypes = [p, n, n, n, n, p, n, p, p]
+                lib.oa_gdmt_interleave.restype = n
                 _native = _calibrate(lib)
     return _native or None
 

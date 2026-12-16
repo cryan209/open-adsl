@@ -444,7 +444,7 @@ class NativeG992Tests(unittest.TestCase):
 
 @unittest.skipUnless(BUILT, "native kernels not built")
 class NativeGdmtInterleaverTests(unittest.TestCase):
-    def test_streaming_deinterleave_matches_reference(self):
+    def test_streaming_interleavers_match_reference(self):
         from gdmt_data import Deinterleaver, Interleaver
 
         for lengths, depth in (((1,), 1), ((30,), 16), ((187, 184), 64),
@@ -458,10 +458,15 @@ class NativeGdmtInterleaverTests(unittest.TestCase):
                 finally:
                     dmt.use_native(previous)
                 fast = Deinterleaver(lengths, depth)
+                fast_tx = Interleaver(lengths, depth)
                 self.assertIsNotNone(fast._native)
-                wire = b"".join(tx.push(bytes(rng.randrange(256)
-                                             for _ in range(lengths[j % len(lengths)])))
-                                for j in range(depth + 24))
+                self.assertIsNotNone(fast_tx._native)
+                wire = bytearray()
+                for j in range(depth + 24):
+                    word = bytes(rng.randrange(256) for _ in range(lengths[j % len(lengths)]))
+                    block = tx.push(word)
+                    self.assertEqual(fast_tx.push(word), block)
+                    wire.extend(block)
                 offset = 0
                 while offset < len(wire):
                     n = rng.randrange(0, 3 * max(lengths) + 1)

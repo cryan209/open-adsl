@@ -139,3 +139,33 @@ pub unsafe extern "C" fn oa_gdmt_deinterleave(
     pos[1] = next;
     produced
 }
+
+/// Interleave one G.dmt codeword. The caller supplies a persistent zeroed ring
+/// spanning depth+1 rows and an output buffer of width bytes.
+#[no_mangle]
+pub unsafe extern "C" fn oa_gdmt_interleave(
+    word: *const u8, width: usize, depth: usize, inverse: usize,
+    npads: usize, pads: *const u8, current: usize, ring: *mut u8, out: *mut u8,
+) -> usize {
+    let pads = slice::from_raw_parts(pads, npads);
+    let pad = pads[current % npads] as usize;
+    let word = slice::from_raw_parts(word, width - pad);
+    let ring = slice::from_raw_parts_mut(ring, width * (depth + 1));
+    let out = slice::from_raw_parts_mut(out, width);
+    let base = current * width;
+    for (i, &byte) in (pad..width).zip(word) {
+        ring[(base + depth * i) % ring.len()] = byte;
+    }
+    let mut produced = 0;
+    for t in base..base + width {
+        let i = (t % width) * inverse % width;
+        let j = (t as isize - (depth * i) as isize) / width as isize;
+        let slot = t % ring.len();
+        let byte = std::mem::take(&mut ring[slot]);
+        if i >= pads[j.rem_euclid(npads as isize) as usize] as usize {
+            out[produced] = byte;
+            produced += 1;
+        }
+    }
+    produced
+}
