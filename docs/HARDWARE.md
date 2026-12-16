@@ -203,3 +203,26 @@ hardware producer, sink, DMA, real clock mismatch, or paced G.hs/ADSL
 training. The wake guard busy-spins briefly to reduce timer wake delay;
 it is a bench setting, not a device driver. Next test a real bounded
 queue with an independent sample clock before using a live copper pair.
+
+### Bounded duplex queue replay
+
+Use `--duplex` to give the virtual converter its own absolute sample
+clock. The converter releases captured PCM into one bounded queue and
+consumes sequential DSP output from a second bounded queue after the
+configured block delay. Outbound PCM is hashed on both sides and the
+same streaming upstream AAL5 receiver still verifies packets. A full
+input queue drops new input; the worker stops decoding upon a sequence
+gap. Late output is not used to conceal a missed sample block.
+
+```sh
+python3 -m tools.nokia.pace_bench "$rom" --duplex --block-symbols 17 \
+  --buffer-blocks 3 --wake-guard-us 300
+# Expected to exit nonzero: hold the worker for eight sample periods.
+python3 -m tools.nokia.pace_bench "$rom" --duplex --block-symbols 17 \
+  --buffer-blocks 3 --wake-guard-us 300 --stall-block 100 --stall-periods 8
+```
+
+The independent virtual-device and DSP threads still share a process and
+Python's GIL. This test measures observed loss at the queue boundary and
+separately reports DSP thread CPU and wall time; it does not establish
+real hardware, DMA, analog clock recovery, or physical-copper timing.

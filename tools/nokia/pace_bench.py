@@ -104,7 +104,7 @@ class Capture:
             stack.enter_context(patch.object(Endpoint, "receive_data", receive_stream))
             yield
 
-    def replay(self, buffer_blocks=1, wake_guard_us=0, block_symbols=SYMBOLS_PER_BLOCK):
+    def replay(self, buffer_blocks=1, wake_guard_us=0, block_symbols=SYMBOLS_PER_BLOCK, *, duplex=False, stall_block=-1, stall_periods=0):
         if not self.events:
             raise ValueError("no exchange-side SHOWTIME samples captured")
         if any(a[0] > b[0] for a, b in zip(self.events, self.events[1:])):
@@ -129,6 +129,7 @@ class Capture:
 
         def execute(work):
             nonlocal count, expected, rx_finished
+            old_count = count
             for sample, kind, pcm in work:
                 if kind == "tx":
                     endpoint.tx_time = sample
@@ -148,9 +149,24 @@ class Capture:
                         expected = None
                         rx_finished = True
 
-        expired_input, wakeups, completion, misses = pace(
-            blocks, execute, buffer_blocks=buffer_blocks, wake_guard_us=wake_guard_us,
-            block_samples=block_samples)
+            return memoryview(output).cast("B")[old_count * 8:count * 8]
+
+        if duplex:
+            from tools.nokia.duplex import run_duplex
+
+            stats, wakeups, completion, misses = run_duplex(
+                blocks, execute, buffer_blocks=buffer_blocks, wake_guard_us=wake_guard_us,
+                block_samples=block_samples, stall_block=stall_block, stall_periods=stall_periods)
+            print(f"Duplex rings: {dict(stats)}", flush=True)
+            expired_input = stats["rx_overflow"]
+            input_metric = "dropped input blocks"
+            wire_exact = stats["wire_exact"]
+        else:
+            expired_input, wakeups, completion, misses = pace(
+                blocks, execute, buffer_blocks=buffer_blocks, wake_guard_us=wake_guard_us,
+                block_samples=block_samples)
+            wire_exact = True
+            input_metric = "expired input blocks"
         late = len(misses)
 
         def p95_ms(values):
@@ -158,7 +174,7 @@ class Capture:
 
         print(f"{len(blocks)} paced blocks at {block_ms:.3f} ms, "
               f"{buffer_blocks * block_ms:.3f} ms deadline: "
-              f"{late} late, {expired_input} expired input blocks, "
+              f"{late} late, {expired_input} {input_metric}, "
               f"wake p95={p95_ms(wakeups):.3f} ms; "
               f"completion p95={p95_ms(completion):.3f} ms, "
               f"max={max(completion)/1e6:.3f} ms", flush=True)
@@ -167,7 +183,7 @@ class Capture:
         exact = (count == len(self.output)
                  and memoryview(output).cast("B") == memoryview(self.output).cast("B"))
         print(f"Downstream PCM: {count} samples, exact={exact}", flush=True)
-        return exact and rx_finished and not (late or expired_input), getattr(endpoint, "data", None)
+        return wire_exact and exact and rx_finished and not (late or expired_input), getattr(endpoint, "data", None)
 
 
 def packet_ok(counts, expected):
@@ -189,7 +205,12 @@ def main():
                    help="virtual buffer allowance per direction in blocks")
     p.add_argument("--wake-guard-us", type=int, default=0,
                    help="spin for this final interval instead of sleeping")
+    p.add_argument("--duplex", action="store_true")
+    p.add_argument("--stall-block", type=int, default=-1)
+    p.add_argument("--stall-periods", type=int, default=0)
     args = p.parse_args()
+    if args.stall_periods and not args.duplex:
+        p.error("stall injection requires --duplex")
     if min(args.superframes, args.down_bytes, args.up_bytes) < 1:
         p.error("packet sizes and superframes must be positive")
     if not 1 <= args.buffer_blocks <= 8 or not 0 <= args.wake_guard_us <= 4000:
@@ -211,7 +232,9 @@ def main():
         raise SystemExit("capture failed payload or link checks")
     print(f"Capture passed {args.down_bytes}/{args.up_bytes} bytes at "
           f"{result.rates['down_kbps']}/{result.rates['up_kbps']} kbps", flush=True)
-    ok, upstream = capture.replay(args.buffer_blocks, args.wake_guard_us, args.block_symbols)
+    ok, upstream = capture.replay(args.buffer_blocks, args.wake_guard_us, args.block_symbols,
+                                  duplex=args.duplex, stall_block=args.stall_block,
+                                  stall_periods=args.stall_periods)
     exact = packet_ok(upstream, up)
     print(f"Upstream AAL5: {args.up_bytes} bytes expected, exact={exact}", flush=True)
     return 0 if ok and exact else 1
