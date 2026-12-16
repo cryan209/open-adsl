@@ -271,3 +271,20 @@ zero. None of these alone establishes framing. The transmit tap sees zeros
 after the fixed-tone run enters state 7; it measures one native copy, not
 every possible hardware output. The correct modem input representation
 and receive timing during this phase are not verified.
+
+### Post-silence signal classification
+
+The extended run from a snapshot taken at the native state-7 entry (after
+139 uninterrupted receive frames) advances into state 8 after another
+1,490 frames and into state 9 after another ten. Keeping C-TONES on or
+dropping input to zero at that snapshot gives the same schedule. This
+proves that the later transitions can be timer-driven and must not be
+reported as a decoded peer message.
+
+The output classifier uses the bench G.hs receiver on the separate native
+sample copy, not internal state numbers. It reports what it sees in
+`upstream_events`. The experimental `--handshake duplex` and
+`--handshake half-duplex` options change the bench output in response to
+classified signals and log those changes in `downstream_events`; neither
+option assumes that state 9 means the transaction layer has started.
+A missing transmit copy is treated as unknown, not as silence.
