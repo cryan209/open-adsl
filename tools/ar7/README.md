@@ -288,3 +288,15 @@ sample copy, not internal state numbers. It reports what it sees in
 classified signals and log those changes in `downstream_events`; neither
 option assumes that state 9 means the transaction layer has started.
 A missing transmit copy is treated as unknown, not as silence.
+
+For a through-boot diagnostic, run one peer mode at a time:
+
+```sh
+python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
+    --frames 2400 --cases c-tones --respond-to-tx --handshake duplex
+```
+
+Group detection and flag detection are separate from
+`upstream_segments`: that field only contains segments that passed the
+existing G.hs alignment and FCS checks. An empty list rules out a verified
+transaction even if a tone or flag was identified.
