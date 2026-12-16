@@ -96,17 +96,40 @@ consumer index from 0 to 1 and sets its internal state word at
 TC sync). With no host command there is no overlay-start message or
 activation DMA.
 
-At guest PC `0x18948`, the three DMA writes specify source
-`0x14fe8000`, DSP destination `0x0001b000`, and control
-`0x80205000`. The source equals overlay page 1 in the original TIDSL
-table, whose 18,464 bytes independently decode as C62x at that
-destination. The control word's low part is `0x5000`, not the archive
-size `0x4820`; do not assume transfer geometry or padding. The trace
-does not perform the DMA, post a completion, supply receive samples, or
-finish the INT4 handler (next unmodeled instruction is NRP access at
-`0x10848` within the packet at `0x10840`). There is **no verified DSL
-training or Showtime**. Next: reconstruct the DMA window and completion
-from the native firmware and host setup before testing line startup.
+At guest PC `0x18948`, the DMA registers specify source `0x14fe8000`,
+destination `0x0001b000`, and command `0x80205000`. The descriptor tracked
+through `0x80010430 + 4*page` contains the same addresses and a word count
+of 0x1400. The native DMA helper shifts that count by two, giving a
+20,480-byte transfer window that ends at the next overlay's source.
+The archive provides only the first 18,464 bytes of this window. On the
+host side, the matched driver allocates and copies the section length
+before word swapping; it does not establish the contents of the
+remaining 2,016 bytes.
+
+### Staged DMA completion
+
+```sh
+python3 -m tools.ar7.overlay ar0700xx.bin
+```
+
+The probe maps only the original page bytes in DSP byte order at
+`0x1b000`. Any read or fetch in the remainder of the DMA window fails
+rather than reading invented zeros or the following overlay. It then
+parks a copy of the guest state at the foreground check `0xbff0` and
+presents synthetic INT6. The original guest vector enters `0x19b28`,
+changes the software completion flag at `0x80010424` from 1 to 2, and
+returns. The foreground checks the flag and posts `0d 01 00 00`
+(OVERLAY_END, page 1); the no-interrupt control posts nothing. The
+staged probe stops at `0xc04c`, before the next routine.
+
+This verifies the guest handshake, not the hardware routing of DMA
+completion or an uninterrupted return from INT4. The uninterrupted
+probe now accepts NRP and register-indexed postincrement, reaching
+`0x108e0` in the first FFT before it needs an unknown B12. The overlay
+probe does not execute page 1 as part of continuous boot. No line
+training, modem readiness, or Showtime is claimed. On the generic NZ V3
+build, the strict reset prefix reaches `0x238` before its separate
+early ISA blocker; the staged overlay result is for AU V1 only.
 
 CPU interrupt-entry and return semantics were checked against the
 [TI C62x CPU guide](https://www.ti.com/lit/ug/spru731a/spru731a.pdf).
