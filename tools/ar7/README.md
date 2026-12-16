@@ -497,3 +497,26 @@ correct coding, peer payload decode, ATM transfer, or link-up notification.
 `tools/ar7/data_dma.py` identifies both buffers from the guest's observed
 register writes and rejects incomplete or stale descriptors. Its ordinary
 unit tests use captured register values only and do not need the firmware.
+
+### Peer-decoded ATM and downstream buffer comparison
+
+With an additional explicit zero diagnostic reply at `0x02090048`, the
+checkpoint replay completed three peer Showtime superframes. The software
+DSLAM received 121 consecutive numbered user cells upstream (5,808 exact
+payload bytes), two idle cells, no header errors or uncorrectable RS
+codewords, and one failure in two DSL framing CRC checks. The hardware
+meaning of the new status reply has not been established.
+
+A separate per-symbol capture compared the modem's downstream DMA output
+with the software DSLAM's emitted ATM byte stream, not with a synthetic
+receiver. After the deinterleaver filled, seven distinct consecutive
+238-byte source blocks (indices 32–38) matched byte for byte. The modem
+also exposed source block 36 twice, on frames 37709 and 37710, and the
+next error burst started at the end of block 39. Its first bad position
+moved from byte 231 to 223 to 215 and kept moving eight bytes earlier per
+block. This is consistent with a bad input propagating through the
+deinterleaver, not a persistent rate or byte offset error. A separate
+numbered ATM check recovered exact cells downstream but also found
+damaged cells and header errors. Neither direction is a clean link
+qualification. The repeated DMA entry near the first sync symbol and the
+first erroneous deinterleaver input need to be traced separately.

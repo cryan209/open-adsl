@@ -1,6 +1,6 @@
 import unittest
 
-from tools.ar7.data_dma import ARM, Buffer, RX_ARM, RX_POINTER, TX_ARM, TX_POINTER, armed_buffers
+from tools.ar7.data_dma import ARM, Buffer, RX_ARM, RX_POINTER, TX_ARM, TX_POINTER, armed_buffers, compare_payload
 
 
 def writes():
@@ -30,3 +30,14 @@ class DataDmaTraceTests(unittest.TestCase):
         for bad in (events, writes() + writes()[-1:]):
             with self.assertRaises(ValueError):
                 armed_buffers(bad)
+
+
+    def test_compare_reports_payload_bursts_and_length_errors(self):
+        expected = bytes(range(238))
+        for first in (231, 223, 215):
+            damaged = expected[:first] + bytes(238-first)
+            self.assertEqual(compare_payload(expected, damaged).mismatches,
+                             tuple(range(first, 238)))
+        self.assertEqual(compare_payload(expected, expected[:-1]).mismatches, (237,))
+        self.assertEqual(compare_payload(expected, expected+b"\0").mismatches, (238,))
+        self.assertFalse(compare_payload(expected, expected).mismatches)

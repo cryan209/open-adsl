@@ -47,3 +47,20 @@ def armed_buffers(frame_writes):
     if len(out) != len(order):
         raise ValueError("missing upstream or downstream data DMA arm")
     return out[0], out[1]
+
+
+@dataclass(frozen=True)
+class DataComparison:
+    expected_octets: int
+    observed_octets: int
+    mismatches: tuple
+
+
+def compare_payload(expected, observed):
+    """Compare a data descriptor without concealing missing/extra bytes."""
+    return DataComparison(
+        len(expected),
+        len(observed),
+        tuple(i for i in range(max(len(expected), len(observed)))
+              if expected[i:i + 1] != observed[i:i + 1]),
+    )
