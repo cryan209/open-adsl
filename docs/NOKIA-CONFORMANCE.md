@@ -35,7 +35,7 @@ every upstream carrier the firmware trained.
 
 | Clause | Rule | Result |
 | --- | --- | --- |
-| G.992.1 10.9.2.8 | Bmax = 8(K + R/S) + roundup(ncloaded/2) + 4 with trellis | **Deviates.** Bmax 3010, but K 361, R 0, 217 tones give 3001. |
+| G.992.1 10.9.2.8 | Bmax = 8(K + R/S) + roundup(ncloaded/2) + 4 with trellis | **Deviates.** Bmax 3010, but K 361, R 0, 217 tones give 3001: K leaves out the sync byte (8 bits), and Bmax is the raw Σbi (1 bit). |
 | G.992.1 10.9.14, A.1.2.3.4 | R-B&G pilot g64 = gsync | **Deviates.** g64 is 483 against an RMS of 528.18 (−0.78 dB). |
 | G.992.1 10.8.13, A.2.4.3.1 | C-B&G bits on every trained carrier are transmitted | **Deviates.** The firmware accepts 14 bits on carriers 30 and 31 but maps only 7–29: 317 of 345 bits per symbol. |
 | G.994.1 9–11, Tables 5–13 | CLR and MS structure, reserved points, silent period, MS ⊆ CLR ∩ CL, empty MS | Conforms |
@@ -78,28 +78,80 @@ the trellis offer the earlier runs made. Trellis in G.992.1 is agreed in
 C-MSG1/R-MSG1, not in G.hs, so this is a profile choice, not a negotiated
 value. Link rates and every other pinned training value are unchanged.
 
-`Msg1OperationModeTests` in `test_nokia_conformance.py` pins the mode
+`MessageFieldTests` in `test_nokia_conformance.py` pins the mode
 word, the operation mode and the T1.413 constant. No T1.413 text is in
-`specs/`, so what that standard assigns to m28–m35 is not checked here.
-
-### Bmax and K in R-MSG-RA
+`sp### Bmax and K in R-MSG-RA
 
 10.9.2.8 gives an equality, Bmax = 8 × (K + R/S) + roundup(ncloaded/2) + 4 = Σbi,
-when both ends support trellis. The firmware reports Bmax as the measured
-bit total (3010). Its K of 361 is not the value that satisfies the equation.
-With 217 loaded tones, the trellis overhead is 113 bits, so Bmax − 113 would
-have to be a multiple of eight. It is not. The bench ATU-C builds C-RATES-RA
-from Bmax and ignores K, so the link is unaffected. K implies 3001 bits,
+when both ends support trellis. The firmware sends Bmax 3010 and K 361
+with R 0 and 217 loaded tones. The trellis overhead is 113 bits, so K
+implies 2888 + 113 = 3001 bits: 9 fewer than Bmax. The bench ATU-C builds
+C-RATES-RA from Bmax and ignores K, so the link is unaffected.
+
+The R-MSG-RA builder (`0x2e1f4`) takes Bmax from the receive channel's
+measured bit total (`channel + 0x52`, capped by `0x2f298`). It takes K
+from `0x2e48c`, which computes:
+
+    K = floor((Bmax − trellis) / 8) − overhead
+
+`0xc940` subtracts the trellis overhead, ⌈ncloaded/2⌉ + 4, when
+capability 21 (trellis) is on. `0xc9a4` adds up the overhead bytes of
+both buffers for the framing structure at `caps + 0x21c`. Per `0x15470`,
+that is 1 fast and 3 interleaved bytes for framing 0 and 1, 1 and 1 for
+framing 2, and 0 and 1 for framing 3, which this link uses. Here that
+gives floor(2897 / 8) − 1 = 361.
+
+The 9 bits come from two separate departures:
+
+- **8 bits: K leaves out the overhead byte.** Table 10-15 defines K as
+  "KI or KF, as defined in 7.4.1.2". In 7.4.1.2, K counts the fast or
+  sync byte (and AEX/LEX with full overhead). In framing 3 (7.4.3.2),
+  the interleaved buffer keeps the 7.4.1.2.2 structure, sync byte
+  included. The firmware subtracts exactly those bytes, so it reports the
+  payload bytes, not K. Even with Bmax 3009, which fits the equality
+  exactly at K = 362, `0x2e48c` returns 361.
+- **1 bit: Bmax is the raw Σbi.** (3010 − 113) mod 8 = 1, so no integer K
+  fits 3010. The firmware doesn't round Bmax down to an achievable total.
+
+`test_r_msg_ra_k_omits_overhead_bytes` in `test_nokia_conformance.py`
+runs `0x2e48c` and `0x15470` directly and pins both.
+
+, so the link is unaffected. K implies 3001 bits,
 9 fewer than Bmax.
 
 ### Pilot gain
 
 This deviation is the one in
 [NOKIA-M-SERIES.md](NOKIA-M-SERIES.md#power-redistribution-the-complete-loader),
-seen here from the transmitted reply. In this run the idle-tone routine
-gives the pilot 483 (0.94). The loaded gains have an RMS of 528.18, the gsync
+seen here from the transmitted reply. The firmware sends g64 = 483
+(0.94, −0.5 dB). The loaded gains have an RMS of 528.18, the gsync
 defined by A.1.2.3.4. `Central.check_down_table` rejects the reply by
 default. The audit passes the pilot only when g64 equals the rounded gsync.
+
+The firmware treats the pilot as an idle carrier and never computes
+gsync. The idle-tone routine `0x9abc` runs inside the bit loader (it is
+called from `0xa4e5`, `0xa525` and `0xa551`). For every tone record with
+b = 0 and an active flag (byte 0 = 1), it stores one idle gain at
+`0x9b4a` and adds the power change to a running total. On this link the
+only such record is index 26 of the list starting at bin 38: the pilot,
+bin 64.
+
+The idle gain is `0x90cc(channel, base − step, base)`, with gains in
+1/16 dB:
+
+- base `[channel + 0x64]` = 0, step `[channel + 0x68]` = 16 (1 dB), grid
+  offset `[channel + 0x6a]` = 8.
+- `0x90cc` rounds offset + x up to a multiple of the step, subtracts the
+  offset, and clamps the result to about base ± 2.5 dB. The allowed gains
+  are 16k − 8: ±0.5, ±1.5 and ±2.5 dB, never 0 dB.
+- The target, base − step = −16 (−1 dB), rounds up to −8 (−0.5 dB).
+  In Q3.9 that is round(512 × 10^(−0.5/20)) = 483.
+
+So the pilot sits half a dB below unity whatever the loaded gains are.
+7.11.1.2 and A.1.2.3.4 require g64 = gsync, here 528.18 (+0.27 dB), so the
+gap on this link is −0.78 dB. `test_idle_gain_sets_the_pilot` in
+`test_nokia_conformance.py` calls `0x90cc` directly and pins the grid
+and the −8.
 
 ### Upstream carriers 30 and 31
 

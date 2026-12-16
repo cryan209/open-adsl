@@ -509,7 +509,8 @@ results use the 2230 slot 1 ROM.
 checks the firmware's G.hs messages, four G.dmt replies, R-REVERB1 map
 and runtime carriers against G.994.1 and G.992.1. It uses its own CRC,
 parser and PRU code. It finds three deviations: the R-MSG-RA Bmax/K
-relation, the R-B&G pilot gain, and a C-B&G
+relation (K leaves out the sync byte and Bmax isn't rounded), the R-B&G pilot gain (an idle-tone gain of −0.5 dB, never
+gsync), and a C-B&G
 with bits on carriers 30 and 31 that the firmware accepts but never maps.
 `run(..., mask_upstream=False)` reproduces the last one. See
 [docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).

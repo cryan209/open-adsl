@@ -314,8 +314,8 @@ class GhsTests(unittest.TestCase):
 
 
 @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
-class Msg1OperationModeTests(unittest.TestCase):
-    """The R-MSG1 builder (0x2ddb4) picks its layout with isITU (0xc454)."""
+class MessageFieldTests(unittest.TestCase):
+    """Direct calls into R-MSG1 and R-MSG-RA field code of the 2230 firmware."""
 
     def test_bench_selects_itu_gdmt(self):
         from struct import pack, unpack
@@ -336,6 +336,44 @@ class Msg1OperationModeTests(unittest.TestCase):
         self.assertEqual(n._call(0xC454, manager), 0)
         constant = n._call(0xC5E8, manager)
         self.assertEqual([28 + i for i in range(8) if constant >> i & 1], [29, 33])
+
+    def test_idle_gain_sets_the_pilot(self):
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        n = NativeHandshake(late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()))
+        channel = n._alloc(0x100)
+        # Fields the idle-tone routine 0x9abc saw on the dispatch link:
+        # base 0, step 16 (1 dB), grid offset 8; gains in 1/16 dB.
+        n.cpu.mem_write(channel + 0x64, pack("<hhhh", 0, 0, 16, 8))
+
+        def idle(x, base=0):
+            gain = n._call(0x90CC, channel, x & 0xFFFF, base)
+            return gain - (1 << 32) if gain >> 31 else gain
+
+        self.assertEqual(idle(-16), -8)          # pilot target base - step, rounded up
+        self.assertEqual(sorted({idle(x) for x in range(-64, 65)}), [-40, -24, -8, 8, 24, 40])
+        self.assertEqual(round(512 * 10 ** (-8 / 16 / 20)), 483)
+
+    def test_r_msg_ra_k_omits_overhead_bytes(self):
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        n = messages.native
+        self.assertEqual(n._r32(messages.caps + 0x21C), 3)     # framing structure 3
+        # 0x15470(interleaved, _, framing): overhead bytes per buffer, the
+        # bytes 7.4.1.2 counts inside KF and KI.
+        self.assertEqual([(n._call(0x15470, 0, 0, f), n._call(0x15470, 1, 0, f)) for f in range(4)],
+                         [(1, 3), (1, 3), (1, 1), (0, 1)])
+        channel = n._alloc(0x100)
+        n._w32(channel + 4, n._r32(messages.message + 4))
+        for bmax, k in ((3010, 361), (3009, 361)):
+            n.cpu.mem_write(channel + 0x66, pack("<Hh", 217, bmax))
+            # K = floor((Bmax - 113) / 8) - 1. 10.9.2.8 needs K = 362 at Bmax 3009.
+            self.assertEqual(n._call(0x2E48C, channel), k)
 
 
 @unittest.skipUnless(ROM_DIR and find_spec("unicorn"), "requires archived fixtures and Unicorn")
