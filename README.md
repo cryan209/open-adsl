@@ -10,7 +10,7 @@ training and check the recovered data without line hardware.
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
 | **ADSL2+ and VDSL2** | Simulated links run channel discovery, training, channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 also bit swaps in showtime. Neither Python initialization bench runs G.hs. |
-| **Firmware research** | Separate from the simulated modems. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies the host upload byte for byte; it does not demonstrate DSP execution or DSL sync. See also the [firmware references](docs/FIRMWARE.md) and [verified downloads for older modems](docs/EARLY-ADSL-FIRMWARE.md#get-the-exact-firmware-inputs). |
+| **Firmware research** | Original vendor firmware runs in emulators against the bench. Two [Metanoia VDSL2](docs/PLANET-METANOIA.md) DSP endpoints reach SHOWTIME, carry PTM and bit swap with each other. The [Nokia M1122](tools/nokia/README.md) ARM firmware negotiates G.hs and trains against the G.dmt bench. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies a host upload byte for byte. None of this is a hardware test. See the [firmware references](docs/FIRMWARE.md) and [verified downloads for older modems](docs/EARLY-ADSL-FIRMWARE.md#get-the-exact-firmware-inputs). |
 
 **Live interoperability has not been verified.** The bench has not been
 shown to sync with a commercial modem or DSLAM over copper. The

@@ -50,8 +50,10 @@ This standalone test uses arbitrary frame payloads.
 Run `python3 bitloading.py` for an example SNR-to-bits allocation. The codec
 uses G.992.1 (07/99) §§10.8.13 and 10.9.14: 31 upstream values in C-B&G,
 255 downstream values in R-B&G, each with four bit-count bits and twelve
-Q3.9 gain bits. The allocator consumes supplied SNR; it does not yet measure
-MEDLEY, control the power budget, serialize CRC5 or train a G.dmt link.
+Q3.9 gain bits. Run on its own, the allocator consumes a supplied SNR and an
+optional tone budget. During training, `gdmt_init.py` measures SNR from MEDLEY
+(`MedleyMeter`) and sends the resulting tables with C-CRC5 and R-CRC5. See
+[Channel analysis and exchange](#channel-analysis-and-exchange).
 
 ## G.dmt transceiver training
 
