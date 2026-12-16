@@ -428,6 +428,28 @@ clock and DMA completion as for Award. Neither build received a real
 line signal or performed G.hs; the shared result is a repeatable wait
 for activation, not validated electrical calibration or Showtime.
 
+#### What the DrayTek host sends
+
+Offline ARM execution of the Vigor2750 host binaries distinguishes boot
+from connect. The original `vdslcli` helper at `0x2666c` sends
+`ioctl(0x7602, [0, role])` for zero-based chip 0; the native kernel
+dispatch selects `init_chip`, which resets and uploads the selected
+firmware slot. The connect helper at `0x26aac` sends
+`ioctl(0x7605, [0])`. The driver's native ioctl path selects
+`connect_port`, reads logical modem register `2.1.8` until it is idle,
+then requests a write of `3` to `2.1.7`. As a control, disconnect
+(`0x7606`) requests `4` instead. An injected read error returns unchanged
+and prevents the write.
+
+The idle reply in this replay is synthetic. The write is verified at
+the driver's logical-register boundary, not at the DSP: the full
+driver returned its missing-binary-driver-data status (111) rather than
+emitting a bus frame. The same package contains the `ATEM` driver
+table at `0xd6e0`, but runtime MIB base addresses are fetched from the
+DSP and are not yet reproduced. So the host's connect command is
+identified; whether injecting its actual bus transaction opens the
+cold DSP start gate is not yet proved. No flag or DSP PC was forced.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
