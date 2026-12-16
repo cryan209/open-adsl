@@ -610,3 +610,17 @@ CRC 0xc0, software 0x66), not the second (both 0xfc). The first decoded
 upstream block preceded the initial regular TX injection; subsequent
 numbered ATM payload passed. This locates the discrepancy to startup
 but does not yet show how to reproduce the hardware CRC initialization.
+
+The first upstream CRC also has a reproducible cause. At the first TX
+data frame the native scrambler loads 0x00400000 at PC 0x1c1fc from
+0x80003484, the bit-reversed 23-bit history represented as 1 by the
+software decoder. Native input payload is zero; with initial history
+zero, the peer falsely decodes 0x42 into its second payload byte. That
+single bit-history difference accounts for the entire CRC mismatch.
+
+Starting the software peer with the traced history
+(Profile(ar7_up_descrambler_state=1)) makes the same unmodified native
+waveform pass both upstream framing CRC checks (0xc0 and 0xfc), keeping
+all 121 numbered ATM cells exact, with no skipped checks. The default
+history stays zero. A firmware-free test reproduces the first-block
+0x42 and first CRC failure with the wrong history.

@@ -15,6 +15,30 @@ def writes():
             (0x3b4c, TX_ARM, 35), (0x3b64, TX_ARM, ARM | 35)]
 
 
+class UpstreamScramblerStartTests(unittest.TestCase):
+    def test_native_seed_recovers_first_block_without_skipping_crc(self):
+        config = gdmt_data.framing(3, (0,), (35,), 1, 0, 8, 8)
+        framer = gdmt_data.Framer(config)
+        # Native C62x packs history MSB-first as 0x00400000; the
+        # receiver's last transmitted bit lives at bit 0 instead.
+        framer.buffers["interleaved"].scrambler.state = 1
+        lines = [framer.push(interleaved=bytes(35)) for _ in range(150)]
+
+        def replay(seed):
+            receiver = gdmt_data.Deframer(config, descrambler_state=seed)
+            frames = [report for line in lines for report in receiver.push(line)]
+            return frames, receiver.count("crc_errors")
+
+        wrong, wrong_crc = replay(0)
+        right, right_crc = replay(1)
+        self.assertEqual(wrong[0].bearer[:2], b"\x00\x42")
+        self.assertEqual(right[0].bearer, bytes(35))
+        self.assertEqual((wrong_crc, right_crc), (1, 0))
+        self.assertTrue(wrong[68].crc_error)
+        self.assertFalse(right[68].crc_error)
+        self.assertEqual(wrong[1].bearer, right[1].bearer)
+
+
 class DownstreamPcmHeadroomTests(unittest.TestCase):
     def test_headroom_widens_showtime_only_and_keeps_fft_scaling(self):
         peer = TrainingPeer.__new__(TrainingPeer)
