@@ -174,8 +174,7 @@ same pointer comparison inputs; they add no incoming samples or host
 commands. A quiet run completed 99 frame returns after `OVERLAY_END`.
 The guest stayed in state 1; its two dispatched handlers are resident
 at `0x134a0` and `0x19b50`. The state-2 descriptor instead dispatches to
-`0x1c340` and `0x1c4e0`, both within the backed overlay. This is a static
-target identification, not a state transition or evidence of execution.
+`0x1c340` and `0x1c4e0`, both within the backed overlay. Those page addresses are not executed by the short quiet run.
 
 With the guest frame counter at 100, the next frame stalls in its
 hardware poll around `0xe224`: the original code requires bit 1 in both
@@ -190,5 +189,26 @@ only once the guest is already blocked in that poll. It also supplies the
 last value the guest actually wrote to `0x02030010` for the subsequent
 read-modify-write. The firmware then writes `0x0f3f` followed by
 `0x0fff` to its ADSL subsystem reset register and returns to
-`0xf9b8`, with no new mailbox reply. This is the timeout/reset path,
-not an event that opens the overlay's state-2 code.
+`0xf9b8`, with no new mailbox reply. The reset does not immediately change the guest state.
+
+### Native page execution and sample loads
+
+```sh
+python3 -m tools.ar7.overlay ar0700xx.bin --continuous --quiet-frames 100 \
+    --timeout-ready-probe --post-reset-frames 925 --afe-config-readback --sample-probe
+```
+
+Continue frame interrupts after the first AFE reset. The original state-1
+descriptor sets a 1,000-frame limit. The uninterrupted replay crosses it
+without modifying the counter, state or PC. It executes the original page-1
+entry at `0x1c340` (bytes `f654bc01`) after 899 more frame returns.
+The first overlay frame returns in state 3. Without additional readback,
+the next frame stops at `0xaf74` reading AFE control `0x02010478`.
+
+The opt-in readback serves the last native values written to that control
+and its partner `0x02010878` (both 1); this is a model, not a measurement.
+The guest reaches state 4. Its overlay code reads signed 16-bit samples
+from alternating buffers at `0x8000ce54` and `0x8000d294`. The sample
+probe checks zero and both polarities; injecting the other channel does
+not change those loads. This proves the modeled sample path reaches
+native instructions, not the physical port, codec clock, or G.hs.

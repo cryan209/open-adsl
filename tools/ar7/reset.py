@@ -275,6 +275,13 @@ class CPU:
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
             update = ((lhs - rhs) << 1) | 1 if lhs >= rhs else lhs << 1
             name = "SUBC"
+        elif w & 0xffc == 0x278:  # SADD signed 32-bit, no unmodeled SAT side effects
+            lhs = signed(self.read(side, src1), 32)
+            rhs = signed(self.read(side ^ ((w >> 12) & 1), src2), 32)
+            update = lhs + rhs
+            if not -0x80000000 <= update <= 0x7fffffff:
+                raise ValueError("SADD saturation status is not modeled")
+            name = "SADD"
         elif w & 0xffc == 0x358:
             update = abs(signed(self.read(side ^ ((w >> 12) & 1), src2), 32))
             if update > 0x7fffffff:
@@ -343,12 +350,13 @@ class CPU:
             lhs = signed(src1, 5)
             update = self.read(side ^ ((w >> 12) & 1), src2) + lhs
             name = "ADD"
-        elif w & 0xffc in (0x100, 0x500, 0x580, 0x900, 0xA80, 0xD80, 0xE80):
+        elif w & 0xffc in (0x100, 0x500, 0x580, 0x900, 0xA80, 0xD80, 0xE80, 0xF00):
             op = w & 0xffc
-            x = self.data_operand(side, src1)
+            x = signed(src1, 5) if op == 0xF00 else self.data_operand(side, src1)
             y = self.data_operand(side ^ ((w >> 12) & 1), src2)
             name = {0x100: "SMPYH", 0x500: "SMPYHL", 0x580: "MPYHSLU",
-                    0x900: "SMPYLH", 0xA80: "MPYLUHS", 0xD80: "MPYSU", 0xE80: "MPYUS"}[op]
+                    0x900: "SMPYLH", 0xA80: "MPYLUHS", 0xD80: "MPYSU", 0xE80: "MPYUS",
+                    0xF00: "MPYSU"}[op]
             if x is None or y is None:
                 product = None
             else:
@@ -356,8 +364,8 @@ class CPU:
                 upper_y = op in (0x100, 0x900, 0xA80)
                 x = (x >> (16 if upper_x else 0)) & 0xffff
                 y = (y >> (16 if upper_y else 0)) & 0xffff
-                x = signed(x, 16) if upper_x or op in (0x900, 0xD80) else x
-                y = y if op in (0x580, 0xD80) else signed(y, 16)
+                x = signed(x, 16) if upper_x or op in (0x900, 0xD80, 0xF00) else x
+                y = y if op in (0x580, 0xD80, 0xF00) else signed(y, 16)
                 product = x * y * (2 if op in (0x100, 0x500, 0x900) else 1)
                 if product == 0x80000000:
                     # CLR/SAT visibility needs its own delayed CSR model.
@@ -390,6 +398,10 @@ class CPU:
                 product = (self.read(side, src1) & 0xffff) * rhs
                 name = "MPYU"
             self.loads.append((self.cycles + 2, side, dst, product & MASK))
+        elif w & 0x3effc == 0xc78:  # NORM of a 32-bit signed operand
+            value = self.read(side ^ ((w >> 12) & 1), src2)
+            update = 31 - (value ^ (MASK if value >> 31 else 0)).bit_length()
+            name = "NORM"
         elif w & 0xffc == 0xd58:
             if src1 not in (0, 1):
                 raise ValueError("LMBD immediate must be 0 or 1")
