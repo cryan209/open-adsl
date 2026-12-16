@@ -1450,6 +1450,7 @@ class Remote(Endpoint):
         self.down_allocate = None
         self.down_reply = None
         self.rate2_reply = None
+        self.rate_ra_reply = None
         self.start = self.c_reverb_seen = self.eq = None
         self.downstream_psd = None
         self.c_rates1 = self.c_msg1 = None
@@ -1512,27 +1513,31 @@ class Remote(Endpoint):
         margin = self.c_msg1["margin"]
         _, loaded, data = self.loading(margin)
         data = 8 * (max(0, data) // 8)
-        bmax = data + (bitloading.trellis_overhead(loaded) if self.coded else 0)
-        rsi = self.c_rates1[0].down.rsi
         choice = (self.best_down(self.c_rates1, data) if self.rate_selector is None
                   else self.rate_selector("first", data))
-        selected = 0
-        if choice:
-            selected = round(bitloading.margin_for(
-                self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down", self.mode),
-                max_bits=self.c_msg1["max_bits"], **self.code))
-        k = max(0, data // 8 - rsi)
         attenuation = ((19.9 if self.isdn else DOWN_MAX_POWER) - 2 * self.c_msg1["n_pcb"]
                        - self.rx_dbm(self.power_down, DOWN_PSD, DOWN_TONE_POWER))
         self.rates.update(down_attenuation=attenuation)
-        msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
-                                 attenuation=half_db(attenuation, 7), margin=min(31, selected),
-                                 coding_gain=half_db(bitloading.TRELLIS_GAIN_DB
-                                                     if self.coded else 0, 4),
-                                 bmax=min(4095, bmax))
-        pattern = select_pattern(choice) if choice else NO_SELECTION
-        bits = (flipped(with_crc(msg_ra), "R-MSG-RA", p.faults)
-                + flipped(with_crc(bits_of(pattern, 8)), "R-RATES-RA", p.faults))
+        if self.rate_ra_reply is None:
+            selected = 0
+            if choice:
+                selected = round(bitloading.margin_for(
+                    self.snr_without_pilot(), self.c_rates1[choice - 1].bits("down", self.mode),
+                    max_bits=self.c_msg1["max_bits"], **self.code))
+            bmax = data + (bitloading.trellis_overhead(loaded) if self.coded else 0)
+            rsi = self.c_rates1[0].down.rsi
+            k = max(0, data // 8 - rsi)
+            msg_ra = R_MSG_RA.encode(r=rsi, k=min(511, k), loaded=min(255, loaded),
+                                     attenuation=half_db(attenuation, 7), margin=min(31, selected),
+                                     coding_gain=half_db(bitloading.TRELLIS_GAIN_DB
+                                                         if self.coded else 0, 4),
+                                     bmax=min(4095, bmax))
+            pattern = select_pattern(choice) if choice else NO_SELECTION
+            bits = with_crc(msg_ra) + with_crc(bits_of(pattern, 8))
+        else:
+            bits = bytes_to_bits(self.rate_ra_reply(margin, choice, half_db(attenuation, 7)))
+        bits = (flipped(bits[:96], "R-MSG-RA", p.faults)
+                + flipped(bits[96:], "R-RATES-RA", p.faults))
         yield from self.send_bytes(bits, {0: "R-MSG-RA", 10: "R-CRC-RA1",
                                           12: "R-RATES-RA", 13: "R-CRC-RA2"})
 
@@ -1937,7 +1942,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                remote_pilot_factory=None, remote_first_reverb=None, remote_c_messages1=None,
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
                remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
-               remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None):
+               remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None,
+               remote_rate_ra_reply=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -2000,6 +2006,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     r.down_allocate = remote_down_allocate
     r.down_reply = remote_down_reply
     r.rate2_reply = remote_rate2_reply
+    r.rate_ra_reply = remote_rate_ra_reply
     if not 0 <= down_pilot_tolerance_db <= 1.0:
         raise ValueError("invalid simulated downstream pilot tolerance")
     c.down_pilot_tolerance_db = r.down_pilot_tolerance_db = down_pilot_tolerance_db

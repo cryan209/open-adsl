@@ -439,7 +439,7 @@ both banks in the waveform prevents Showtime.
 ### Send the firmware’s R-B&G unchanged
 
 ```sh
-python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-rate2 --native-rbg --allow-nokia-pilot
+python -m tools.nokia.training "$ROM" --monitor --native-reverb --native-rate-ra --native-rate2 --native-rbg --allow-nokia-pilot
 ```
 
 `--native-rbg` sends all 512 bytes from the original builder (`0x2dc80`),
@@ -467,7 +467,20 @@ and required bit count to the receive-channel state. The firmware writes
 the message and the selected-rate pattern. Corrupting R-RATES2 still
 fails R-CRC4 at the simulated peer.
 
-The bench continues to compose R-MSG-RA/R-RATES-RA, schedule timers and
-carry the data. The waveform exchange is simulated,
-not a commercial DSLAM or copper sync. This remains a staged harness, not
-autonomous firmware training from cold boot.
+`--native-rate-ra` sends the earlier R-MSG-RA and R-RATES-RA as 15
+unmodified carrier bytes, including both firmware-generated CRCs. It uses
+the measured Bigi budget and tone count, the first native selector result,
+and the original coding-gain calculation (`0x2e4b8`) before the builder
+(`0x2e1f4`). The bench still supplies loop attenuation from the
+simulated line. The first exchange's no-match code means “no initial
+selection,” not the final exchange's failure. The peer checks both CRCs
+independently. Under noise that cut the budget to 308 bits, the peer
+accepted the first no-selection reply, proceeded to adaptive rate
+exchange, and correctly failed when no final option fit. With adaptive
+offers enabled and the explicit pilot tolerance, the bench negotiated
+7616/544 kbps and carried 8 KiB byte-for-byte each way, with zero frame
+CRC errors or uncorrectable blocks.
+
+The bench still composes R-RATES1/R-MSG1, provides scheduling and signal
+processing, and carries the data. This is a staged simulator, not
+autonomous firmware training from cold boot or sync with a commercial DSLAM.

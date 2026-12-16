@@ -356,11 +356,24 @@ class NokiaTrainingTests(unittest.TestCase):
         from tools.nokia.training import run
 
         down, up = bytes(range(256)), bytes(reversed(range(256)))
-        for allow, fault in ((False, None), (True, "R-B&G"), (True, "R-RATES2"), (True, None)):
+        for allow, fault in ((False, None), (True, "R-B&G"), (True, "R-RATES2"),
+                             (True, "R-MSG-RA"), (True, "R-RATES-RA"), (True, None)):
             profile = Profile(fixed_rates=True, aal5_down=(down,), aal5_up=(up,),
                               faults=frozenset({fault}) if fault else frozenset())
             result, pilot = run(self.image, monitor=True, native_reverb=True,
-                                native_rbg=True, allow_nokia_pilot=allow, native_rate2=True, profile=profile)
+                                native_rbg=True, allow_nokia_pilot=allow, native_rate2=True,
+                                native_rate_ra=True, profile=profile)
+            ra_wire, ra_header = pilot.rate_ra_replies[0]
+            self.assertEqual(len(ra_wire), 15)
+            self.assertEqual(ra_header["bmax"], 2774)
+            self.assertEqual(ra_header["loaded"], 217)
+            self.assertEqual(ra_header["coding_gain"], 6)
+            if fault in ("R-MSG-RA", "R-RATES-RA"):
+                self.assertFalse(result.showtime)
+                self.assertIn("R-CRC-RA1" if fault == "R-MSG-RA" else "R-CRC-RA2",
+                              result.central_reason)
+                self.assertEqual(pilot.rate2_replies, [])
+                continue
             wire, header = pilot.rate2_replies[0]
             self.assertEqual(len(wire), 9)
             self.assertEqual(header["bmax"], 2774)

@@ -1,4 +1,4 @@
-"""Capture unmodified Nokia R-B&G and R-CRC5 before scheduler dispatch."""
+"""Capture unmodified Nokia G.dmt training replies before scheduler dispatch."""
 from dataclasses import dataclass
 from math import sqrt
 
@@ -102,4 +102,56 @@ def capture_rate2(probe, option, required_bits, attenuation):
     finally:
         n.cpu.hook_del(hook)
         n._w32(channel_slot, original)
+        n.cpu.mem_write(channel + 0x48, saved)
+
+
+def capture_rate_ra(probe, option, attenuation):
+    """Capture the 15 native carrier bytes before timer/queue dispatch.
+
+    Bigi already populated the receive channel's budget, tone count and
+    margin from the native measurement path. The bench provides loop
+    attenuation. The earlier selector's no-match maps to the RA-specific
+    NO_SELECTION (index four), not the final exchange's FAIL (index five).
+    """
+    from struct import pack
+    from unicorn import UC_HOOK_CODE
+    from gdmt_messages import R_MSG_RA, parse_pattern, value_of
+
+    if option not in (None, 1, 2, 3, 4):
+        raise ValueError("invalid native first rate option")
+    n, itf, channel = probe.n, probe.itf, probe.channel
+    slot = itf + 0x70
+    original = n._r32(slot)
+    saved = bytes(n.cpu.mem_read(channel + 0x48, 0x10))
+    queued = False
+
+    def stop_at_scheduler(cpu, _address, _size, _user):
+        nonlocal queued
+        queued = True
+        cpu.reg_write(n.arm.UC_ARM_REG_PC, 0x2E317)
+
+    hook = n.cpu.hook_add(UC_HOOK_CODE, stop_at_scheduler, begin=0x2E2EE, end=0x2E2EE)
+    try:
+        n._w32(slot, channel)
+        n.cpu.mem_write(channel + 0x48, pack("<H", option - 1 if option else 4))
+        n.cpu.mem_write(channel + 0x56, pack("<H", attenuation))
+        with probe._full_rate_annex_a():
+            reply = n._call(0x15F38, 0, itf)
+            n._call(0x2E4B8, channel)  # original pre-builder coding-gain calculation
+            n._call(0x2E1F4, reply)
+        if not queued:
+            raise RuntimeError("no native R-MSG-RA/R-RATES-RA scheduler dispatch")
+        banks = bytes(n.cpu.mem_read(reply + 0x14, 30))
+        if banks[::2] != banks[1::2]:
+            raise RuntimeError("native R-MSG-RA/R-RATES-RA banks differ")
+        wire = bytes(NativeMedley._pair_swap(b) for b in banks[::2])
+        bits = bytes_to_bits(wire)
+        header = R_MSG_RA.decode(check_crc(bits[:96], "native R-CRC-RA1"), "R-MSG-RA")
+        selected = parse_pattern(value_of(check_crc(bits[96:], "native R-CRC-RA2")), allow_none=True)
+        if selected != (option if option is not None else "none") or header["attenuation"] != attenuation:
+            raise RuntimeError("native R-MSG-RA/R-RATES-RA disagrees with the checkpoint selection")
+        return wire, header
+    finally:
+        n.cpu.hook_del(hook)
+        n._w32(slot, original)
         n.cpu.mem_write(channel + 0x48, saved)
