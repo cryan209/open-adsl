@@ -384,3 +384,13 @@ destination `0x80011878`, control `0x802001b8`. The bench logs these
 writes without inventing a completed transfer or register readback.
 This confirms CL acceptance and ACK construction, not ACK reception by
 the peer, mode selection, or line training.
+
+A differential-polarity capture of the actual native output resolves the
+ACK body and FCS at relative frames 3427, 3491, 3555 and 3619:
+`10 01 5f 8b`. The next two octets are both `7e` (closing flags).
+The earlier replay did not deliver this ACK to the software peer but
+did deliver CRC-valid mode-select bytes `00 01 80 80 80 81 d1` at frame
+5467. The peer correctly remained in its wait-for-ACK state. The ACK was
+therefore emitted at the native sample tap; sufficient uninterrupted
+leading flags and receiver delivery are separate checks. This is not
+training or Showtime.
