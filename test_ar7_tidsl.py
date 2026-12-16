@@ -4,7 +4,7 @@ import struct
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
-from tools.ar7.line import PostSilencePeer, UpstreamMonitor, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
+from tools.ar7.line import PostSilencePeer, UpstreamMonitor, fft_bank, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -215,6 +215,16 @@ class ResetTests(unittest.TestCase):
         cpu.reg[0][3] = 0x80001000
         cpu.step()
         self.assertEqual(cpu.reg[0][3], 0x80000fe0)
+
+    def test_fft_bank_keeps_downstream_carriers_in_their_signed_pairs(self):
+        wave = waveform("c-tones", 2208000, 12000)
+        positive = fft_bank(wave)
+        negative = fft_bank(tuple(-x for x in wave))
+        self.assertEqual(len(positive), 544)
+        for carrier in (40, 56, 64):
+            self.assertEqual(positive[2*carrier:2*carrier+2], (8000, 0))
+            self.assertEqual(negative[2*carrier:2*carrier+2], (-8000, 0))
+        self.assertEqual(fft_bank(waveform("offset", 2208000, 12000))[80:82], (0, 0))
 
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4

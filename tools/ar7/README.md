@@ -300,3 +300,14 @@ Group detection and flag detection are separate from
 `upstream_segments`: that field only contains segments that passed the
 existing G.hs alignment and FCS checks. An empty list rules out a verified
 transaction even if a tone or flag was identified.
+
+The post-silence capture identified `R-TONE1` on the upstream output; the
+peer began `C-GALF1` on its next frame. At state 9, the guest receiver
+reads the signed pair at `RX + 4*40` before the later transmit transform
+overwrites that scratch region. A diagnostic supplying the corresponding
+scaled 512-point receive FFT allowed the guest phase decoder to return
+GALF (`0x81`) and advance to state 10. This did not happen by the same
+frame with tones moved one bin lower. The adapter is opt-in (`--fft-input`)
+and still does not model calibrated AFE gain or prove copper operation.
+`native_rx_octets` reports the decoder output separately from the
+software receiver's CRC-validated upstream segments.
