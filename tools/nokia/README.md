@@ -550,3 +550,19 @@ the advertised pilot value. The builder's inactive-pilot branch would
 emit fixed unity (512), not the measured RMS either. No strict fix is
 claimed: the compatibility option still changes only the simulated
 peer's acceptance threshold.
+
+### Measurement-complete interrupt checkpoint
+
+With `--native-measurement-irq`, feed the same PCM-derived FEQ error
+statistics through the guest's MEDLEY measurement-complete IRQ instead
+of calling SNR conversion and Bigi directly. The native exchange callback
+at `0x2b2bc` turns off the modeled logger, converts its statistics, and
+runs native bit budgeting. The harness checks that no deferred event or
+capacity calculation occurs before completion and that the masked IRQ
+does not post again. The measured Q4 SNR is read before bit budgeting.
+
+This still begins at a prepared receive-channel checkpoint: the bench
+supplies the initial MEDLEY accumulation, and the IRQ subscription is
+recreated from `0x2b650`. It does not yet show the original DSP starting
+acquisition on the wire. The callback is stopped at the boundary before
+it schedules the next transmit reply.

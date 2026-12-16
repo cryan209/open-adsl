@@ -420,7 +420,7 @@ class NokiaTrainingTests(unittest.TestCase):
         result, pilot = run(self.image, monitor=True, native_reverb=True, native_rate1=True,
                             native_rate_ra=True, native_rate2=True, native_rbg=True,
                             allow_nokia_pilot=True, shared_capabilities=True, native_rate1_timer=True,
-                            noise=0.0002, profile=profile)
+                            native_measurement_irq=True, noise=0.0002, profile=profile)
         self.assertTrue(result.link_up, result.trace[-20:])
         self.assertEqual((result.rates["down_kbps"], result.rates["up_kbps"]), (7616, 1024))
         self.assertEqual(pilot.rate1_replies[0][1]["max_bits"], 14)
@@ -431,6 +431,7 @@ class NokiaTrainingTests(unittest.TestCase):
         probe = pilot.bigi.probes[6]
         self.assertEqual(probe.caps, pilot.messages.caps)
         self.assertEqual(probe.supported, 3012)
+        self.assertEqual(probe.measurement_events, 1)
         self.assertEqual(probe.reply.table[63].bits, 0)
         for direction, expected in ((result.downstream, down), (result.upstream, up)):
             self.assertEqual(direction["aal5_packets"], (expected,))
