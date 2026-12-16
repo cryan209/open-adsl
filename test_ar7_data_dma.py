@@ -1,7 +1,9 @@
 import unittest
 from random import Random
+from types import SimpleNamespace
 
 import gdmt_data
+from tools.ar7.line import TrainingPeer, fft_bank
 
 from tools.ar7.data_dma import ARM, Buffer, RX_ARM, RX_POINTER, TX_ARM, TX_POINTER, armed_buffers, compare_payload
 
@@ -11,6 +13,23 @@ def writes():
     return [(0x3bc0, RX_POINTER, 0x8000e951), (0x3be4, RX_ARM, 238),
             (0x3bfc, RX_ARM, ARM | 238), (0x3b2c, TX_POINTER, 0x8000e901),
             (0x3b4c, TX_ARM, 35), (0x3b64, TX_ARM, ARM | 35)]
+
+
+class DownstreamPcmHeadroomTests(unittest.TestCase):
+    def test_headroom_widens_showtime_only_and_keeps_fft_scaling(self):
+        peer = TrainingPeer.__new__(TrainingPeer)
+        period = (2.5, -2.5, *([0.0] * 510))
+        peer.central = SimpleNamespace(tx_time=544, cp_tx=True, final=None)
+        peer.down = SimpleNamespace(taken=0, read=lambda n: (0.0,) * (n-512) + period)
+
+        self.assertEqual(peer.emit(wide_showtime_pcm=True)[:2], (32767, -32768))
+        peer.central.final = "C-SHOWTIME"
+        normal, wide = peer.emit(), peer.emit(wide_showtime_pcm=True)
+        self.assertEqual(normal[:2], (32767, -32768))
+        self.assertEqual(wide[:2], (40000, -40000))
+        self.assertEqual(len(wide), 512)
+        self.assertEqual(fft_bank(wide)[:2], (0, 0))  # DC cancels without clipping.
+        self.assertTrue(all(-32768 <= x <= 32767 for x in fft_bank(wide)))
 
 
 class DownstreamBurstReferenceTests(unittest.TestCase):

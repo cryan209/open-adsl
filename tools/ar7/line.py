@@ -217,7 +217,13 @@ class TrainingPeer:
         self.request = next(self.rx)
         self.written = 0
 
-    def emit(self):
+    def emit(self, *, wide_showtime_pcm=False):
+        """Return the full FFT period; optionally widen the software intermediate.
+
+        The replay FFT still packs signed sixteen-bit I/Q outputs. This option
+        removes an earlier, artificial time-domain clamp during SHOWTIME
+        without changing training, pilot calibration, or the FFT gain.
+        """
         c = self.central
         if c.tx_time == self.down.taken:
             samples, label = next(self.tx)
@@ -226,8 +232,11 @@ class TrainingPeer:
             c.tx_time += self.down.write(samples)
         # Strip the 32-sample prefix before packing the 512-bin RX FFT.
         # Match the bench's 4000-count single-tone pilot.
-        return tuple(max(-32768, min(32767, round(x * 16000)))
-                     for x in self.down.read(544 if c.cp_tx else 512)[-512:])
+        period = self.down.read(544 if c.cp_tx else 512)[-512:]
+        counts = (round(x * 16000) for x in period)
+        if wide_showtime_pcm and c.final == "C-SHOWTIME":
+            return tuple(counts)
+        return tuple(max(-32768, min(32767, x)) for x in counts)
 
     def observe(self, samples):
         if len(samples) not in (128, 136):

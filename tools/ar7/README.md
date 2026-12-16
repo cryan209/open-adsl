@@ -584,3 +584,15 @@ bytes total); both halving the pre-FFT gain with matching receiver
 normalization and widening the intermediate PCM eliminated all 183
 in the independent decoder. This is a software input-path control,
 not yet a complete native downstream pass.
+
+The completed replay with both changes matched all 147 observed
+downstream blocks in its comparison window (34,986 bytes, IRQs
+37705–37856 inclusive). It excluded three sync slots and had no capture
+record at IRQs 37719 and 37788, exactly one superframe apart. It did not
+verify those slots. The peer's upstream counter still measured 121
+numbered cells without payload errors and one DSL framing CRC failure.
+
+TrainingPeer.emit(wide_showtime_pcm=True) exposes the verified headroom
+behavior as an opt-in for FFT-backed replay. It retains the signed
+16-bit FFT output and leaves training samples unchanged. The explicit
+one-IRQ sync swap remains specific to the diagnostic capture schedule.
