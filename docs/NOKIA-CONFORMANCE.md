@@ -99,6 +99,17 @@ bench before `select_itu_gdmt`, which never set a mode, left capability
 6 on. In that state the firmware decoded the bench's C-MSG-RA (max 31 dB,
 min 0, new 6 dB) as max 3 dB. In mode 4 it decodes 31 dB. The link rates
 were the same either way on this line.
+
+`0xbf5c` also disables capability 10, which has no reader in this
+image. Every operation mode disables it: `0xbef0` in mode 1, `0xbf5c` in
+modes 2, 4 and 6, and `0xbe4c` in modes 3 and 5. `0xc274` also marks it
+unsupported, with capabilities 7 and 9, when the selected modes have
+neither DMT bit (`0xa`). Only the manager's reset enables it. No accessor
+call reads it, through `0xbcf0` or with a computed index, and no code
+loads its entry at `caps + 0xb0`. In a full dispatch run to SHOWTIME,
+watching that entry recorded no access at all; the same watch saw
+capability 6 read once by the C-MESSAGES-RA extractor. It may be read by
+the host through shared memory, which this bench doesn't model.
 The firmware only reads that block, which the host supplies. The bench sets the bit, which keeps
 the trellis offer the earlier runs made. Trellis in G.992.1 is agreed in
 C-MSG1/R-MSG1, not in G.hs, so this is a profile choice, not a negotiated

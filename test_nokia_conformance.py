@@ -364,6 +364,24 @@ class MessageFieldTests(unittest.TestCase):
         n._call(0xC1C8, plain.caps + 8, n._r32(plain.message + 4))
         self.assertTrue(enabled(n, plain.caps, 6))
 
+    def test_capability_10_is_written_but_never_read(self):
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        entry = lambda n, caps: (n._r32(caps + 0xB0), n._r32(caps + 0xB4))   # supported, enabled
+        # Every operation mode disables it (0xbe4c, 0xbef0, 0xbf5c); 0xc274
+        # also marks it unsupported, with 7 and 9, when no DMT mode is
+        # selected. Mode 4 leaves it supported but disabled.
+        itu = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        self.assertEqual(entry(itu.native, itu.caps), (1, 0))
+        # Only the manager's reset enables it. No code in the image reads the
+        # entry, and a full dispatch run to SHOWTIME never touches it.
+        plain = NativeMessages1(NativeHandshake(image))
+        n = plain.native
+        n._call(0xC1C8, plain.caps + 8, n._r32(plain.message + 4))
+        self.assertEqual(entry(n, plain.caps), (1, 1))
+
     def test_idle_gain_sets_the_pilot(self):
         from struct import pack
         from tools.nokia.ghs import NativeHandshake, late_slot1
