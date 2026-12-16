@@ -82,6 +82,23 @@ mode 6 `0x508` (ITU, Lite).
 Operation mode 4 turns trellis (capability 21) off unless bit 0 of the
 operator-profile word at `caps + 0x290` is set (mode 2 reads
 `caps + 0x2a2`). It also turns capability 6 off (`0xc254`).
+
+Capability 6 chooses how the C-MESSAGES-RA extractor (`0x2a78c`) reads
+the C-MSG-RA margins (bytes 4 and 5, m32–m47). New initial margin
+m44–m47 is read the same way on every path. With capability 6 enabled
+it takes a non-ITU layout: min margin from m40–m43 and max margin from
+m35–m39. Otherwise, with capability 7, it takes the Table 10-12 layout:
+max margin m32–m37 and min margin m38–m43, with a negative value read
+as 0. G.992.2 Table 35 uses the same layout as G.992.1, so the other one
+is probably T1.413's; there is no T1.413 text in `specs/` to check.
+
+The mode setter's `0xbf5c` disables capabilities 10 and 6 in both ITU
+G.dmt modes, and mode 4 also clears capability 6's supported flag. The
+manager's reset (`0xbdf4`) enables every supported capability, so the
+bench before `select_itu_gdmt`, which never set a mode, left capability
+6 on. In that state the firmware decoded the bench's C-MSG-RA (max 31 dB,
+min 0, new 6 dB) as max 3 dB. In mode 4 it decodes 31 dB. The link rates
+were the same either way on this line.
 The firmware only reads that block, which the host supplies. The bench sets the bit, which keeps
 the trellis offer the earlier runs made. Trellis in G.992.1 is agreed in
 C-MSG1/R-MSG1, not in G.hs, so this is a profile choice, not a negotiated

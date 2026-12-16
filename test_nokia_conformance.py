@@ -345,6 +345,25 @@ class MessageFieldTests(unittest.TestCase):
         constant = n._call(0xC5E8, manager)
         self.assertEqual([28 + i for i in range(8) if constant >> i & 1], [29, 33])
 
+    def test_capability_6_selects_the_c_msg_ra_layout(self):
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        enabled = lambda n, caps, k: bool(n._call(0xBDA8, caps + 0x10 + 16 * k))
+        # Bench mode 4: 0xbf5c disables 6 and 0xc254 clears it, so the
+        # C-MESSAGES-RA extractor (0x2a78c) takes the capability-7 branch,
+        # the Table 10-12 layout (max margin m32-m37, min m38-m43).
+        itu = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        self.assertEqual((enabled(itu.native, itu.caps, 6), enabled(itu.native, itu.caps, 7)), (False, True))
+        # The manager's reset alone (0xc1c8, as the bench ran before it set a
+        # mode) enables every supported capability, 6 included. That branch
+        # reads max margin from m35-m39: 31 dB arrives as 3.
+        plain = NativeMessages1(NativeHandshake(image))
+        n = plain.native
+        n._call(0xC1C8, plain.caps + 8, n._r32(plain.message + 4))
+        self.assertTrue(enabled(n, plain.caps, 6))
+
     def test_idle_gain_sets_the_pilot(self):
         from struct import pack
         from tools.nokia.ghs import NativeHandshake, late_slot1
