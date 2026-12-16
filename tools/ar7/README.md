@@ -253,7 +253,10 @@ its three downstream tones only after observing that carrier combination
 and a reversal. In a replay from the native state-4 entry, the first
 reversal was frame 59, the response started on frame 60, and the guest
 reached states 5, 6, and 7 on frames 92, 148, and 167. The transmit copy
-was quiet from frame 167 through 450.
+was quiet from frame 167 through 450. This trace reverses again at frame
+128; the measured 69-block spacing is 16 ms at 128 samples per block and
+552 kS/s, consistent with R-TONES-REQ. It does not independently establish
+the ADC sample clock or DMA interrupt cadence.
 
 This is an acquisition probe, not a full G.hs peer. The fixed-frame GALF
 case is a phase stimulus, not the standard duplex sequence: the exchange
