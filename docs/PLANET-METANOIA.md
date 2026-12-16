@@ -1023,14 +1023,23 @@ work at 0x7763 and 0x778a returns X:22 to 0x73ce, so X:22 cycles
 ### Award OT transmitting a downstream bit swap
 
 `test_award_ot_transmits_downstream_bit_swap` runs the other direction:
-the OT guest is the transmitter. The downstream table has 15 bits on every
-tone except tone 33 (0 bits), so the request moves one bit each from tones
-34 and 35 onto tone 33. The host stands in for the RT's requester. It adds
-the Type 1 frame to the RT port's outgoing overhead at symbol 4, and the
-upstream PMS-TC carries it to the OT guest.
+the OT guest is the transmitter. The RT allocates downstream
+(`guest_loading="down"`): 11 bits on tones 33–36 and 15 elsewhere. The OT's
+transmit working table (X:183b points to X:2000) starts equal to the RT's
+X:18bc. The RT guest requests one bit from tone 48 onto tone 33 through its
+planner hand-off. The RT-following test below moves a different pair.
 
-- The OT's OLR task P:ad99 stages the change in its working table (X:183b)
-  and sends no EOC reply. In G.993.2 the Syncflag is the acceptance. The
+The host used to stand in for the RT's requester, adding the Type 1 frame
+to the upstream overhead. That no longer works once the RT's own detector
+decides the switch. The RT detector treats a polarity flip as a Syncflag
+only while its own request is pending (X:31 bit 2 and Y:22 bit 2). With a
+host-injected request it saw the flip at 513, counted it as unexpected
+(X:4096 = 1) and never toggled its bank. The downstream deframer then
+stopped at tick 528 with an uncorrectable codeword.
+
+- The OT's OLR task P:ad99 stages the change in its working table (the
+  one X:183b points to), changing only tones 33 and 48, and sends no EOC
+  reply. In G.993.2 the Syncflag is the acceptance. The
   task ends by setting X:14 bits 10 and 11.
 - At the next Sync, P:68c6 clears bit 11 and toggles X:14 bit 14, the
   transmit Sync polarity. It then sets the Sync handler X:29 to P:6b42
@@ -1047,13 +1056,16 @@ upstream PMS-TC carries it to the OT guest.
   would give 256 and 266. Both readings keep the G.993.2 spacing, and the
   bench cannot tell them apart. The test uses the slot-driven model chosen
   for the RT.
-- The RT here has host loading and no committed detector tables, so this
-  is the one Award bit-swap test whose receive model still finds the flipped
-  Sync by correlating it itself. It applies the
-  requested map at the same symbol as the guest's PHY table, which holds
-  tone 33 at 2 bits and tones 34 and 35 at 14. Three 1,518-byte downstream
+- The RT detects the Syncflag with its own detector and toggles its
+  receive bank. The receive model follows that toggle (`native.GuestRxBank`).
+  The switch applies from symbol 521, the same symbol as the OT's new PHY
+  table, which holds tone 33 at 12 bits and tone 48 at 14. The RT's receive
+  table X:18bc matches it, and X:4096 stays zero. Three 1,518-byte downstream
   Ethernet frames arrive intact: one before, one across and one after the
   switch.
+
+No Award bit-swap test now has the bench correlate the received Sync.
+`native.payload` refuses a firmware swap without a `GuestRxBank`.
 
 The runner's SHOWTIME guard used to require X:14 bit 14 on the OT whenever
 its Sync detector ran, so the OT's own Syncflag stopped the clock (exit 59).
