@@ -10,7 +10,8 @@ from math import cos, sin, tau
 from pathlib import Path
 from struct import pack
 
-from ghs import CARRIERS, FS, GALF, SPS
+from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal
+from ghs_pcm import Receiver
 
 from .activation import run
 from .overlay import (MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -46,6 +47,23 @@ def pcm_block(wave, frame, onset=0, samples=BANK_SAMPLES):
     return tuple(wave[(start + i) % len(wave)] for i in range(samples))
 
 
+def octet_phase(values, start, rate, octet):
+    """Repeated differential octets on the continuous input grid."""
+    if rate not in (FS, 2 * FS) or start < 0 or not 0 <= octet < 256:
+        raise ValueError("expected a sample offset, bench rate and octet")
+    symbol_samples = SPS * (rate // FS)
+    period = []
+    phase = 1
+    for bit in range(8):
+        if octet & (1 << bit):
+            phase = -phase
+        period.append(phase)
+    if phase < 0:
+        period += [-x for x in period]
+    return tuple(v * period[((start + i) // symbol_samples) % len(period)]
+                 for i, v in enumerate(values))
+
+
 def phase_block(values, frame, case, after, rate):
     """Change only peer PCM, aligned to the continuous sample clock."""
     if case not in PHASE_CASES or not 0 <= after or rate not in (FS, 2 * FS):
@@ -56,17 +74,7 @@ def phase_block(values, frame, case, after, rate):
         return tuple(-v for v in values)
     if case == "drop":
         return (0,) * len(values)
-    symbol_samples = SPS * (rate // FS)
-    period = []
-    phase = 1
-    for bit in range(8):
-        if GALF & (1 << bit):
-            phase = -phase
-        period.append(phase)
-    # GALF has even parity, so each repeated octet starts at the same phase.
-    start = (frame - after) * len(values)
-    return tuple(v * period[((start + i) // symbol_samples) % 8]
-                 for i, v in enumerate(values))
+    return octet_phase(values, (frame - after) * len(values), rate, GALF)
 
 
 def tx_copy_samples(trace):
@@ -92,6 +100,69 @@ def tx_tone_bins(samples, count=3):
     return tuple(sorted(sorted(range(1, 64), key=energy, reverse=True)[:count]))
 
 
+class UpstreamMonitor:
+    """Classify candidate A43 output as a measured signal, not a DSP state."""
+
+    def __init__(self):
+        self.receiver = Receiver("r", annex="A")
+        self.latest = None
+        self.events = []
+
+    def observe(self, frame, samples):
+        if len(samples) != 128:
+            # Missing copy is unknown, not a block of silence or a contiguous
+            # sample history through which the detector can keep its lock.
+            self.receiver = Receiver("r", annex="A")
+            self.latest = None
+            return None
+        # The tap spans one candidate 552-kS/s grid period, without the DMA
+        # guard interval. Convert within that period; do not assume its wall
+        # clock duration or carry interpolation across a reversal.
+        lifted = tuple(y for i, x in enumerate(samples)
+                       for y in (x / 8192, (x + samples[(i + 1) % 128]) / 16384))
+        signal = self.receiver.receive(lifted)
+        if signal != self.latest and signal is not None:
+            self.events.append((frame, signal.value))
+        self.latest = signal
+        return signal
+
+
+class PostSilencePeer:
+    """After early acquisition, reply only to signals on the observed TX tap."""
+
+    def __init__(self, mode):
+        if mode not in ("duplex", "half-duplex"):
+            raise ValueError("unknown startup procedure")
+        self.mode = mode
+        self.quiet_seen = False
+        self.signal = Signal.C_TONES
+        self.changed = 0
+        self.events = []
+
+    def observe(self, next_frame, upstream):
+        response = None
+        if self.signal is Signal.C_TONES:
+            if upstream is Signal.SILENCE:
+                self.quiet_seen = True
+            elif self.quiet_seen and self.mode == "duplex" and upstream is Signal.R_TONE:
+                response = Signal.C_GALF
+            elif self.quiet_seen and self.mode == "half-duplex" and upstream is Signal.R_FLAG:
+                response = Signal.SILENCE
+        elif self.signal is Signal.C_GALF and upstream is Signal.R_FLAG:
+            response = Signal.C_FLAG
+        if response is not None:
+            self.signal, self.changed = response, next_frame
+            self.events.append((next_frame + 1, response.value))
+
+    def emit(self, values, frame, rate):
+        if self.signal is Signal.SILENCE:
+            return (0,) * len(values)
+        octet = {Signal.C_GALF: GALF, Signal.C_FLAG: FLAG}.get(self.signal)
+        if octet is None:
+            return values
+        return octet_phase(values, (frame - self.changed) * len(values), rate, octet)
+
+
 @dataclass(frozen=True)
 class Result:
     frames: int
@@ -110,10 +181,13 @@ class Result:
     first_tx_silence: int
     first_tx_restart: int
     peer_onset: int
+    upstream_events: tuple
+    downstream_events: tuple
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
-           phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False):
+           phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
+           handshake=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -127,6 +201,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     flips = []
     effective_onset = None if respond_to_tx else onset
     reason = "frame count reached"
+    upstream = UpstreamMonitor()
+    peer = PostSilencePeer(handshake) if handshake else None
     for frame in range(frames):
         del cpu.trace[:]
         del cpu.probe_reads[:]
@@ -135,6 +211,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
         values = phase_block((0,) * samples if effective_onset is None
                              else pcm_block(wave, frame, effective_onset, samples),
                              frame, phase_case, phase_after, rate)
+        if peer is not None:
+            values = peer.emit(values, frame, rate)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
         returned = cpu.irq_returns
         try:
@@ -160,6 +238,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                 accepted += op == "CMPEQ A1=00000000"
         state = cpu.guest_byte(STATE)
         emitted = tx_copy_samples(cpu.trace)
+        observed = upstream.observe(frame + 1, emitted)
+        if peer is not None and effective_onset is not None:
+            peer.observe(frame + 1, observed)
         if any(emitted):
             if first_silence and not first_restart:
                 first_restart = frame + 1
@@ -190,7 +271,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
-                  0 if effective_onset is None else effective_onset + 1)
+                  0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else ())
 
 
 def boot(image):
@@ -224,9 +305,13 @@ def main():
     p.add_argument("--phase-case", nargs="+", choices=PHASE_CASES, default=["steady"])
     p.add_argument("--respond-to-tx", action="store_true",
                    help="hold quiet until native candidate upstream tones reverse phase")
+    p.add_argument("--handshake", choices=("duplex", "half-duplex"),
+                   help="after the request, respond only to classified upstream signals")
     args = p.parse_args()
     if not 1 <= args.frames <= 2000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
         p.error("require 1–2000 frames with onset and phase change inside replay")
+    if args.handshake and (not args.respond_to_tx or args.phase_case != ["steady"]):
+        p.error("a handshake needs --respond-to-tx without scripted phase changes")
     cpu = boot(parse(args.image.read_bytes()))
     print("Original overlay ready at state 4, without skipped frames.", flush=True)
     for case in args.cases:
@@ -234,7 +319,7 @@ def main():
             result = replay(cpu, waveform(case, args.rate, args.level), args.frames,
                             onset=args.onset, samples=args.block_size, phase_case=phase_case,
                             phase_after=args.phase_after, rate=args.rate,
-                            respond_to_tx=args.respond_to_tx)
+                            respond_to_tx=args.respond_to_tx, handshake=args.handshake)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

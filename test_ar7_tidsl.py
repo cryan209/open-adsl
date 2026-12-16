@@ -4,7 +4,7 @@ import struct
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
-from tools.ar7.line import pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
+from tools.ar7.line import PostSilencePeer, UpstreamMonitor, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -183,6 +183,31 @@ class ResetTests(unittest.TestCase):
                 cpu.reg[0][src2] += 4
             cpu.step()
             self.assertEqual(cpu.reg[0][0], expected)
+
+    def test_upstream_monitor_classifies_silence_before_flags(self):
+        from ghs import Signal
+        from ghs_pcm import Transmitter
+        monitor = UpstreamMonitor()
+        tx = Transmitter("r")
+        for frame in range(28 + 128 + 8):
+            signal = Signal.SILENCE if frame < 28 else Signal.R_FLAG
+            block = tuple(round(x * 4096) for x in tx.emit(signal)[::2])
+            monitor.observe(frame + 1, block)
+        self.assertEqual(monitor.events[0], (8, Signal.SILENCE.value))
+        self.assertIn(Signal.R_FLAG.value, [signal for _, signal in monitor.events])
+        monitor.observe(165, ())
+        self.assertIsNone(monitor.latest)
+
+    def test_post_silence_peer_only_responds_after_the_correct_signal(self):
+        from ghs import Signal
+        duplex = PostSilencePeer("duplex")
+        for frame, signal in enumerate((Signal.R_TONE, Signal.SILENCE, Signal.R_TONE, Signal.R_FLAG)):
+            duplex.observe(frame + 1, signal)
+        self.assertEqual(duplex.events, [(4, "C-GALF1"), (5, "C-FLAG1")])
+        half = PostSilencePeer("half-duplex")
+        for frame, signal in enumerate((Signal.R_FLAG, Signal.SILENCE, Signal.R_TONE, Signal.R_FLAG)):
+            half.observe(frame + 1, signal)
+        self.assertEqual(half.events, [(5, "silence")])
 
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
