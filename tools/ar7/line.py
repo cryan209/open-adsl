@@ -147,10 +147,12 @@ class UpstreamMonitor:
 class PostSilencePeer:
     """After early acquisition, reply only to signals on the observed TX tap."""
 
-    def __init__(self, mode):
-        if mode not in ("duplex", "half-duplex"):
+    def __init__(self, mode, flag_delay_blocks=0):
+        if not 0 <= flag_delay_blocks <= 64 or mode not in ("duplex", "half-duplex"):
             raise ValueError("unknown startup procedure")
         self.mode = mode
+        self.flag_delay_blocks = flag_delay_blocks
+        self.previous_galf = 0
         self.quiet_seen = False
         self.signal = Signal.C_TONES
         self.changed = 0
@@ -168,10 +170,15 @@ class PostSilencePeer:
         elif self.signal is Signal.C_GALF and upstream is Signal.R_FLAG:
             response = Signal.C_FLAG
         if response is not None:
+            if response is Signal.C_FLAG:
+                self.previous_galf = self.changed
+                next_frame += self.flag_delay_blocks
             self.signal, self.changed = response, next_frame
             self.events.append((next_frame + 1, response.value))
 
     def emit(self, values, frame, rate):
+        if self.signal is Signal.C_FLAG and frame < self.changed:
+            return octet_phase(values, (frame - self.previous_galf) * len(values), rate, GALF)
         if self.signal is Signal.SILENCE:
             return (0,) * len(values)
         octet = {Signal.C_GALF: GALF, Signal.C_FLAG: FLAG}.get(self.signal)
@@ -206,7 +213,7 @@ class Result:
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
-           handshake=None, fft_input=False):
+           handshake=None, fft_input=False, flag_delay_blocks=0):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -223,7 +230,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     effective_onset = None if respond_to_tx else onset
     reason = "frame count reached"
     upstream = UpstreamMonitor()
-    peer = PostSilencePeer(handshake) if handshake else None
+    peer = PostSilencePeer(handshake, flag_delay_blocks) if handshake else None
     for frame in range(frames):
         del cpu.trace[:]
         del cpu.probe_reads[:]
@@ -339,6 +346,8 @@ def main():
                    help="after the request, respond only to classified upstream signals")
     p.add_argument("--fft-input", action="store_true",
                    help="probe the G.hs decoder with packed RX FFT pairs in states 9–11")
+    p.add_argument("--flag-delay-blocks", default=0, type=int, choices=range(65),
+                   metavar="0–64", help="hold GALF across additional blocks before C-FLAG")
     args = p.parse_args()
     if not 1 <= args.frames <= 2600 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
         p.error("require 1–2600 frames with onset and phase change inside replay")
@@ -352,7 +361,7 @@ def main():
                             onset=args.onset, samples=args.block_size, phase_case=phase_case,
                             phase_after=args.phase_after, rate=args.rate,
                             respond_to_tx=args.respond_to_tx, handshake=args.handshake,
-                            fft_input=args.fft_input)
+                            fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

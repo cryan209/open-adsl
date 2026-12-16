@@ -457,6 +457,9 @@ class CPU:
             shift = self.read(side, src1) & 63 if w & 0xffc == 0xce0 else src1
             update = self.read(side ^ ((w >> 12) & 1), src2) << shift
             name = "SHL"
+        elif w & 0xffc == 0xdf8:  # Register XOR on the .L unit.
+            update = self.read(side, src1) ^ self.read(side ^ ((w >> 12) & 1), src2)
+            name = "XOR"
         elif w & 0xffc in (0x6a0, 0x6e0, 0xfd8, 0xff8):
             lhs = signed(src1, 5) if w & 0xffc in (0x6a0, 0xfd8) else self.read(side, src1)
             update = self.read(side ^ ((w >> 12) & 1), src2) | lhs

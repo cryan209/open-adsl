@@ -226,6 +226,23 @@ class ResetTests(unittest.TestCase):
             self.assertEqual(negative[2*carrier:2*carrier+2], (-8000, 0))
         self.assertEqual(fft_bank(waveform("offset", 2208000, 12000))[80:82], (0, 0))
 
+    def test_delaying_c_flag_keeps_galf_modulation_until_the_switch(self):
+        from ghs import Signal
+        peer = PostSilencePeer("duplex", 8)
+        peer.observe(0, Signal.SILENCE)
+        peer.observe(1, Signal.R_TONE)
+        peer.observe(3, Signal.R_FLAG)
+        self.assertEqual(peer.events, [(2, "C-GALF1"), (12, "C-FLAG1")])
+        self.assertEqual(peer.emit((100,) * 512, 5, 2208000), (-100,) * 512)
+        self.assertEqual(peer.emit((100,) * 512, 11, 2208000), (100,) * 512)
+
+    def test_l_unit_register_xor_in_native_crc(self):
+        data = struct.pack("<I", 0x00100DF8)  # XOR .L1 A0,A4,A0
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][0], cpu.reg[0][4] = 0xffff, 3
+        cpu.step()
+        self.assertEqual(cpu.reg[0][0], 0xfffc)
+
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
         for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),
@@ -301,6 +318,26 @@ class ResetTests(unittest.TestCase):
             cpu.step()
         self.assertIsNone(cpu.reg[1][4])
         self.assertEqual((cpu.pc, cpu.cycles, cpu.trace), (0, 0, []))
+
+    @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
+    def test_dlink_native_crc_matches_ghs_fcs(self):
+        from ghs import fcs
+        cpu = CPU(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
+        cell, entry, done = 0x80002000, 0x1ab00, 0x1ab60
+        payload = bytes((3, 0, 0x7e, 0x7d, 255))
+        cpu.ram_bytes.update({cell: 255, cell + 1: 255})
+        for length, byte in enumerate(payload, 1):
+            cpu.pc = entry
+            cpu.reg[0][4], cpu.reg[0][6] = 0, cell
+            cpu.reg[1][4], cpu.reg[1][3] = byte, done
+            for _ in range(50):
+                cpu.step()
+                if cpu.pc == done:
+                    break
+            else:
+                self.fail("native CRC helper failed to return")
+            native = int.from_bytes(bytes(cpu.guest_byte(cell + i) for i in range(2)), "little")
+            self.assertEqual(native ^ 0xffff, fcs(payload[:length]))
 
     @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
     def test_dlink_2004_guest_reset(self):
