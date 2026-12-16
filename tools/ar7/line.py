@@ -107,6 +107,7 @@ class UpstreamMonitor:
         self.receiver = Receiver("r", annex="A")
         self.latest = None
         self.events = []
+        self.segments = []
 
     def observe(self, frame, samples):
         if len(samples) != 128:
@@ -121,6 +122,8 @@ class UpstreamMonitor:
         lifted = tuple(y for i, x in enumerate(samples)
                        for y in (x / 8192, (x + samples[(i + 1) % 128]) / 16384))
         signal = self.receiver.receive(lifted)
+        if self.receiver.segment is not None:
+            self.segments.append((frame, self.receiver.segment.hex()))
         if signal != self.latest and signal is not None:
             self.events.append((frame, signal.value))
         self.latest = signal
@@ -183,6 +186,7 @@ class Result:
     peer_onset: int
     upstream_events: tuple
     downstream_events: tuple
+    upstream_segments: tuple
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
@@ -271,7 +275,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
-                  0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else ())
+                  0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else (),
+                  tuple(upstream.segments))
 
 
 def boot(image):
@@ -308,8 +313,8 @@ def main():
     p.add_argument("--handshake", choices=("duplex", "half-duplex"),
                    help="after the request, respond only to classified upstream signals")
     args = p.parse_args()
-    if not 1 <= args.frames <= 2000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
-        p.error("require 1–2000 frames with onset and phase change inside replay")
+    if not 1 <= args.frames <= 2600 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
+        p.error("require 1–2600 frames with onset and phase change inside replay")
     if args.handshake and (not args.respond_to_tx or args.phase_case != ["steady"]):
         p.error("a handshake needs --respond-to-tx without scripted phase changes")
     cpu = boot(parse(args.image.read_bytes()))
