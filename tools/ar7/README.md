@@ -352,3 +352,11 @@ part of its payload is visible in the transmit samples. G.994.1 §8.2
 requires at least three leading flags. The software monitor deliberately
 keeps that framing check; for transaction tests, start it before the
 state-10 preamble rather than relaxing it or seeding a carrier lock.
+
+An independent differential-phase read of the native 128-sample output
+copy recovered the complete 16-byte CLR plus wire FCS `27 b0`. The
+checksum recomputed from those samples matched. Two overlapping trace
+spans agreed on polarity in their overlap; the late span starts within
+the flag preamble and has only two complete opening flags. That confirms
+the transmitted payload and checksum without treating a partial-preamble
+capture as a validated frame at the software peer.
