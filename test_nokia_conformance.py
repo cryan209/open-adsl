@@ -364,6 +364,22 @@ class MessageFieldTests(unittest.TestCase):
         n._call(0xC1C8, plain.caps + 8, n._r32(plain.message + 4))
         self.assertTrue(enabled(n, plain.caps, 6))
 
+    def test_c_msg_ra_layout_per_mode(self):
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        layouts = {}
+        for mode in (1, 2, 4, 5, 6):     # mode 3's word depends on configuration
+            messages = NativeMessages1(NativeHandshake(image))
+            n, caps = messages.native, messages.caps
+            n._call(0xC1C8, caps + 8, n._r32(messages.message + 4))
+            n._call(0xBFA4, caps + 8, mode)
+            six, seven = (n._call(0xBDA8, caps + 0x10 + 16 * k) for k in (6, 7))
+            # 0x2a78c: capability 6 first, then 7 (G.992.1 Table 10-12).
+            layouts[mode] = "other" if six else "G.992.1" if seven else "none"
+        self.assertEqual(layouts, {1: "none", 2: "G.992.1", 4: "G.992.1", 5: "other", 6: "G.992.1"})
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1
@@ -371,7 +387,7 @@ class MessageFieldTests(unittest.TestCase):
         image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
         entry = lambda n, caps: (n._r32(caps + 0xB0), n._r32(caps + 0xB4))   # supported, enabled
         # Every operation mode disables it (0xbe4c, 0xbef0, 0xbf5c); 0xc274
-        # also marks it unsupported, with 7 and 9, when no DMT mode is
+        # also marks it unsupported, with 7, 9 and 16, when no DMT mode is
         # selected. Mode 4 leaves it supported but disabled.
         itu = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
         self.assertEqual(entry(itu.native, itu.caps), (1, 0))

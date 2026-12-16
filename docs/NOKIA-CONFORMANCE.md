@@ -90,7 +90,26 @@ it takes a non-ITU layout: min margin from m40–m43 and max margin from
 m35–m39. Otherwise, with capability 7, it takes the Table 10-12 layout:
 max margin m32–m37 and min margin m38–m43, with a negative value read
 as 0. G.992.2 Table 35 uses the same layout as G.992.1, so the other one
-is probably T1.413's; there is no T1.413 text in `specs/` to check.
+comes from neither Recommendation.
+
+Capability 7 has no other reader. The mode setter leaves these states
+(on a freshly reset manager):
+
+| Operation mode | Mode word | Cap 6 | Cap 7 | C-MSG-RA margins |
+| --- | --- | --- | --- | --- |
+| 1 | `0x201` | off | off | only the new initial margin |
+| 2 | `0x602` | off | on | G.992.1 layout |
+| 3 | from configuration (`0xc35c`) | off | off | only the new initial margin |
+| 4 | `0x402` | off | on | G.992.1 layout (the bench) |
+| 5 | `0x104` | on | off | the other layout |
+| 6 | `0x508` | off | on | G.992.1 layout |
+
+Modes 3 and 5 disable capability 7 through `0xbe4c`, and mode 1 disables
+6 and 7 through `0xbef0`. `0xc274` marks 7 unsupported, with 9, 10 and 16,
+when the selected modes have no DMT bit. Only mode 5 (Lite bit and bit 2,
+no ITU bit) keeps capability 6. So the other layout belongs to a non-ITU
+Lite mode, perhaps pre-standard G.lite; nothing in `specs/` confirms it.
+`test_c_msg_ra_layout_per_mode` pins the table, except mode 3.
 
 The mode setter's `0xbf5c` disables capabilities 10 and 6 in both ITU
 G.dmt modes, and mode 4 also clears capability 6's supported flag. The
@@ -103,7 +122,7 @@ were the same either way on this line.
 `0xbf5c` also disables capability 10, which has no reader in this
 image. Every operation mode disables it: `0xbef0` in mode 1, `0xbf5c` in
 modes 2, 4 and 6, and `0xbe4c` in modes 3 and 5. `0xc274` also marks it
-unsupported, with capabilities 7 and 9, when the selected modes have
+unsupported, with capabilities 7, 9 and 16, when the selected modes have
 neither DMT bit (`0xa`). Only the manager's reset enables it. No accessor
 call reads it, through `0xbcf0` or with a computed index, and no code
 loads its entry at `caps + 0xb0`. In a full dispatch run to SHOWTIME,
