@@ -219,6 +219,237 @@ stop reports the actual accessing PC even inside those loops. On-chip
 peripherals still have Nop behavior. Complete boot and line training have
 not been established.
 
+### Award cold-boot peripheral frontier
+
+The opt-in `--probe-fff0-memory` treats the already-cleared Y window
+(`fff000–fff6ff`) as provisional read/write storage. It is disabled until
+the guest has performed the complete ordered zero pass. Both Award roles
+write the same six nonzero words: `200000` at `fff620`, `fff660`,
+`fff520`, and `fff5a0`; `200100` at `fff6a0` and `fff480`.
+No readback was observed in this boot segment, so this is not proof that
+the physical region is RAM.
+
+With `--probe-x-control`, the next initialization writes in
+`X:fff800–fff87f` are recorded separately from the Y address space. No
+reads or completion flags are supplied. The guest then writes `000013`
+to `Y:fff904`. A final diagnostic flag, `--probe-y-command`, lets that
+one observed write through with no side effect. Both images set bit 1 in
+`Y:ffffcf` after the write, then wait for bit 23 (`0x800000`) in
+`Y:ffffce`. The wait is reproducible and is not skipped.
+
+| Image | First X configuration write | Y command | Poll PC / dispatch |
+| --- | --- | --- | --- |
+| Award OT | 4999 / P:001593 | 5131 / P:003201 | P:003206 / 5135 |
+| Award RT | 5319 / P:00154a | 5451 / P:00325e | P:003263 / 5455 |
+
+The earlier count/status probes are still synthetic; these traces do not
+show a model-only cold boot, an idle scheduler, or DSL training. The next
+target is the command/start/status interface and the event that supplies
+bit 23, not a patch that forces the branch. The full enabled sequence and
+the stops with progressively fewer probes are checked by
+`python3 -m unittest test_metanoia_boot`.
+
+### Conditional ready-event probe
+
+`--probe-y-ready` is an opt-in hypothesis about the command transport.
+After the observed write of command 13 hex, a rising edge of bit 1 in
+`Y:ffffcf` queues a single completion eight outer dispatches later.
+No PC match is used to generate the event, and the original branch still
+polls the status. The eight-dispatch delay is synthetic, not hardware
+timing. A negative control substitutes BSET #0 for BSET #1; both
+roles stay in the original wait and no completion is queued.
+
+Once released, both guests issue 320 writes to the data port
+`Y:ffffcc`, followed by value 2 to `Y:fff900` and then `Y:fff904`.
+Those two writes are admitted in that order for tracing only. The
+setup routine returns. Both roles next stop on a nonzero write
+`Y:fffc02 = 008a0a`: Award OT at dispatch 5388/P:0018e7,
+Award RT at 5708/P:00189e. The same address was zeroed earlier.
+This does not identify the physical controller, validate the transferred
+data in hardware, or establish that the scheduler can start.
+
+### Post-transfer reconfiguration and the next wait
+
+The first `Y:ffffcc` burst is identical in Award OT and RT, not a
+blank fill: 108 of 320 words are nonzero. OT reads 80 consecutive
+X-memory words starting at `X:003ed8`; RT starts at `X:003ed9`.
+The guest repeats each successive pair four times before fetching the
+next pair. The optional word trace verifies all 320 values in order.
+
+`--probe-y-reconfigure` extends the trace only after that burst and
+both follow-up writes. It accepts ten ordered writes beginning with
+`Y:fffc02 = 008a0a` and ending at `Y:fffc01 = 12e12e`. The guest
+composes four of the values from working memory; the other six are
+literals. The probe does not supply reads, implement the hardware
+behind these addresses, or alter on-chip state. A changed first
+literal is rejected. A static scan of explicit references to
+`Y:fffc02` in Award OT found only writes; that does not rule out
+indirect accesses.
+
+Both guests return from the configuration routine, write to
+`Y:fffff3` and `Y:fffff7`, and directly call a routine that exits via
+`RTI`. This is not evidence of an externally delivered interrupt.
+The caller then loops on bit 23 of `Y:ffffee`: OT at `P:006373`
+and RT at `P:006873`. The on-chip stub reads zero and the trace
+returns status 10 after three visits to the loop. The register's
+event source is not established; the next test should identify what
+arms it before supplying a status bit. Neither guest reaches the
+scheduler from reset.
+
+### The receive-status wait and dispatcher entry
+
+Both Award images explicitly wait for bit 23 of `Y:ffffee` after
+setting bit 1 of `Y:ffffef`, setting bit 11 beside the existing bit 12
+in `Y:fffff7`, and writing `040000` to `Y:fffff6`. Both images'
+vector `P:000034` handlers write `800000` back to `Y:ffffee`
+(OT at `P:0043e6`, RT at `P:00410b`); neighboring handlers write the
+bit 21 and bit 22 masks. That is consistent with a receive-side
+status/acknowledgement register, not a firmware routine setting the
+ready bit. The vector numbering also matches the serial-interface
+receive-exception slot in the [DSP56364 user manual](https://www.nxp.com/docs/en/user-guide/DSP56364UM.pdf#page=162).
+This is corroboration for the interpretation, not proof of the exact
+Metanoia peripheral or what physical event sets bit 23.
+
+The opt-in `--probe-y-rx-event` models one pending receive-side event
+only after the ten reconfiguration writes, both control enables and
+the service write. It latches the two control registers, returns
+bit 23 after 48 outer dispatches, and treats a subsequent write of
+that bit to the status address as an acknowledgement. It does not
+inject an interrupt, a sample, or a new program counter. The delay
+and acknowledgement behavior are hypotheses, not measured hardware
+timing. Changing the service word or disabling either guest enable
+leaves both roles at the original wait.
+
+With that probe, the original firmware enters its dispatcher at
+`P:00623a` (OT, dispatch 5694) and `P:006736` (RT, dispatch 6033);
+both set bit 18 of `X:006c66` and continue around the dispatch loop
+for the rest of a 50,000-dispatch trace. This demonstrates reset to
+dispatcher **with synthetic peripherals**, not reset to line training
+or SHOWTIME. The next experiment is to connect the booted dispatcher
+to modelled line/sample events and observe which native callbacks it
+actually schedules, without restoring the later SHOWTIME fixture.
+
+### First line interrupts from the cold-boot dispatcher
+
+From the dispatcher reached above, `--probe-first-symbol` queues the
+same two vectors used by the later replay (hex 36 and 18). This is a
+single diagnostic pair, not a periodic symbol clock. Both accept level
+2 with the guest's boot-time mask (0), without forcing interrupt
+priorities, the status register, callbacks, or the program counter.
+Vector 36 immediately exposes a missing readback at `Y:fffa0a`.
+`--probe-symbol-latches` returns the guest's earlier write (OT 0,
+RT 1) and stores the handler's four configuration writes. It supplies
+no reads of never-written words. With it, both handlers return to the
+dispatcher with the original stack; vector 18 does no DMA work
+because `Y:003ee9` has no pending completion.
+
+`--probe-rx-mailbox` posts one synthetic channel-zero completion, as
+the later replay does, but supplies no samples. Both guests now
+enter the receive work and stop on unmapped `X:fff863` (OT
+`P:001092`; RT `P:001049`). In the OT code the next routine reads two
+words starting there and four starting at `X:fff84c`, subtracts
+saved readings, masks each difference to six bits, and accumulates it.
+These look like wrapping counters. What they count and when the board updates them are not established.
+Without an explicit counter fixture, the probe still stops at the
+first read. Neither this run nor the interrupt-only control
+demonstrates line acquisition.
+
+### Counter snapshots and the inactive receive callbacks
+
+The opt-in `--probe-rx-counters=low|high` supplies only the observed
+two-plus-four reads in order after the posted DMA completion. Low
+supplies six test inputs; high adds 64 to each. The guest
+produces the same totals (64 and 9) on both samples and both roles,
+confirming the six-bit differencing behavior without assuming that the
+values are physical counters or modelling their ticking rules. The
+next untouched read is `Y:fffc30` (OT `P:00133f`; RT `P:0012f6`).
+The OT code reads that register and `Y:fffc31`, saves the last
+readings, and accumulates differences in a separate pair of totals.
+
+A further isolated probe, `--probe-rx-line-counters`, provides the
+two nonzero sample readings once. Both guests now consume the DMA
+completion and return to the dispatcher with their stack restored.
+The eight OT and nine RT indirect receive calls reach bare `RTS`
+stubs (OT `P:0003c3`; RT `P:0003c5`), then the dispatcher calls
+its normal service routine. Thus the next blocker is not another
+immediate register read: the cold-boot training callbacks have not
+been installed. Trace the guest's activation path and its inputs before
+trying to feed real symbols. This diagnostic only supplies counter
+samples and IRQs; it does not start training or pass line samples.
+
+### Activation after sustained line ticks
+
+The return-only hooks on the first completion are normal. The guest
+decrements its own `X:20` countdown on each receive completion and
+advances its table when the count reaches zero. With
+`--probe-activation-clock`, the trace queues up to 1,300 TX/RX pairs
+at the native dispatcher, waits for stack restoration between
+interrupts, and reuses the fixed counter fixtures on each RX. As in
+the post-PMD clock, the synthetic line drains the previous TX latch
+before the next TX. Ticks count completed event pairs; this is not a
+wall-clock model and does not deliver a sampled signal.
+
+| Award role | First non-idle callbacks | Calibration hands off to start gate | Wait gate |
+|---|---:|---:|---|
+| OT | 250 | 1175 | `P:00315a`, bit 1 of `X:003c1c` |
+| RT | 251 | 1176 | `P:0031b7`, bit 1 of `X:003c19` |
+
+Both images install the first non-idle callbacks themselves and run
+through the calibration control flow. The control flow can finish
+with the synthetic inputs; the result is not validated calibration.
+Both then reach and repeatedly take the branch on the unset start
+flag. No PCs, callback pointers, or activation flags are forced.
+A static OT lead is the command dispatcher at `P:0031ae`: table index
+3 at `P:003111` selects `P:00314d`, which sets that bit. The receive
+path can also set the bit when its own input conditions are satisfied.
+The next task is to validate which external transaction or receive
+indication the board uses to request start from this state. The trace
+has not reached G.hs, training, or SHOWTIME from reset.
+
+### DrayTek comparison from reset
+
+The [Vigor2750 v1.5.4.2 update](https://fw.draytek.com.tw/Vigor2750/Firmware/v1.5.4.2/)
+contains a distinct Metanoia package (header tag `1412f0`, not a verified
+MT5311 image). Extract `firmware_package.b` from the update's SquashFS and
+place it at `specs/pdfs/dsl-cpe/local/draytek-metanoia/firmware_package.b`
+for the optional comparison. The decoder verifies the package SHA-256.
+
+Both roles use the same time and register sequence as the Planet Award
+probe up to the start gate. The branch PCs are seven words earlier in
+the DrayTek image:
+
+| Role | Dispatcher (DSP step) | Start gate (modeled tick) |
+|---|---|---|
+| OT | `P:0061dd` (5694) | `P:003153`, bit 1 of `X:003c1c` (1176) |
+| RT | `P:00672f` (6033) | `P:0031b0`, bit 1 of `X:003c19` (1177) |
+
+The fixtures supply the same synthetic peripheral responses, interrupt
+clock and DMA completion as for Award. Neither build received a real
+line signal or performed G.hs; the shared result is a repeatable wait
+for activation, not validated electrical calibration or Showtime.
+
+#### What the DrayTek host sends
+
+Offline ARM execution of the Vigor2750 host binaries distinguishes boot
+from connect. The original `vdslcli` helper at `0x2666c` sends
+`ioctl(0x7602, [0, role])` for zero-based chip 0; the native kernel
+dispatch selects `init_chip`, which resets and uploads the selected
+firmware slot. The connect helper at `0x26aac` sends
+`ioctl(0x7605, [0])`. The driver's native ioctl path selects
+`connect_port`, reads logical modem register `2.1.8` until it is idle,
+then requests a write of `3` to `2.1.7`. As a control, disconnect
+(`0x7606`) requests `4` instead. An injected read error returns unchanged
+and prevents the write.
+
+The idle reply in this replay is synthetic. The write is verified at
+the driver's logical-register boundary, not at the DSP: the full
+driver returned its missing-binary-driver-data status (111) rather than
+emitting a bus frame. The same package contains the `ATEM` driver
+table at `0xd6e0`, but runtime MIB base addresses are fetched from the
+DSP and are not yet reproduced. So the host's connect command is
+identified; whether injecting its actual bus transaction opens the
+cold DSP start gate is not yet proved. No flag or DSP PC was forced.
+
 ### Reproduce from the checkout on macOS
 
 Use a fresh temporary clone. The emulator requires its pinned asmjit
@@ -250,12 +481,29 @@ python3 tools/metanoia/decode.py "$PACKAGE" ot > "$work/image.map"
   --probe-xenos-ready-table --probe-transfer --probe-packed --probe-fffd \
   --probe-fffd-count=4 --probe-fffd-upload-count=3 --probe-fff8 --probe-fff0-clear \
   < "$work/image.map"
+# Award only: re-decode the Award package for ot and rt, then run for each role.
+"$work/build/metanoia/metaTrace" --boot 6000 --probe-y-zero=both \
+  --probe-transfer --probe-packed --probe-fffd --probe-fffd-count=4 \
+  --probe-fffd-upload-count=4 --probe-fff8 --probe-fff0-clear --probe-fff0-memory \
+  --probe-x-control --probe-y-command --probe-y-ready --probe-y-reconfigure \
+  --probe-y-rx-event \
+  < "$work/image.map"
+# For first-symbol diagnostics use a budget of at least 7000. Append:
+#   --probe-first-symbol
+#   --probe-first-symbol --probe-symbol-latches
+#   --probe-first-symbol --probe-symbol-latches --probe-rx-mailbox
+# Then optionally append --probe-rx-counters=low (or high),
+# and --probe-rx-line-counters to trace the complete first RX handler.
+# With all of those options, add --probe-activation-clock and use a
+# 1000000-dispatch budget to reach the post-calibration start gate.
 ```
 
 An `unsupported external` stop intentionally returns exit status 6 and
 reports the guest PC, address space, address and write value. The Xenos
 poll diagnostic returns status 8; an unexpected X read after an injected
-pulse returns status 9. To run the
+pulse returns status 9. The Award receive-status wait returns 10, and
+exhausting the Award probe budget returns 5 even after dispatcher entry.
+To run the
 regressions, copy the rebuilt `metaTrace` to
 `specs/pdfs/dsl-co/metanoia-local/metaTrace` and run
 `python3 -m unittest test_metanoia_boot`.

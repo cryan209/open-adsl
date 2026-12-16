@@ -1,4 +1,5 @@
 """Bounded DSP reset traces using the local patched metaTrace build."""
+import hashlib
 from pathlib import Path
 import subprocess
 import unittest
@@ -9,6 +10,7 @@ ROOT = Path(__file__).parent / 'specs/pdfs/dsl-co'
 RUNNER = ROOT / 'metanoia-local/metaTrace'
 AWARD = ROOT / 'metanoia-local/award.b'
 XENOS = ROOT / 'public-archives/planet-xenos-v1416c4-firmware_package.b'
+DRAYTEK = ROOT.parent / 'dsl-cpe/local/draytek-metanoia/firmware_package.b'
 
 
 @unittest.skipUnless(RUNNER.is_file(), 'local metaTrace with interpreter bus patch required')
@@ -22,7 +24,10 @@ class BootTraceTests(unittest.TestCase):
                 if line.startswith(('BUS ', 'PROBE ', 'IO ', 'STOP ', 'TRANSFER ', 'READY-PROBE ',
                                     'PACKED ', 'FFFD ', 'COUNT-PROBE ', 'TABLE ',
                                     'UPLOAD ', 'UPLOAD-PROBE ', 'FFF8 ', 'Y-PORT ',
-                                    'Y-PORT-DONE ', 'FFF0-CLEAR '))]
+                                    'Y-PORT-DONE ', 'FFF0-CLEAR ', 'FFF0-MEM ', 'Y-COMMAND ', 'Y-START ', 'Y-READY ', 'Y-STREAM ', 'Y-STREAM-DONE ', 'Y-FOLLOW ', 'Y-RECONFIG ', 'Y-RX-ARM ', 'Y-RX-READY ', 'AWARD-DISPATCH ', 'LINE-IRQ ', 'LINE-IRQ-ENTER ',
+                                    'LINE-IRQ-RETURN ', 'LINE-REG ', 'LINE-DMA-POST ',
+                                    'RX-COUNT ', 'RX-TOTALS ', 'RX-LINE-COUNT ', 'RX-CALLBACK ',
+                                    'ACTIVATION-TICK ', 'ACTIVATION-WAIT '))]
 
     def test_external_read_modify_write_and_unknown_address(self):
         # Initialize an X latch, BSET bit 18, then attempt an unmapped X write.
@@ -171,6 +176,214 @@ class BootTraceTests(unittest.TestCase):
         events = self.check_both_blocks(memory, *self.fff8_flags, '--probe-fff0-clear')
         self.assertEqual(events[-2], 'STOP step=4941 pc=00815d unsupported external W Y:fff000 = 010000')
         self.assertFalse(any(line.startswith('FFF0-CLEAR ') for line in events))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_reaches_board_ready_poll_from_reset(self):
+        flags = (*self.fff8_flags, '--probe-fff0-clear', '--probe-fff0-memory')
+        for role, xstep, xpc, ystep, ypc, pollpc in (
+            ('ot', 4999, 0x1593, 5131, 0x3201, 0x3206),
+            ('rt', 5319, 0x154a, 5451, 0x325e, 0x3263),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags)
+                self.assertIn(f'STOP step={xstep} pc={xpc:06x} unsupported external W X:fff800 = 000001', events)
+                stores = [e.split(' W ')[1] for e in events if e.startswith('FFF0-MEM ')]
+                self.assertEqual(stores, [
+                    'Y:fff620 = 200000', 'Y:fff660 = 200000', 'Y:fff6a0 = 200100',
+                    'Y:fff480 = 200100', 'Y:fff520 = 200000', 'Y:fff5a0 = 200000',
+                ])
+                events = self.check_both_blocks(memory, *flags, '--probe-x-control')
+                self.assertIn(f'STOP step={ystep} pc={ypc:06x} unsupported external W Y:fff904 = 000013', events)
+                events = self.check_both_blocks(memory, *flags, '--probe-x-control',
+                                                '--probe-y-command', status=4)
+                self.assertIn(f'STOP step={ystep+4} pc={pollpc:06x} self-loop', events)
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_completion_requires_start_bit(self):
+        flags = (*self.fff8_flags, '--probe-fff0-clear', '--probe-fff0-memory',
+                 '--probe-x-control', '--probe-y-command', '--probe-y-ready')
+        for role, start, poll, stop_step, stop_pc in (
+            ('ot', 0x3203, 0x3206, 5388, 0x18e7),
+            ('rt', 0x3260, 0x3263, 5708, 0x189e),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags)
+                starts = [e for e in events if e.startswith('Y-START ')]
+                ready = [e for e in events if e.startswith('Y-READY ')]
+                self.assertEqual(len(starts), 1)
+                self.assertEqual(len(ready), 1)
+                self.assertEqual(int(ready[0].split()[1][5:]) - int(starts[0].split()[1][5:]), 8)
+                self.assertIn(f'pc={poll:06x} R Y:ffffce = 800000', ready[0])
+                self.assertIn('Y-STREAM-DONE words=320 first=000000 last=000000 nonzero=108', events)
+                self.assertIn(f'STOP step={stop_step} pc={stop_pc:06x} unsupported external W Y:fffc02 = 008a0a', events)
+                self.assertEqual(memory[start], 0x0a8f61)  # BSET #1,Y:ffffcf
+                memory[start] = 0x0a8f60  # BSET #0: no start transition.
+                events = self.check_both_blocks(memory, *flags, status=4)
+                self.assertFalse(any(e.startswith(('Y-START ', 'Y-READY ')) for e in events))
+                self.assertTrue(events[-1].endswith(f'pc={poll:06x} self-loop'))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_reconfigure_records_full_stream_and_preserves_line_wait(self):
+        flags = (*self.fff8_flags[:-2], '--probe-fffd-upload-count=4', '--probe-fff8',
+                 '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure')
+        expected = ['fffc02 = 008a0a', 'fffc03 = 00bbaa', 'fffc04 = 00812c',
+                    'fffc06 = 000095', 'fffc08 = 00012c', 'fffc1a = 000095',
+                    'fffc0a = 000000', 'fffc0c = 000000', 'fffc0e = 000000', 'fffc01 = 12e12e']
+        for role, config_pc, poll_pc, stream_pc in (
+            ('ot', 0x18e7, 0x6373, 0x3219), ('rt', 0x189e, 0x6873, 0x3276),
+        ):
+            with self.subTest(role=role):
+                memory = decode(AWARD.read_bytes(), role)
+                events = self.check_both_blocks(memory, *flags, status=10)
+                stream = [line for line in events if line.startswith('Y-STREAM ')]
+                self.assertEqual(len(stream), 320)
+                for i, line in enumerate(stream):
+                    self.assertIn(f'pc={stream_pc+i%2:06x} word={i+1} ', line)
+                words = b''.join(bytes.fromhex(line.rsplit('=', 1)[1]) for line in stream)
+                self.assertEqual(hashlib.sha256(words).hexdigest(), 'b95477a3c868bc3620c30befd96cc14d22a6adb36cf7c6ebdcbe09b942b18d45')
+                self.assertEqual([line.split(' W Y:')[1].split(' (')[0] for line in events
+                                  if line.startswith('Y-RECONFIG ')], expected)
+                self.assertTrue(events[-1].endswith(f'pc={poll_pc:06x} polling Y:ffffee bit 23 (stub reads zero)'))
+
+                # An incorrect config word is neither stored nor acknowledged.
+                memory[config_pc - 1] = 0x008a0b
+                events = self.check_both_blocks(memory, *flags)
+                self.assertFalse(any(line.startswith('Y-RECONFIG ') for line in events))
+                self.assertIn('unsupported external W Y:fffc02 = 008a0b', events[-2])
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_award_receive_probe_reaches_dispatcher_only_after_guest_arm(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event')
+        package = AWARD.read_bytes()
+        for role, enable, arm, poll, dispatch, arm_step, dispatch_step in (
+            ('ot', 0x1c41, 0x1c71, 0x6373, 0x6238, 5479, 5694),
+            ('rt', 0x1bf8, 0x1c28, 0x6873, 0x6734, 5799, 6033),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                events = self.trace(memory, *flags, steps=10000, status=5)
+                arm_events = [e for e in events if e.startswith('Y-RX-ARM ')]
+                self.assertEqual(arm_events, [
+                    f'Y-RX-ARM step={arm_step} pc={arm:06x} W Y:fffff6 = 040000 (event at step {arm_step+48})',
+                ])
+                ready = [e for e in events if e.startswith('Y-RX-READY ')]
+                self.assertEqual(ready, [
+                    f'Y-RX-READY step={arm_step+48} pc={poll:06x} R Y:ffffee = 800000 (synthetic receive event)',
+                ])
+                entry = [e for e in events if e.startswith('AWARD-DISPATCH ')]
+                self.assertEqual(len(entry), 1)
+                self.assertIn(f'step={dispatch_step} pc={dispatch:06x} entry={dispatch+2:06x}', entry[0])
+                self.assertTrue(events[-1].endswith('dispatch budget'))
+                self.assertEqual(memory[enable], 0x0aaf61)
+                self.assertEqual(memory[enable+1], 0x0ab76b)
+                self.assertEqual(memory[arm+1], 0x040000)
+                for addr, value in ((enable, 0x0aaf60), (enable+1, 0x0ab76a), (arm+1, 0x020000)):
+                    with self.subTest(disabled=hex(addr)):
+                        events = self.trace({**memory, addr: value}, *flags, steps=10000, status=10)
+                        self.assertFalse(any(e.startswith(('Y-RX-', 'AWARD-DISPATCH ')) for e in events))
+                        self.assertIn(f'pc={poll:06x} polling Y:ffffee bit 23', events[-1])
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_first_symbol_interrupts_expose_two_distinct_cold_boot_blockers(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol')
+        package = AWARD.read_bytes()
+        for role, tx_pc, rx_pc, initial in (
+            ('ot', 0x443f, 0x1092, 0), ('rt', 0x4164, 0x1049, 1),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                events = self.trace(memory, *flags, steps=7000)
+                self.assertIn(f'pc={tx_pc:06x} unsupported external R Y:fffa0a', events[-2])
+                self.assertEqual(sum(e.startswith('LINE-IRQ-ENTER ') for e in events), 1)
+                self.assertFalse(any(e.startswith('LINE-IRQ-RETURN ') for e in events))
+
+                events = self.trace(memory, *flags, '--probe-symbol-latches', steps=7000, status=5)
+                regs = [e for e in events if e.startswith('LINE-REG ')]
+                self.assertEqual(len(regs), 5)
+                self.assertTrue(regs[0].endswith(f'R Y:fffa0a = {initial:06x} (latch)'))
+                returns = [e.split(' vector=')[1] for e in events if e.startswith('LINE-IRQ-RETURN ')]
+                self.assertEqual(returns, ['36 Y:003ee9=000000 Y:000018=800000',
+                                           '18 Y:003ee9=000000 Y:000018=800000'])
+
+                events = self.trace(memory, *flags, '--probe-symbol-latches', '--probe-rx-mailbox', steps=7000)
+                self.assertEqual(sum(e.startswith('LINE-DMA-POST ') for e in events), 1)
+                self.assertIn(f'pc={rx_pc:06x} unsupported external R X:fff863', events[-2])
+                self.assertEqual(sum(e.startswith('LINE-IRQ-RETURN ') for e in events), 1)
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_cold_rx_consumes_counter_snapshots_without_arming_training(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol', '--probe-symbol-latches', '--probe-rx-mailbox')
+        package = AWARD.read_bytes()
+        for role, pc, active, idle, count, service in (
+            ('ot', 0x133f, 'OT', 0x3c3, 8, 0x643b), ('rt', 0x12f6, 'RT', 0x3c5, 9, 0x694d),
+        ):
+            with self.subTest(role=role):
+                memory = decode(package, role)
+                for fixture, offset in (('low', 0), ('high', 64)):
+                    events = self.trace(memory, *flags, f'--probe-rx-counters={fixture}', steps=8000)
+                    reads = [e.split(' X:')[1] for e in events if e.startswith('RX-COUNT ')]
+                    addresses = (0xfff863, 0xfff864, *range(0xfff84c, 0xfff850))
+                    self.assertEqual(reads, [
+                        f'{addr:06x} = {value+offset:06x} prior=000000 (fixture)'
+                        for addr, value in zip(addresses, (1, 63, 0, 2, 3, 4))
+                    ])
+                    totals = [e for e in events if e.startswith('RX-TOTALS ')]
+                    self.assertEqual(len(totals), 1)
+                    self.assertIn(f'{active}=000040,000009', totals[0])
+                    self.assertIn(f'pc={pc:06x} unsupported external R Y:fffc30', events[-2])
+
+                events = self.trace(memory, *flags, '--probe-rx-counters=low',
+                                    '--probe-rx-line-counters', steps=8000, status=5)
+                self.assertEqual([e.split(' Y:')[1] for e in events if e.startswith('RX-LINE-COUNT ')],
+                                 ['fffc30 = 000007 (fixture)', 'fffc31 = 00000b (fixture)'])
+                callbacks = [e for e in events if e.startswith('RX-CALLBACK ')]
+                self.assertEqual(len(callbacks), count + 1)
+                self.assertTrue(all(e.endswith(f'target={idle:06x} entry=00000c') for e in callbacks[:-1]))
+                self.assertTrue(callbacks[-1].endswith(f'target={service:06x} entry=0bf080'))
+                self.assertTrue(any(e.endswith('vector=18 Y:003ee9=000000 Y:000018=800000')
+                                    for e in events if e.startswith('LINE-IRQ-RETURN ')))
+
+    @unittest.skipUnless(AWARD.is_file(), 'local Award image required')
+    def test_cold_activation_clock_reaches_guest_start_gate(self):
+        flags = ('--probe-y-zero=both', *self.fff8_flags[:-2], '--probe-fffd-upload-count=4',
+                 '--probe-fff8', '--probe-fff0-clear', '--probe-fff0-memory', '--probe-x-control',
+                 '--probe-y-command', '--probe-y-ready', '--probe-y-reconfigure', '--probe-y-rx-event',
+                 '--probe-first-symbol', '--probe-symbol-latches', '--probe-rx-mailbox',
+                 '--probe-rx-counters=low', '--probe-rx-line-counters', '--probe-activation-clock')
+        for package, role, milestones, gate in (
+            (AWARD, 'ot', ['tick=250 X:20=000000 X:21=000a74 X:22=000a81 X:2a=003aa1',
+                    'tick=1175 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3',
+                    'tick=1300 X:20=000000 X:21=0003c3 X:22=003158 X:2a=003aa3'],
+             'tick=1176 pc=00315a X:003c1c=000000 missing bit 1'),
+            (AWARD, 'rt', ['tick=251 X:20=000000 X:21=000a7e X:22=000a8b X:2a=003ed6',
+                    'tick=1176 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8',
+                    'tick=1300 X:20=000000 X:21=0003c5 X:22=0031b5 X:2a=003ed8'],
+             'tick=1177 pc=0031b7 X:003c19=000000 missing bit 1'),
+            (DRAYTEK, 'ot', ['tick=1175 X:20=000000 X:21=0003c3 X:22=003151 X:2a=003a9c'],
+             'tick=1176 pc=003153 X:003c1c=000000 missing bit 1'),
+            (DRAYTEK, 'rt', ['tick=1176 X:20=000000 X:21=0003c5 X:22=0031ae X:2a=003ed1'],
+             'tick=1177 pc=0031b0 X:003c19=000000 missing bit 1'),
+        ):
+            if not package.is_file():
+                continue
+            with self.subTest(package=package.name, role=role):
+                events = self.trace(decode(package.read_bytes(), role), *flags, steps=1000000, status=5)
+                for milestone in milestones:
+                    self.assertIn('ACTIVATION-TICK '+milestone, events)
+                self.assertIn('ACTIVATION-WAIT '+gate, events)
+                self.assertEqual(sum(e.startswith('LINE-IRQ-RETURN ') and 'vector=18' in e
+                                     for e in events), 1300)
 
     def test_upload_probe_rejects_counts_outside_the_generated_table(self):
         for second_count in (0, 1, 5):
