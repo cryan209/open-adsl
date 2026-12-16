@@ -34,6 +34,7 @@ class CPU:
         self.pc = self.cycles = 0
         self.branch = []
         self.loads = []
+        self.sat_due = []
         self.amr = 0
         self.ram = {}
         self.ram_bytes = {}
@@ -41,7 +42,7 @@ class CPU:
         self.trace_mmio = trace_mmio
         self.mmio = []
         self.icr = None
-        self.csr = 0  # Model GIE/PGIE only, not the revision/status fields.
+        self.csr = 0  # GIE, PGIE and sticky SAT; no revision/power fields.
         self.ier = 0
         self.isr = 0
         self.irp = None
@@ -65,6 +66,12 @@ class CPU:
         if self.data_operand(bank, index) is None:
             raise ValueError(f"unknown register {'AB'[bank]}{index}")
         return self.reg[bank][index]
+
+    def saturate_int(self, value):
+        clamped = min(0x7fffffff, max(-0x80000000, value))
+        if clamped != value:
+            self.sat_due.append(self.cycles + 2)
+        return clamped
 
     def address_mode(self, bank, index):
         return (self.amr >> (bank * 8 + 2 * (index - 4))) & 3 if 4 <= index <= 7 else 0
@@ -149,6 +156,7 @@ class CPU:
             lane.reg = [bank[:] for bank in self.reg]
             lane.ram, lane.ram_bytes = ChainMap({}, self.ram), ChainMap({}, self.ram_bytes)
             lane.loads, lane.mmio, lane.probe_reads, lane.trace = [], [], [], []
+            lane.sat_due = []
             lane.word(encoded & ~1)
             if lane.irq_return_pending != self.irq_return_pending:
                 raise ValueError(f"unsupported parallel interrupt return at {point:08x}")
@@ -163,6 +171,7 @@ class CPU:
         regs, mem, byte_writes, loads, mmio, probes, trace = {}, {}, {}, [], [], [], []
         branch = None
         control = {}
+        saturation = []
 
         def merge(result, changes):
             if result.keys() & changes.keys():
@@ -179,6 +188,7 @@ class CPU:
             merge(byte_writes, {a: v for a, v in lane.ram_bytes.maps[0].items()
                                if a not in self.ram_bytes or self.ram_bytes[a] != v})
             loads += lane.loads
+            saturation += lane.sat_due
             mmio += lane.mmio
             probes += lane.probe_reads
             trace.append((pc, encoded, lane.trace[0][2]))
@@ -194,6 +204,7 @@ class CPU:
         self.ram.update(mem)
         self.ram_bytes.update(byte_writes)
         self.loads.extend(loads)
+        self.sat_due.extend(saturation)
         self.mmio.extend(mmio)
         self.probe_reads.extend(probes)
         self.trace.extend(trace)
@@ -275,12 +286,10 @@ class CPU:
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
             update = ((lhs - rhs) << 1) | 1 if lhs >= rhs else lhs << 1
             name = "SUBC"
-        elif w & 0xffc == 0x278:  # SADD signed 32-bit, no unmodeled SAT side effects
+        elif w & 0xffc == 0x278:  # SADD signed 32-bit
             lhs = signed(self.read(side, src1), 32)
             rhs = signed(self.read(side ^ ((w >> 12) & 1), src2), 32)
-            update = lhs + rhs
-            if not -0x80000000 <= update <= 0x7fffffff:
-                raise ValueError("SADD saturation status is not modeled")
+            update = self.saturate_int(lhs + rhs)
             name = "SADD"
         elif w & 0xffc == 0x358:
             update = abs(signed(self.read(side ^ ((w >> 12) & 1), src2), 32))
@@ -350,30 +359,38 @@ class CPU:
             lhs = signed(src1, 5)
             update = self.read(side ^ ((w >> 12) & 1), src2) + lhs
             name = "ADD"
-        elif w & 0xffc in (0x100, 0x500, 0x580, 0x900, 0xA80, 0xD80, 0xE80, 0xF00):
+        elif w & 0xffc in (0x100, 0x500, 0x580, 0x880, 0x900, 0xA80, 0xD00, 0xD80, 0xE80, 0xF00):
             op = w & 0xffc
             x = signed(src1, 5) if op == 0xF00 else self.data_operand(side, src1)
             y = self.data_operand(side ^ ((w >> 12) & 1), src2)
             name = {0x100: "SMPYH", 0x500: "SMPYHL", 0x580: "MPYHSLU",
-                    0x900: "SMPYLH", 0xA80: "MPYLUHS", 0xD80: "MPYSU", 0xE80: "MPYUS",
+                    0x880: "MPYLH", 0x900: "SMPYLH", 0xA80: "MPYLUHS", 0xD00: "SMPY",
+                    0xD80: "MPYSU", 0xE80: "MPYUS",
                     0xF00: "MPYSU"}[op]
             if x is None or y is None:
                 product = None
             else:
                 upper_x = op in (0x100, 0x500, 0x580)
-                upper_y = op in (0x100, 0x900, 0xA80)
+                upper_y = op in (0x100, 0x880, 0x900, 0xA80)
                 x = (x >> (16 if upper_x else 0)) & 0xffff
                 y = (y >> (16 if upper_y else 0)) & 0xffff
-                x = signed(x, 16) if upper_x or op in (0x900, 0xD80, 0xF00) else x
+                x = signed(x, 16) if upper_x or op in (0x880, 0x900, 0xD00, 0xD80, 0xF00) else x
                 y = y if op in (0x580, 0xD80, 0xF00) else signed(y, 16)
-                product = x * y * (2 if op in (0x100, 0x500, 0x900) else 1)
+                product = x * y * (2 if op in (0x100, 0x500, 0x900, 0xD00) else 1)
                 if product == 0x80000000:
-                    # CLR/SAT visibility needs its own delayed CSR model.
-                    raise ValueError("SMPY saturation status is not modeled")
+                    product = 0x7fffffff
+                    self.sat_due.append(self.cycles + 3)
                 product &= MASK
             if dst >= 16:
                 raise ValueError("register outside C62x register set")
             self.loads.append((self.cycles + 2, side, dst, product))
+        elif w & 0x3fffc == 0x818:  # SAT signed 40-bit pair to signed 32-bit
+            if w & 0x1000 or src2 % 2 or src2 >= 15:
+                raise ValueError("invalid SAT register pair")
+            lo = self.read(side, src2)
+            hi = self.read(side, src2 + 1)
+            update = self.saturate_int(signed(((hi & 255) << 32) | lo, 40))
+            name = "SAT"
         elif w & 0xffc == 0xD20:
             if w & 0x1000 or src2 % 2 or src2 >= 15:
                 raise ValueError("invalid SHR register pair")
@@ -414,6 +431,11 @@ class CPU:
             unsigned = w & 0xfc == 0x08
             update = (shifted if unsigned else signed(shifted, 32)) >> right
             name = "EXTU" if unsigned else "EXT"
+        elif w & 0xffc in (0x8a0, 0x8e0):  # SSHL
+            shift = self.read(side, src1) & 31 if w & 0xffc == 0x8e0 else src1
+            value = signed(self.read(side ^ ((w >> 12) & 1), src2), 32)
+            update = self.saturate_int(value << shift)
+            name = "SSHL"
         elif w & 0xffc in (0x9a0, 0x9e0):
             shift = self.read(side, src1) & 63 if w & 0xffc == 0x9e0 else src1
             update = self.read(side ^ ((w >> 12) & 1), src2) >> shift
@@ -464,7 +486,7 @@ class CPU:
             field = ("amr", "csr", "isr", "icr", "ier", None, "irp", "nrp")[dst]
             value = self.read(1 ^ ((w >> 12) & 1), src2)
             if field == "csr":
-                value &= 3
+                value = (value & 3) | (self.csr & value & 0x200)
             setattr(self, field, value)
             name = f"MVC {field.upper()}"
         elif w & 0x17c in (0x04, 0x14, 0x24, 0x34, 0x44, 0x64, 0x54, 0x74) or w & 0x7c in (0x0c, 0x1c, 0x2c, 0x3c, 0x4c, 0x5c, 0x6c, 0x7c):
@@ -579,6 +601,9 @@ class CPU:
             self.branch.append((target, 5))
         self.pc = new_pc
         self.cycles += cycles
+        if any(ready <= self.cycles for ready in self.sat_due):
+            self.csr |= 0x200
+            self.sat_due = [ready for ready in self.sat_due if ready > self.cycles]
         pending = []
         for ready, bank, reg, value in self.loads:
             if ready <= self.cycles:

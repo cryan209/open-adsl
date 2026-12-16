@@ -11,7 +11,8 @@ in the Git-ignored `specs/pdfs/dsl-cpe/local/` tree.
   modeled DMA completion and a second-frame pointer snapshot lead to the
   guest's own page acknowledgement. Continued frame interrupts execute the
   loaded page and reach guest state 4 with modeled AFE readback. Tagged PCM
-  reaches its native sample loads. G.hs and line sync are unproven.
+  reaches its native sample loads. Lab tone input advances the guest to
+  state 7; silence and offset tones retry. G.hs and line sync are unproven.
   [Xtra and NZ archive findings](../tools/ar7/XTRA-502T.md).
 - [Analog Devices Eagle / ADI930](../tools/eagle/README.md): original
   DSP executes to the first programmable flag-control write.
