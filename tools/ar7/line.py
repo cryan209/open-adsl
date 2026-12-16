@@ -12,11 +12,11 @@ from struct import pack
 
 from dmt import python_fft
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
-from ghs_negotiation import DEFAULT_CAPABILITIES, Negotiation
+from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
 
 from .activation import run
-from .overlay import (MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
+from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
                       next_frame, quiet_frames, request, timeout_reset, word)
 from .tidsl import parse
 
@@ -198,6 +198,62 @@ class PostSilencePeer:
         return octet_phase(values, (frame - self.changed) * len(values), rate, octet)
 
 
+class TrainingPeer:
+    """Clock the G.dmt central endpoint from native 502T symbols."""
+
+    def __init__(self, selection):
+        from gdmt_init import Central, Link, Profile
+        self.up = Link(0, 1, 0, 15)
+        self.down = Link(0, 1, 0, 72)
+        self.central = Central(selection, Profile(), self.up, self.down, [])
+        self.central.eoc_clear = bool(selection & AnnexA.EOC_CLEAR)
+        self.central.stm = bool(selection & AnnexA.STM)
+        # The AU 502T advertises unity (512) for a measured RMS of 509.
+        # Use its advertised gain within 0.1 dB, retaining all CRC and
+        # bit allocation checks. Other modems keep the strict default.
+        self.central.down_pilot_tolerance_db = 0.1
+        self.tx = self.central.transmit()
+        self.rx = self.central.receive()
+        self.request = next(self.rx)
+        self.written = 0
+
+    def emit(self):
+        c = self.central
+        if c.tx_time == self.down.taken:
+            samples, label = next(self.tx)
+            if label:
+                c.log(c.tx_time, label)
+            c.tx_time += self.down.write(samples)
+        # Strip the 32-sample prefix before packing the 512-bin RX FFT.
+        # Match the bench's 4000-count single-tone pilot.
+        return tuple(max(-32768, min(32767, round(x * 16000)))
+                     for x in self.down.read(544 if c.cp_tx else 512)[-512:])
+
+    def observe(self, samples):
+        if len(samples) not in (128, 136):
+            raise ValueError("missing native training TX block")
+        # Same periodic interpolation and gain as the G.hs tap, now at 2.208 MHz.
+        # Preserve the prefix on the receive clock, wrapping to the first
+        # payload sample for interpolation at the end of the period.
+        following = samples[1:] + samples[-128:-127]
+        self.written += self.up.write([
+            ((4 - j) * x + j * y) / 32768
+            for x, y in zip(samples, following) for j in range(4)])
+        c = self.central
+        while self.request is not None:
+            kind, count, *steering = self.request
+            if steering or kind not in ("skip", "read"):
+                raise ValueError("unsupported clocked training request")
+            if self.written - self.up.taken < count:
+                break
+            data = self.up.read(count) if kind == "read" else self.up.skip(count)
+            c.rx_time = c.rx_pos = self.up.taken
+            try:
+                self.request = self.rx.send(data)
+            except StopIteration:
+                self.request = None
+
+
 class CapabilityPeer(PostSilencePeer):
     """Respond to independently validated G.hs messages, on flag boundaries."""
 
@@ -207,7 +263,26 @@ class CapabilityPeer(PostSilencePeer):
         self.wire = bytearray()
         self.phase_signs = []
         self.last_octet = 0
+        self.clear_at = None
+        self.training = None
         self.negotiation.start(0)
+
+    def observe(self, next_frame, upstream, galf=False):
+        if self.training is not None:
+            return
+        super().observe(next_frame, upstream)
+        if self.negotiation.state != "wait_cleardown":
+            return
+        if next_frame < self.changed + 64 * len(self.wire):
+            return
+        if self.clear_at is None and (galf or upstream is Signal.SILENCE):
+            event = "R-GALF2" if galf else "silence"
+            self.negotiation.trace.append((next_frame, "rx", event))
+            # Continue flags for one octet and finish on an octet boundary.
+            self.clear_at = self.changed + 64 * ((next_frame - self.changed + 63) // 64 + 1)
+        if self.clear_at is not None and next_frame >= self.clear_at:
+            self.negotiation.trace.append((next_frame, "local", "cleardown complete"))
+            self.training = TrainingPeer(self.negotiation.selection)
 
     def receive_segment(self, next_frame, segment, heard):
         if self.signal is not Signal.C_FLAG or next_frame < self.changed:
@@ -228,6 +303,8 @@ class CapabilityPeer(PostSilencePeer):
                 self.phase_signs.append(phase)
 
     def emit(self, values, frame, rate):
+        if self.training is not None:
+            return self.training.emit()
         if not self.wire or self.signal is not Signal.C_FLAG or frame < self.changed:
             return super().emit(values, frame, rate)
         if len(values) != 512 or rate != 2 * FS:
@@ -264,9 +341,12 @@ class Result:
     upstream_segments: tuple
     native_rx_octets: tuple
     transaction_events: tuple
+    training_events: tuple = ()
+    downstream_kbps: int = 0
+    upstream_kbps: int = 0
 
 
-def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
+def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
@@ -294,13 +374,18 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
         del cpu.probe_reads[:]
         bank = next_frame(cpu)
         base = 0x8000CE54 + 1088 * (1 - bank)
-        use_fft = fft_input and last_state in (9, 10, 11)
+        training = peer.training if negotiate else None
+        use_fft = fft_input and (last_state in (9, 10, 11) or training is not None)
         width = 512 if use_fft else samples
         values = phase_block((0,) * width if effective_onset is None
                              else pcm_block(wave, frame, effective_onset, width),
                              frame, phase_case, phase_after, rate)
         if peer is not None:
-            values = peer.emit(values, frame, rate)
+            try:
+                values = peer.emit(values, frame, rate)
+            except StopIteration:
+                reason = "central transmitter finished"
+                break
         if use_fft:
             values = fft_bank(values)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
@@ -314,6 +399,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                 cpu.step()
                 if cpu.irq_returns != returned:
                     completed += 1
+                    if training is not None and word(cpu, DMA_ARMED) == 1:
+                        page = deliver_overlay(cpu)
+                        training.central.log(training.central.tx_time, f"502T overlay {page}")
                     break
             else:
                 reason = "frame step budget"
@@ -332,10 +420,31 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                 accepted += op == "CMPEQ A1=00000000"
         state = cpu.guest_byte(STATE)
         emitted = tx_copy_samples(cpu.trace)
-        observed = upstream.observe(frame + 1, emitted)
+        observed = upstream.observe(frame + 1, emitted) if training is None else None
         if peer is not None and effective_onset is not None:
-            peer.observe(frame + 1, observed)
-            if negotiate and upstream.receiver.segment is not None:
+            if training is not None and reason != "frame count reached":
+                break
+            if training is not None:
+                try:
+                    training.observe(emitted)
+                except ValueError as exc:
+                    reason = str(exc)
+                if training.central.final and reason == "frame count reached":
+                    reason = training.central.reason or training.central.final
+            elif negotiate:
+                peer.observe(frame + 1, observed, upstream.receiver.galf)
+                if peer.training is not None:
+                    # AU copy/FFT pipeline tails and uninitialized CRC cells.
+                    # Preserve unknown data until the firmware writes it.
+                    for start, end in ((0x800055E8, 0x80005770), (0x80005DE8, 0x80005DF4),
+                                       (0x80006DE8, 0x80006F70), (0x8001120E, 0x80011220),
+                                       (0x80017808, 0x80017820), (0x8000CA24, 0x8000CA30),
+                                       (0x80004DE2, 0x80004DE6), (0x800034D8, 0x800034DC)):
+                        for addr in range(start, end):
+                            cpu.sparse_ram.setdefault(addr, None)
+            else:
+                peer.observe(frame + 1, observed)
+            if negotiate and peer.training is None and upstream.receiver.segment is not None:
                 peer.receive_segment(frame + 1, upstream.receiver.segment, upstream.receiver.heard)
         if any(emitted):
             if first_silence and not first_restart:
@@ -357,7 +466,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
             tx_nonzero += sum(v != 0 for v in emitted)
         if state != last_state:
             transitions.append((frame + 1, last_state, state))
-            if negotiate and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
+            if negotiate and peer.training is None and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
                 reason = "guest left the G.hs FFT states"
             last_state = state
         wire = mailbox_replies(cpu)
@@ -366,12 +475,16 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
             last_replies = wire
         if reason != "frame count reached":
             break
+    central = peer.training.central if negotiate and peer.training else None
+    rates = central.rates if central and reason == "C-SHOWTIME" else {}
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
                   0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else (),
                   tuple(upstream.segments), tuple(native_octets),
-                  tuple(peer.negotiation.trace) if negotiate else ())
+                  tuple(peer.negotiation.trace) if negotiate else (),
+                  tuple(central.trace) if central else (),
+                  rates.get("down_kbps", 0), rates.get("up_kbps", 0))
 
 
 def boot(image):
@@ -412,10 +525,10 @@ def main():
     p.add_argument("--flag-delay-blocks", default=0, type=int, choices=range(65),
                    metavar="0–64", help="hold GALF across additional blocks before C-FLAG")
     p.add_argument("--negotiate", action="store_true",
-                   help="reply to CRC-valid G.hs capability messages")
+                   help="negotiate G.hs and start G.dmt training after cleardown")
     args = p.parse_args()
-    if not 1 <= args.frames <= 2600 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
-        p.error("require 1–2600 frames with onset and phase change inside replay")
+    if not 1 <= args.frames <= 100000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
+        p.error("require 1–100000 frames with onset and phase change inside replay")
     if args.handshake and (not args.respond_to_tx or args.phase_case != ["steady"]):
         p.error("a handshake needs --respond-to-tx without scripted phase changes")
     if args.negotiate and (args.handshake != "duplex" or not args.fft_input):

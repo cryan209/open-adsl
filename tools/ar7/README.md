@@ -405,3 +405,70 @@ its final ACK(1). Both replies were decoded from native output samples,
 with the peer’s CL recreated from the previously measured valid CLR.
 This run ended at the queue event; it does not show the final ACK being
 accepted by the modem, the transition to G.dmt training, or Showtime.
+
+### G.hs cleardown and G.dmt peer Showtime
+
+Run the negotiating ATU-C against the AU Rev A image with a budget that
+includes startup and training. The default short replay stops much earlier.
+
+```sh
+python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
+    --frames 50000 --cases c-tones --respond-to-tx --handshake duplex \
+    --flag-delay-blocks 8 --fft-input --negotiate
+```
+
+The following observations are from checkpoint continuations, with the
+frame origin of the state-8 experiment above. A cold run counts from
+state 4 instead. The continuation reconstructed the peer from the measured
+CLR, ACK and MS bodies. The CLI receives them from the sample tap.
+
+| Relative frame | Observation |
+| ---: | --- |
+| 5723–5915 | Native phase decoder returned `10 01 5f 8b` for the final ACK. |
+| 6043 | Second closing flag, guest CRC input and substate 7. |
+| 6171 | Peer saw R-GALF2. |
+| 6236 | First C-QUIET2 block after one more flag. |
+| 6364 | First C-PILOT1A block. |
+| 6427 | Guest left state 10 for 14. Holding flags kept the control in state 10. |
+| 8475 | State 17 after states 15 and 16. |
+| 8604 | Page 2 requested in state 18, source `0x14fed000`, destination `0x1b000`, control `0x80205000`. |
+| 9363 | Guest reached state 27 after INT6 completion. The withheld-transfer control entered state 117. |
+| 9377 | The central detector acquired R-REVERB1 from native 128-sample blocks. |
+| 9889 | Central sent C-REVERB1 with nPCB 6. |
+| 10401 | Central sent C-PILOT2. |
+| 13473 | C-ECT began. |
+| 13985 | C-REVERB2 began. |
+| 14524 | Guest entered state 44. |
+| 17057 | Peer detected R-SEGUE1. Guest entered state 53. |
+| 17067 | First 136-sample native block. The first eight samples repeated at the end. |
+| 18631 | R-RATES1 and R-MSG1 passed CRC and decoding, Nupmax 15. |
+| 35168 | R-MSG-RA and R-RATES-RA passed, Bmax 3323. |
+| 35575 | R-MSG2 and R-RATES2 passed, option 1. |
+| 37630 | Peer accepted the 512-symbol R-B&G message and began C-SEGUE3. |
+| 37641 | C-SHOWTIME and detection of R-SEGUE5. Guest entered state 115. |
+
+The measured peer result is **C-SHOWTIME, 7616 kbps down and 1120 kbps
+up**, framing mode 3 with trellis. The final 21 frames were rerun through
+`replay` from the frame-37620 guest checkpoint with receiver history
+reconstructed from the native TX capture. The result exposes
+`downstream_kbps`, `upstream_kbps` and `training_events`. Event times in
+that trace are sample offsets from C-QUIET2.
+
+The strict pilot check rejected the 502T's R-B&G pilot gain of 512
+against a calculated RMS gain of 509 (+0.05 dB). The AR7 peer uses
+the existing interoperability option with a 0.1 dB limit and the modem's
+advertised gain. CRC, bit totals and constellation checks still apply.
+The default for other links remains strict.
+
+Before the prefix transition each frame spans 512 samples. Afterward
+the adapter consumes 544 downstream samples, strips the prefix before
+the FFT, and interpolates all 136 native upstream samples including
+the prefix. Gain, clock and FFT routing are bench hypotheses. The
+continuation reconstructed the central receive clock with quiet blocks
+before state 27 and captured native TX thereafter.
+
+The replay stops on peer Showtime. An additional diagnostic continuation
+saw the DSP write state 116 at frame 37651 before the interrupt stopped
+at PC `0x375c` on the unmodeled hardware read `0x02000308`. Sustained
+data transfer, a modem-side link-up notification and copper operation
+remain unverified.
