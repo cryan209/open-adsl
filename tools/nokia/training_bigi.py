@@ -57,8 +57,9 @@ class BigiProbe:
         self.bus = n._alloc(0x4000)
         n._w32(self.stats + 0x64, self.bus)
         n._w32(self.converter + 4, itf)
-        # Model two operating-mode inputs to the original getters: Annex A
-        # carrier plan and full-rate (255 tone maximum), not the Lite plan.
+        # Model two operating-mode inputs to the original getters: the Annex A
+        # carrier plan (mode-word bit 0x200 clear; set, 0xc418 selects the
+        # Annex B plan: RX from 63, pilot 96, TX 29-48) and full rate (255 tones).
         with self._full_rate_annex_a():
             hook = n.cpu.hook_add(UC_HOOK_CODE, self._allocate, begin=BUFFER_NEW, end=BUFFER_NEW)
             try:

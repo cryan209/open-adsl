@@ -511,7 +511,8 @@ and runtime carriers against G.994.1 and G.992.1. It uses its own CRC,
 parser and PRU code. It finds three deviations: the R-MSG-RA Bmax/K
 relation (K leaves out the sync byte and Bmax isn't rounded), the R-B&G pilot gain (an idle-tone gain of −0.5 dB, never
 gsync), and a C-B&G
-with bits on carriers 30 and 31 that the firmware accepts but never maps.
+with bits on carriers 30 and 31 that the firmware accepts but never maps
+(its Annex A TX getters return the constants 7 and 29).
 `run(..., mask_upstream=False)` reproduces the last one. See
 [docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).
 

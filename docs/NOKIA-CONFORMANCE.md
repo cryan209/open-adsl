@@ -175,6 +175,33 @@ neither transmits the negotiated table nor rejects it, so a real link would
 lose upstream framing. The bench's map check stops the run at C-SEGUE3,
 before any data symbol.
 
+The 7–29 limit is a pair of constants. The TX channel (`0x31488`, vtable
+`0x890`) reports its first and last carriers through `+0x10` (`0x1a59c`)
+and `+0x14` (`0x1a5b8`). Each getter returns one of two constants chosen
+by `0xc418`, which tests bit `0x200` of the capability mode word. The RX
+channel's getters (vtable `0x7e0`) use the same bit:
+
+| Mode word | Plan | TX first–last | RX first–last | Pilot |
+| --- | --- | ---: | ---: | ---: |
+| `0x402` (bit `0x200` clear, operation mode 4) | Annex A | 7–29 | 38–255 | 64 |
+| `0x602` (bit `0x200` set, operation mode 2) | Annex B | 29–48 | 63–255 | 96 |
+
+No capability, C-B&G content or other state widens the Annex A range, and
+the C-MESSAGES2 receiver doesn't compare C-B&G with it. The runtime mapper
+writes rows only from first to last, so carriers 30 and 31 can never be
+transmitted. G.992.1 Annex A allows upstream on carriers up to 31, and
+A.2.4.3.1 has the firmware train them in R-REVERB1, so a C-B&G that loads
+them is valid.
+
+The bench clears bit `0x200` around the plan-dependent calls (`_full_rate_annex_a`
+and the TX constructor) because `select_itu_gdmt` leaves the word at
+`0x602`. The firmware's own `0xc2b0` sets `0x200` for any G.hs
+selection, and `0xc660` then picks operation mode 2. The firmware also
+has a direct route to operation mode 4 (`0x402`), through `0xbfa4` at
+`0x2cadc` in an event handler. Which G.hs results reach that route is
+not traced. `test_carrier_plan_getters` in `test_nokia_conformance.py`
+pins both rows of the table.
+
 ## What the audit cannot judge
 
 - **Timing.** The bench assumes one RTOS tick per DMT symbol. R-REVERB1

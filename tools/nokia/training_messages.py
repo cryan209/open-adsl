@@ -73,7 +73,7 @@ class NativeMessages1:
             native._call(0xBDDC, native._call(0xBCF0, self.caps + 0x10, 4))
         else:
             native._w32(self.caps + 0x21C, 3)  # local framing support for this Annex A checkpoint
-            native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template, not Lite
+            native.cpu.mem_write(self.caps + 0x220, pack("<H", 0x0200))  # DMT template; callers clear 0x200 (Annex B plan)
         native.cpu.mem_write(self.rx + 0x50, b"\x0f")
         self.message = native._call(C_MESSAGES1_CTOR, 0, itf)
         self.fifo = native._call(GET_SYMBOL_BUFFER, self.message)

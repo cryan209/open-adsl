@@ -381,6 +381,25 @@ class MessageFieldTests(unittest.TestCase):
                          [(1, 8, 24), (1, 0, -8), (0, 0, 0)])
         self.assertEqual(guest.message_gain(-8), 483)
 
+    def test_carrier_plan_getters(self):
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        n = messages.native
+        channel = n._alloc(16)
+        n._w32(channel + 4, n._r32(messages.message + 4))
+        plans = {}
+        for word in (0x402, 0x602):
+            n.cpu.mem_write(messages.caps + 0x220, pack("<H", word))
+            # TX vtable 0x890 +0x10/+0x14; RX vtable 0x7e0 +0x10/+0x14/+0x34.
+            plans[word] = tuple(n._call(f, channel) for f in (0x1A59C, 0x1A5B8, 0xDBE4, 0xDD44, 0xDC24))
+        # Bit 0x200 (0xc418) picks the Annex B plan. Annex A upstream ends at
+        # 29, though G.992.1 Annex A allows carriers up to 31.
+        self.assertEqual(plans, {0x402: (7, 29, 38, 255, 64), 0x602: (29, 48, 63, 255, 96)})
+
     def test_r_msg_ra_k_omits_overhead_bytes(self):
         from struct import pack
         from tools.nokia.ghs import NativeHandshake, late_slot1
