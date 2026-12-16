@@ -176,3 +176,30 @@ For copper, measure the exchange-side processing separately: timestamp
 full-duplex sample blocks on the converter side and check both the latency
 distribution and dropped/late blocks. A fast offline run alone cannot show
 that the system will meet those deadlines.
+
+### Paced exchange-side PCM replay
+
+The paced fixture first captures a successful Nokia-assisted test, then
+replays only the ATU-C at the sample rate. It verifies the received AAL5
+packets and compares every transmitted PCM sample with the unpaced
+reference. A separate firmware or remote modem does not run inside the
+paced loop.
+
+```sh
+python3 -m tools.nokia.pace_bench "$rom" \
+  --down-bytes 4194304 --up-bytes 1048576 --superframes 650 \
+  --block-symbols 17 --buffer-blocks 2 --wake-guard-us 1600
+```
+
+On the Mac, all 2,640 blocks met the 8.377 ms simulated deadline at a
+4.188 ms release interval (p95 2.607 ms, max 3.633 ms to completion).
+The 24,406,016 downstream samples and 1 MiB of upstream payload matched
+exactly. A separate plain-sleep 17 ms single-block run missed one deadline
+despite matching both directions.
+
+The harness models bounded deadlines; if it misses, it logs the miss and
+still replays the captured block for comparison. It has no independent
+hardware producer, sink, DMA, real clock mismatch, or paced G.hs/ADSL
+training. The wake guard busy-spins briefly to reduce timer wake delay;
+it is a bench setting, not a device driver. Next test a real bounded
+queue with an independent sample clock before using a live copper pair.
