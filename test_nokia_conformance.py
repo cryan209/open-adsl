@@ -380,6 +380,47 @@ class MessageFieldTests(unittest.TestCase):
             layouts[mode] = "other" if six else "G.992.1" if seven else "none"
         self.assertEqual(layouts, {1: "none", 2: "G.992.1", 4: "G.992.1", 5: "other", 6: "G.992.1"})
 
+    def test_operation_mode_5_is_non_itu_lite(self):
+        from struct import pack, unpack_from
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        # Every Thumb BL to the mode setter 0xbfa4 and the movs r1, #n before it.
+        modes = {}
+        for at in range(0, 0x40000, 2):
+            hi, lo = unpack_from("<HH", image, at)
+            if hi >> 11 != 0x1E or lo >> 11 != 0x1F:
+                continue
+            offset = ((hi & 0x7FF) << 12 | (lo & 0x7FF) << 1)
+            if offset & 0x400000:
+                offset -= 0x800000
+            if at + 4 + offset != 0xBFA4:
+                continue
+            for back in range(at - 2, at - 12, -2):
+                word = unpack_from("<H", image, back)[0]
+                if word >> 8 == 0x21:       # movs r1, #imm
+                    modes.setdefault(at, set()).add(word & 0xFF)
+                    # 0xc660: movs r1, #2; b; movs r1, #4; bl
+                    if unpack_from("<H", image, back - 2)[0] >> 11 != 0x1C:
+                        break
+        self.assertEqual(sorted(m for site in modes.values() for m in site), [2, 3, 3, 4, 4, 6, 6, 6])
+        self.assertNotIn(pack("<I", 0xBFA5), image)
+
+        def apply(mode):
+            messages = NativeMessages1(NativeHandshake(image))
+            n, caps = messages.native, messages.caps
+            n._call(0xC1C8, caps + 8, n._r32(messages.message + 4))
+            enabled = lambda: {k for k in range(32) if n._call(0xBDA8, caps + 0x10 + 16 * k)}
+            before = enabled()
+            n._call(0xBFA4, caps + 8, mode)
+            off = before - enabled()        # disabled by the mode
+            word = unpack_from("<H", n.cpu.mem_read(caps + 0x220, 2))[0]
+            return word, n._call(0xC454, caps + 8), n._call(0xC51C, caps + 8), off
+
+        self.assertEqual(apply(5), (0x104, 0, 1, {0, 7, 9, 10, 16, 20, 21}))
+        self.assertEqual(apply(6), (0x508, 1, 1, {0, 3, 6, 10, 20}))
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

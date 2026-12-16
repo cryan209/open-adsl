@@ -82,6 +82,11 @@ mode 6 `0x508` (ITU, Lite).
 Operation mode 4 turns trellis (capability 21) off unless bit 0 of the
 operator-profile word at `caps + 0x290` is set (mode 2 reads
 `caps + 0x2a2`). It also turns capability 6 off (`0xc254`).
+The firmware only reads that block, which the host supplies. The bench sets
+the bit, which keeps the trellis offer the earlier runs made. Trellis in
+G.992.1 is agreed in C-MSG1/R-MSG1, not in G.hs, so this is a profile
+choice, not a negotiated value. Link rates and every other pinned
+training value are unchanged.
 
 Capability 6 chooses how the C-MESSAGES-RA extractor (`0x2a78c`) reads
 the C-MSG-RA margins (bytes 4 and 5, m32–m47). New initial margin
@@ -129,10 +134,37 @@ loads its entry at `caps + 0xb0`. In a full dispatch run to SHOWTIME,
 watching that entry recorded no access at all; the same watch saw
 capability 6 read once by the C-MESSAGES-RA extractor. It may be read by
 the host through shared memory, which this bench doesn't model.
-The firmware only reads that block, which the host supplies. The bench sets the bit, which keeps
-the trellis offer the earlier runs made. Trellis in G.992.1 is agreed in
-C-MSG1/R-MSG1, not in G.hs, so this is a profile choice, not a negotiated
-value. Link rates and every other pinned training value are unchanged.
+
+### Operation mode 5
+
+Operation mode 5 has no caller in this image. Every call to the mode
+setter `0xbfa4` passes a constant: 2 or 4 from `0xc660` (by the Annex B
+bit), 6 from `0xc6bc` and the request handler, 3 and 4 from the request
+handler. No code holds the setter's address, so nothing reaches it
+indirectly either. Mode 1 has no caller for the same reason.
+
+Mode 5's case (`0xc07c`) runs `0xbf80`, which disables capabilities 0 and
+20 as mode 6 does, then `0xbe4c`, as mode 3 does, then disables trellis
+(capability 21) unconditionally. It writes mode word `0x104`: the Lite
+bit `0x100` and bit `0x4`, with no ITU bit and no G.dmt bit `0x2`. No
+code tests bit `0x4`; the word helpers test `0x2`, `0x8`, `0x100`,
+`0x200` and `0x400`. Compared with ITU G.lite (mode 6, `0x508`):
+
+| | Mode 5 (`0x104`) | Mode 6 (`0x508`, G.992.2) |
+| --- | --- | --- |
+| ITU bit `0x400` | clear | set |
+| Lite bit `0x100` | set | set |
+| Capabilities disabled | 0, 7, 9, 10, 16, 20, 21 | 0, 3, 6, 10, 20 |
+| C-MSG-RA margins | the other layout (capability 6) | G.992.1 layout (capability 7) |
+| Trellis | always off | per configuration |
+
+With the ITU bit clear, the R-MSG1 builder `0x2ddb4` would take its
+T1.413 branch, as the bench did before it selected an ITU mode. The mode
+looks like a pre-standard, non-ITU G.lite left in the code but
+unreachable. G.992.2 requires trellis support, and this mode turns it
+off. Since nothing selects the mode, that is not a deviation of this
+firmware. `test_operation_mode_5_is_non_itu_lite` pins the callers, the
+word and the capability states.
 
 `MessageFieldTests` in `test_nokia_conformance.py` pins the mode
 word, the operation mode for both annex sets and the T1.413 constant.
