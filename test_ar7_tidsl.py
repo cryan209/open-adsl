@@ -4,6 +4,7 @@ import struct
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
+from tools.ar7.line import pcm_block, replay, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -100,6 +101,48 @@ class ResetTests(unittest.TestCase):
         cpu.step()
         self.assertEqual(cpu.reg[0][1], (-2 * 65534) & 0xffffffff)
 
+    def test_mpylh_and_sat_reached_by_acquisition(self):
+        data = struct.pack("<III", 0x0414A880, 0, 0x02100818)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][5] = 0xfffd0007
+        cpu.step()
+        self.assertIsNone(cpu.reg[0][8])
+        cpu.step()
+        self.assertEqual(cpu.reg[0][8], (-3 * 7) & 0xffffffff)
+        cpu.reg[0][4], cpu.reg[0][5] = 0xfffffffd, 0xff
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4], 0xfffffffd)
+
+    def test_smpy_saturation_updates_register_before_csr(self):
+        data = struct.pack("<III", 0x00101D00, 0, 0)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][0], cpu.reg[1][4] = 0x18000, 0x28000
+        cpu.step()
+        self.assertEqual((cpu.reg[0][0], cpu.csr), (0x18000, 0))
+        cpu.step()
+        self.assertEqual((cpu.reg[0][0], cpu.csr), (0x7fffffff, 0))
+        cpu.step()
+        self.assertEqual(cpu.csr, 0x200)
+
+    def test_sshl_cross_path_clips_and_sets_sat_after_one_slot(self):
+        data = struct.pack("<II", 0x021098E2, 0)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][4], cpu.reg[1][4] = 0xc0000000, 2
+        cpu.step()
+        self.assertEqual((cpu.reg[1][4], cpu.csr), (0x80000000, 0))
+        cpu.step()
+        self.assertEqual(cpu.csr, 0x200)
+
+    def test_phase_continuous_sample_blocks(self):
+        wave = waveform("c-tones", 2208000, 12000)
+        self.assertEqual((len(wave), wave[0]), (512, 12000))
+        self.assertEqual(pcm_block(wave, 1, onset=2), (0,) * 544)
+        first = pcm_block(wave, 2, onset=2)
+        second = pcm_block(wave, 3, onset=2)
+        self.assertEqual(first[512:], wave[:32])
+        self.assertEqual(second[:16], wave[32:48])
+        self.assertNotEqual(second[:16], wave[:16])
+
     def test_norm_counts_only_redundant_sign_bits(self):
         data = struct.pack("<I", 0x02200C7A)  # NORM .L2 B8,B4
         for value, expected in ((0, 31), (0xffffffff, 31), (0xfffffffe, 30),
@@ -109,16 +152,20 @@ class ResetTests(unittest.TestCase):
             cpu.step()
             self.assertEqual(cpu.reg[1][4], expected)
 
-    def test_sadd_signed_sum_and_strict_saturation(self):
-        data = struct.pack("<I", 0x0314F27A)  # SADD .L2X B7,A5,B6
-        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
+    def test_sadd_signed_sum_and_delayed_sticky_saturation(self):
+        data = struct.pack("<III", 0x0314F27A, 0, 0x008003A2)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
         cpu.reg[1][7], cpu.reg[0][5] = 0xfffffffd, 1
         cpu.step()
         self.assertEqual(cpu.reg[1][6], 0xfffffffe)
-        cpu = CPU(parse(fixture([(0, 4, 28, 0)], data)))
-        cpu.reg[1][7], cpu.reg[0][5] = 0x7fffffff, 1
-        with self.assertRaisesRegex(ValueError, "saturation"):
-            cpu.step()
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[1][7], cpu.reg[0][5], cpu.reg[1][0] = 0x7fffffff, 1, 0
+        cpu.step()
+        self.assertEqual((cpu.reg[1][6], cpu.csr), (0x7fffffff, 0))
+        cpu.step()
+        self.assertEqual(cpu.csr, 0x200)
+        cpu.step()
+        self.assertEqual(cpu.csr, 0)
 
     def test_restoring_divide_subc(self):
         op = 0x02109978  # SUBC .L1X A4,B4,A4
@@ -308,6 +355,12 @@ class ResetTests(unittest.TestCase):
         _, next_base, loaded = sample_probe(end, 700)
         self.assertEqual({v for _, v in loaded}, {700})
         self.assertEqual({next_base, base}, {0x8000CE54, 0x8000D294})
+        quiet = replay(latest, waveform("quiet", 2208000, 12000), 3)
+        tones = replay(latest, waveform("c-tones", 2208000, 12000), 3)
+        self.assertEqual((quiet.frames, tones.frames), (3, 3))
+        self.assertNotEqual(tones.native_contribution_sum, quiet.native_contribution_sum)
+        self.assertEqual(quiet.matching_reads, tones.matching_reads)
+        self.assertEqual((tones.replies, tones.candidate), ((), 0))
         stalled, wire, _ = continuous(cpu, transfer, pointers=MATCHING_POINTERS, deliver=False)
         self.assertEqual(wire, replies)
         self.assertEqual(word(stalled, DMA_ARMED), 1)

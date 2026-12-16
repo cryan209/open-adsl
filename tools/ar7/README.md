@@ -212,3 +212,24 @@ from alternating buffers at `0x8000ce54` and `0x8000d294`. The sample
 probe checks zero and both polarities; injecting the other channel does
 not change those loads. This proves the modeled sample path reaches
 native instructions, not the physical port, codec clock, or G.hs.
+
+### Acquisition from waveform input
+
+```sh
+python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
+    --frames 240 --cases c-tones quiet offset pilot
+```
+
+The input spans all 544 signed samples of each alternating bank. At the
+2.208 MS/s bench clock, the A43 three-tone waveform drives the unchanged
+guest from state 4 into 5, 6 and 7 on frames 64, 120 and 139. The first 150
+frames of silence and the one-bin-offset control find no candidate and
+take the state-4 retry path instead. A single bin-64 pilot also passes
+the first gate, so it is not proof of G.hs recognition. The original
+state-7 routine runs, but no negotiation reply or Showtime is observed.
+The modeled rate is a bench input, not a recovered clock measurement.
+
+The source-only probe reports exact load matches, native accumulator
+writes and candidate decisions separately from state changes and host
+mailbox replies. It does not supply detector results or skip the boot
+timer.
