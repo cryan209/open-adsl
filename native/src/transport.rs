@@ -86,3 +86,56 @@ pub unsafe extern "C" fn oa_vdsl_deinterleave(
     }
     produced
 }
+
+/// Consume a G.dmt line-byte block. A row remains in flight for at most
+/// depth+1 codewords, so a depth+1 row ring suffices for partial codewords.
+/// The caller provides a zeroed ring and erasure flags and keeps both between
+/// calls. Completed rows are emitted at their padded width, then cleared.
+/// Positions contains [next line slot, next incomplete codeword].
+#[no_mangle]
+pub unsafe extern "C" fn oa_gdmt_deinterleave(
+    n: usize, input: *const u8, erased: i32, width: usize, depth: usize,
+    inverse: usize, npads: usize, pads: *const u8, ring: *mut u8,
+    flags: *mut u8, positions: *mut usize, cap: usize, out: *mut u8,
+    out_flags: *mut u8,
+) -> usize {
+    let input = slice::from_raw_parts(input, n);
+    let pads = slice::from_raw_parts(pads, npads);
+    let rows = depth + 1;
+    let ring = slice::from_raw_parts_mut(ring, width * rows);
+    let flags = slice::from_raw_parts_mut(flags, rows);
+    let pos = slice::from_raw_parts_mut(positions, 2);
+    let out = slice::from_raw_parts_mut(out, cap * width);
+    let out_flags = slice::from_raw_parts_mut(out_flags, cap);
+    let (mut t, mut next, mut taken, mut produced) = (pos[0], pos[1], 0, 0);
+    loop {
+        let i = (t % width) * inverse % width;
+        let offset = depth * i;
+        let j = (t as isize - offset as isize) / width as isize;
+        let pad = pads[j.rem_euclid(npads as isize) as usize] as usize;
+        if i >= pad {
+            if taken == n {
+                break;
+            }
+            if j >= next as isize {
+                let row = j as usize % rows;
+                ring[row * width + i] = input[taken];
+                flags[row] |= (erased != 0) as u8;
+            }
+            taken += 1;
+        }
+        t += 1;
+        if t > next * width + depth * (width - 1) {
+            let row = next % rows;
+            let ready = &mut ring[row * width..(row + 1) * width];
+            out[produced * width..(produced + 1) * width].copy_from_slice(ready);
+            ready.fill(0);
+            out_flags[produced] = std::mem::take(&mut flags[row]);
+            next += 1;
+            produced += 1;
+        }
+    }
+    pos[0] = t;
+    pos[1] = next;
+    produced
+}

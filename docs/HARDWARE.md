@@ -140,3 +140,29 @@ isolated local pair, never a connected telco pair.
 
 The OpenADSL PHY currently lacks a verified duplex ADC/DAC connection to
 a line interface, so step 3 is not runnable with the repository alone.
+
+## CPU budget before a copper test
+
+The optional native library accelerates the host DSP without changing how the
+Nokia firmware participates in training. Reproduce the 4 MiB downstream /
+1 MiB upstream PCM run (Python 3.9+, Unicorn and an R04 fixture):
+
+```sh
+cargo build --release --manifest-path native/Cargo.toml
+rom=specs/pdfs/dsl-cpe/local/legacy/nokia/mrouter/Gx1x2230.R04
+python3 -m tools.nokia.transfer_bench "$rom" \
+  --down-bytes 4194304 --up-bytes 1048576 --superframes 650
+```
+
+Set `OPEN_ADSL_NATIVE=0` for the Python reference. The benchmark verifies
+the ordered AAL5 packets, CRC/error counters and full payload hashes. On the
+Mac, 650 Showtime superframes (~11.05 s on the line) plus initialization
+ran in 53 s with the Rust kernels versus 386 s without them; both passed
+at 7,616/1,024 kbps with the same hashes. These are offline two-endpoint
+measurements, not I/O deadline or interoperability results. The fixture
+uses the lab-only Nokia pilot tolerance.
+
+For copper, measure the exchange-side processing separately: timestamp
+full-duplex sample blocks on the converter side and check both the latency
+distribution and dropped/late blocks. A fast offline run alone cannot show
+that the system will meet those deadlines.
