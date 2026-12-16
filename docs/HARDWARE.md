@@ -157,7 +157,7 @@ python3 -m tools.nokia.transfer_bench "$rom" \
 Set `OPEN_ADSL_NATIVE=0` for the Python reference. The benchmark verifies
 the ordered AAL5 packets, CRC/error counters and full payload hashes. On the
 Mac, 650 Showtime superframes (~11.05 s on the line) plus initialization
-ran in 41 s with the Rust kernels versus 386 s without them; both passed
+ran in 33 s with the Rust kernels versus 386 s without them; both passed
 at 7,616/1,024 kbps with the same hashes. These are offline two-endpoint
 measurements, not I/O deadline or interoperability results. The fixture
 uses the lab-only Nokia pilot tolerance.
@@ -165,10 +165,12 @@ uses the lab-only Nokia pilot tolerance.
 Pass `--cpu-budget` to measure steady-state CPU time by 69-symbol block.
 The fused coded transmitter keeps the spectrum and PSD statistics in Rust;
 the clipping and arbitrary-clock paths still use the reference interface.
-On the 5 MiB transfer the exchange-side TX+RX mean was 16.70 ms per 17 ms
-block, but the 95th percentile was 24.58 ms. This excludes simulated line
-processing and hardware I/O. Meeting the average is not enough to claim
-that the line can run without gaps.
+Before the native AAL5 CRC, the exchange-side TX+RX mean was 16.70 ms per
+17 ms block (p95 24.58 ms). With the native CRC the mean was 10.68 ms
+(p95 11.05 ms, max 11.56 ms; 0/649 measured blocks over budget). The
+software remote endpoint is still slower than real time. This excludes
+simulated line processing, the first block, hardware I/O and scheduler
+waits. It does not prove continuity on copper.
 
 For copper, measure the exchange-side processing separately: timestamp
 full-duplex sample blocks on the converter side and check both the latency

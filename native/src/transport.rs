@@ -169,3 +169,32 @@ pub unsafe extern "C" fn oa_gdmt_interleave(
     }
     produced
 }
+
+const fn aal5_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut c = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            c = (c << 1) ^ if c & 0x8000_0000 != 0 { 0x04c1_1db7 } else { 0 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static AAL5_CRC_TABLE: [u32; 256] = aal5_crc_table();
+
+/// AAL5 CPCS CRC-32, non-reflected input and output.
+/// The input must hold n bytes.
+#[no_mangle]
+pub unsafe extern "C" fn oa_aal5_crc32(n: usize, input: *const u8) -> u32 {
+    let mut crc = !0u32;
+    for &byte in slice::from_raw_parts(input, n) {
+        crc = (crc << 8) ^ AAL5_CRC_TABLE[((crc >> 24) as u8 ^ byte) as usize];
+    }
+    !crc
+}

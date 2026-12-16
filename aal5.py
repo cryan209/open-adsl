@@ -4,6 +4,7 @@ The bench carries opaque packets without adding a network encapsulation.
 See RFC 2684 section 4 for the Common Part format.
 """
 import atm
+import dmt
 
 PAYLOAD = atm.CELL - atm.HEADER
 MAX_PACKET = 65535
@@ -13,6 +14,10 @@ MAX_PDU = ((MAX_PACKET + TRAILER + PAYLOAD - 1) // PAYLOAD) * PAYLOAD
 
 def crc32(data):
     """MSB-first CRC-32 with initial and final complements."""
+    lib = dmt.native()
+    if lib is not None:
+        packed = bytes(data)
+        return lib.oa_aal5_crc32(len(packed), packed)
     crc = 0xffffffff
     for byte in data:
         crc ^= byte << 24

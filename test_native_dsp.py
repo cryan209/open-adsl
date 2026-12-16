@@ -340,6 +340,16 @@ class NativeG992Tests(unittest.TestCase):
                         self.assertAlmostEqual(p, reference.psd()[k], delta=1e-12)
                 self.assertEqual(fast.report(), reference.report())
 
+    def test_aal5_crc(self):
+        from aal5 import MAX_PDU, crc32
+
+        rng = random.Random(48)
+        self.assertEqual(crc32(b"123456789"), 0xFC891918)
+        for size in (0, 1, 47, 48, 576, 1500, 4096, MAX_PDU):
+            data = rng.randbytes(size)
+            native, reference = both(lambda: crc32(data))
+            self.assertEqual(native, reference, size)
+
     def test_reed_solomon_and_crc(self):
         import gdmt_data
         import rs
