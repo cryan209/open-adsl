@@ -334,3 +334,13 @@ XOR, now covered both by an instruction test and by a direct comparison
 of the original firmware CRC helper against the bench's G.hs FCS.
 This is evidence of entering native frame generation, not evidence of an
 emitted or accepted CRC-valid capability segment.
+
+After the aligned third peer flag, the guest entered the next local
+handshake substate. It constructed a native CLR capability request with
+a matching CRC-16 (stored FCS bytes `27 b0`). The request advertises
+Annex A with R-ACK1 and ATM, as well as an unsupported mode which the
+bench ignores. The parser now accepts a clear CL/CLR Silent Period bit,
+per G.994.1 (06/99), Table 10. The experimental `--negotiate` switch
+queues capability replies only after the peer validates a full CRC from
+samples. Building the CLR in guest memory does not prove it was decoded
+by the peer or that the modem reached training.

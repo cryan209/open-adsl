@@ -114,15 +114,15 @@ def decode_modes(segment):
         raise ValueError("ACK(1) contains only type and revision")
 
     if message is Message.MS:
-        position, npar = 2, 0x80
+        position, supported_npar = 2, (0x80,)
     else:
-        position, npar = 10, 0x84  # Skip the vendor ID.
-    expected = EMPTY_PARAMETERS + bytes([npar])
+        position, supported_npar = 10, (0x80, 0x84)  # Silent-period option may be clear.
     # G.994.1 (1999) Table 8, §9.5. Bit 7 announces trailing
     # non-standard blocks. They are not standard mode advertisements.
     identification = segment[position:position + 3]
-    nonstandard = identification == bytes([0xc0, 0x80, npar])
-    if not nonstandard and identification != expected:
+    nonstandard = identification[:2] == b"\xc0\x80"
+    if (len(identification) != 3 or identification[2] not in supported_npar
+            or not (nonstandard or identification[:2] == EMPTY_PARAMETERS)):
         raise ValueError("unsupported identification or standard parameters")
     rest = segment[position + 3:]
     # Each SPar(1) octet adds seven mode bits. Visit advertised

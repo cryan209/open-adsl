@@ -11,7 +11,8 @@ from pathlib import Path
 from struct import pack
 
 from dmt import python_fft
-from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal
+from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
+from ghs_negotiation import DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
 
 from .activation import run
@@ -187,6 +188,49 @@ class PostSilencePeer:
         return octet_phase(values, (frame - self.changed) * len(values), rate, octet)
 
 
+class CapabilityPeer(PostSilencePeer):
+    """Respond to independently validated G.hs messages, on flag boundaries."""
+
+    def __init__(self, flag_delay_blocks):
+        super().__init__("duplex", flag_delay_blocks)
+        self.negotiation = Negotiation("c", DEFAULT_CAPABILITIES)
+        self.wire = bytearray()
+        self.phase_signs = []
+        self.last_octet = 0
+        self.negotiation.start(0)
+
+    def receive_segment(self, next_frame, segment, heard):
+        if self.signal is not Signal.C_FLAG or next_frame < self.changed:
+            return
+        self.negotiation.heard = heard
+        # In the packed 512-sample path, one G.hs octet spans 64 grid blocks.
+        slot = (next_frame - self.changed + 63) // 64
+        self.last_octet = max(slot, self.last_octet)
+        for reply in self.negotiation.receive(next_frame, segment):
+            self.wire.extend(bytes([FLAG]) * (self.last_octet - len(self.wire)))
+            self.wire.extend(frame_ghs(reply))
+            self.last_octet = len(self.wire)
+        phase = self.phase_signs[-1] if self.phase_signs else 1
+        for octet in self.wire[len(self.phase_signs) // 8:]:
+            for bit in range(8):
+                if octet & (1 << bit):
+                    phase = -phase
+                self.phase_signs.append(phase)
+
+    def emit(self, values, frame, rate):
+        if not self.wire or self.signal is not Signal.C_FLAG or frame < self.changed:
+            return super().emit(values, frame, rate)
+        if len(values) != 512 or rate != 2 * FS:
+            raise ValueError("G.hs transaction transmission needs packed FFT timing")
+        symbol = (frame - self.changed) // 8
+        if symbol < len(self.phase_signs):
+            phase = self.phase_signs[symbol]
+        else:
+            bit = (symbol - len(self.phase_signs)) % 8
+            phase = self.phase_signs[-1] * (-1 if sum((FLAG >> b) & 1 for b in range(bit + 1)) % 2 else 1)
+        return values if phase > 0 else tuple(-v for v in values)
+
+
 @dataclass(frozen=True)
 class Result:
     frames: int
@@ -209,11 +253,12 @@ class Result:
     downstream_events: tuple
     upstream_segments: tuple
     native_rx_octets: tuple
+    transaction_events: tuple
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=20000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
-           handshake=None, fft_input=False, flag_delay_blocks=0):
+           handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -230,7 +275,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
     effective_onset = None if respond_to_tx else onset
     reason = "frame count reached"
     upstream = UpstreamMonitor()
-    peer = PostSilencePeer(handshake, flag_delay_blocks) if handshake else None
+    if negotiate and (handshake != "duplex" or not fft_input):
+        raise ValueError("transaction peer requires duplex FFT input")
+    peer = (CapabilityPeer(flag_delay_blocks) if negotiate else
+            PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
     for frame in range(frames):
         del cpu.trace[:]
         del cpu.probe_reads[:]
@@ -277,6 +325,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
         observed = upstream.observe(frame + 1, emitted)
         if peer is not None and effective_onset is not None:
             peer.observe(frame + 1, observed)
+            if negotiate and upstream.receiver.segment is not None:
+                peer.receive_segment(frame + 1, upstream.receiver.segment, upstream.receiver.heard)
         if any(emitted):
             if first_silence and not first_restart:
                 first_restart = frame + 1
@@ -297,6 +347,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
             tx_nonzero += sum(v != 0 for v in emitted)
         if state != last_state:
             transitions.append((frame + 1, last_state, state))
+            if negotiate and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
+                reason = "guest left the G.hs FFT states"
             last_state = state
         wire = mailbox_replies(cpu)
         if wire != last_replies:
@@ -308,7 +360,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=2
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
                   0 if effective_onset is None else effective_onset + 1, tuple(upstream.events), tuple(peer.events) if peer else (),
-                  tuple(upstream.segments), tuple(native_octets))
+                  tuple(upstream.segments), tuple(native_octets),
+                  tuple(peer.negotiation.trace) if negotiate else ())
 
 
 def boot(image):
@@ -348,11 +401,15 @@ def main():
                    help="probe the G.hs decoder with packed RX FFT pairs in states 9–11")
     p.add_argument("--flag-delay-blocks", default=0, type=int, choices=range(65),
                    metavar="0–64", help="hold GALF across additional blocks before C-FLAG")
+    p.add_argument("--negotiate", action="store_true",
+                   help="reply to CRC-valid G.hs capability messages")
     args = p.parse_args()
     if not 1 <= args.frames <= 2600 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
         p.error("require 1–2600 frames with onset and phase change inside replay")
     if args.handshake and (not args.respond_to_tx or args.phase_case != ["steady"]):
         p.error("a handshake needs --respond-to-tx without scripted phase changes")
+    if args.negotiate and (args.handshake != "duplex" or not args.fft_input):
+        p.error("--negotiate needs --handshake duplex and --fft-input")
     cpu = boot(parse(args.image.read_bytes()))
     print("Original overlay ready at state 4, without skipped frames.", flush=True)
     for case in args.cases:
@@ -361,7 +418,8 @@ def main():
                             onset=args.onset, samples=args.block_size, phase_case=phase_case,
                             phase_after=args.phase_after, rate=args.rate,
                             respond_to_tx=args.respond_to_tx, handshake=args.handshake,
-                            fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks)
+                            fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
+                            negotiate=args.negotiate)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
