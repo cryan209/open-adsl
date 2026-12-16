@@ -157,7 +157,7 @@ def capture_rate_ra(probe, option, attenuation):
         n.cpu.mem_write(channel + 0x48, saved)
 
 
-def capture_rate1(messages):
+def capture_rate1(messages, *, timer_irq=False):
     """Run the original builder and drain its transmit FIFO one word at a time."""
     from struct import pack
     from unicorn import UC_HOOK_MEM_WRITE
@@ -172,7 +172,7 @@ def capture_rate1(messages):
     cap_slot, fifo_slot, timer_slot = itf + 8, itf + 0xEC, itf + 0xC0
     caps = messages.caps if messages.shared_capabilities else n._alloc(0x500)
     queue, control, data, timer, timer_regs = (
-        n._alloc(size) for size in (0x20, 4, 4, 0xD4, 8))
+        n._alloc(size) for size in (0x20, 4, 4, 0xF4, 8))
     saved_slots = tuple((slot, n._r32(slot)) for slot in (cap_slot, fifo_slot, timer_slot))
     words = []
 
@@ -223,6 +223,10 @@ def capture_rate1(messages):
         header = R_MSG1.decode(check_crc(bits[400:], "native R-CRC2"), "R-MSG1")
         if wire[4:48] != encode_r_rates1(decode_c_rates(messages.checks[-1].payload[4:124])):
             raise RuntimeError("native R-RATES1 does not echo the accepted upstream offers")
+        if timer_irq:
+            from .training_timer import expire_rate1_timer
+
+            messages.rate1_expiry = expire_rate1_timer(n, itf, timer, timer_regs, len(wire) * 8)
         return wire, header
     finally:
         n.cpu.hook_del(hook)

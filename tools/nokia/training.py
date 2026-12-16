@@ -92,6 +92,9 @@ class NativePilot:
             word = cpu.reg_read(arm.UC_ARM_REG_R1)
             power = unpack("<f", pack("<I", word))[0] / ADC_SCALE**2
             native._return(_float_word(10 * log10(power) if power > 0 else -1000))
+        elif address == SUBSCRIBE_EVENT and cpu.reg_read(arm.UC_ARM_REG_R0):
+            # A later checkpoint can provide the real IRQ dispatcher.
+            return
         else:
             names = {CANCEL_TIMEOUT: "cancel pilot timeout",
                      SUBSCRIBE_EVENT: "subscribe training monitor",
@@ -151,12 +154,15 @@ class NativePilot:
 def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_delay=511,
         monitor=False, native_reverb=False, native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
-        native_rate_ra=False, native_rate1=False, shared_capabilities=False, **options):
+        native_rate_ra=False, native_rate1=False, shared_capabilities=False,
+        native_rate1_timer=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
     if allow_nokia_pilot and not native_rbg:
         raise ValueError("Nokia pilot compatibility is only for unmodified native R-B&G")
+    if native_rate1_timer and not native_rate1:
+        raise ValueError("native first-rate timer requires native R-RATES1")
     native_final |= native_rbg
     handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
                                 noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
@@ -188,7 +194,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         detector.rate1_replies = []
 
         def rate1_reply():
-            result = capture_rate1(detector.messages)
+            result = capture_rate1(detector.messages, timer_irq=native_rate1_timer)
             detector.rate1_replies.append(result)
             return result[0]
 
@@ -266,13 +272,14 @@ def main():
     parser.add_argument("--native-rate-ra", action="store_true", help="transmit native R-MSG-RA/R-RATES-RA and both CRCs")
     parser.add_argument("--native-rate1", action="store_true", help="transmit native R-RATES1/R-MSG1 and both CRCs")
     parser.add_argument("--shared-capabilities", action="store_true", help="share the native capability container across training")
+    parser.add_argument("--native-rate1-timer", action="store_true", help="exercise the original first-rate timer IRQ")
     args = parser.parse_args()
     result, pilot = run(late_slot1(args.rom.read_bytes()), monitor=args.monitor,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
                         native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1,
-                        shared_capabilities=args.shared_capabilities)
+                        shared_capabilities=args.shared_capabilities, native_rate1_timer=args.native_rate1_timer)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
     if args.monitor:
@@ -302,6 +309,8 @@ def main():
                       f"RMS data gain {probe.reply.rms_gain}; data tones match: {probe.reply.data_tones_match}")
     if args.native_rate1:
         print(f"Native R-MSG1: {[header for _, header in pilot.rate1_replies]}")
+    if args.native_rate1_timer:
+        print(f"Native timer IRQ: {getattr(pilot.messages, 'rate1_expiry', None)}")
     if args.native_rate_ra:
         print(f"Native R-MSG-RA: {[header for _, header in pilot.rate_ra_replies]}")
     if args.native_rate2:

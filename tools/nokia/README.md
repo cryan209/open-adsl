@@ -526,3 +526,27 @@ direction without frame CRC errors or uncorrectable blocks. The
 advertised upstream limit remains 14 bits per tone: 544 kbps was a
 line/offer result, not a firmware rate ceiling. Neither result establishes
 rates on physical copper.
+
+### First-rate timer interrupt checkpoint
+
+Add `--native-rate1-timer` with `--native-rate1`. After serializing the
+58-byte first reply (464 one-bit symbols), the bench advances a logical
+symbol counter to the original timer compare, 474. The guest registration
+(`0x11914`) and IRQ dispatcher (`0x11a28`) post a native deferred event.
+The harness queues it at the RTOS boundary and runs the guest event's
+virtual method. Through the fixed-pilot callback at `0x2b408`, the guest
+writes the counter-reload command `0x8000`. No event is posted early, and
+the masked interrupt cannot post a second event. This is a timer/IRQ
+checkpoint, not a native sample clock or a complete transition to MEDLEY.
+
+### Strict pilot gain remains unresolved
+
+With shared capabilities the strict peer reads an unchanged CRC-valid
+R-B&G with b=0 and gain 483 on tone 64. The native idle-tone path
+(`0x9b4a`) writes Q4 gain −8 before quantization. The 217 loaded data tones
+in the default adaptive run give RMS gain 528; their geometric mean is
+about 521 and their arithmetic mean about 524. Neither mean explains
+the advertised pilot value. The builder's inactive-pilot branch would
+emit fixed unity (512), not the measured RMS either. No strict fix is
+claimed: the compatibility option still changes only the simulated
+peer's acceptance threshold.

@@ -115,3 +115,28 @@ direction of payload affected. An acknowledged change only counts as applied
 at the switching boundary. A repeated ACK after a retry is counted separately
 as `ack_repeated`. A conflicting request counts as `refused`. Compare the two
 endpoints separately to avoid counting each successful change twice.
+
+## First physical 502T check
+
+Use a stock DSL-502T that supports G.dmt Annex A. Record its hardware
+revision and exact installed firmware before the test; the downloaded NZ
+Rev A image is a research fixture, not a flashing recommendation. Use an
+isolated local pair, never a connected telco pair.
+
+1. **Establish a hardware control.** On a stock lab DSLAM, choose Annex A,
+   G.dmt and a single ATM PVC with matching VPI/VCI and encapsulation.
+   Capture negotiated rates and line error counters, then confirm data
+   both directions. A DSL LED alone does not verify the ATM configuration.
+2. **Prove the sample interface.** Start with a passive isolated differential
+   capture of the stock control. Before transmitting, verify the line
+   interface's isolation, receive/transmit gain, polarity, clipping and
+   timebase in a local loopback. The software represents full-band G.dmt
+   Annex A downstream at 2.208 MS/s; do not substitute voice-rate audio.
+3. **Replace only the exchange side.** Hold the 502T, pair and ATM settings
+   constant. Try three cold starts and one deliberate loss-of-signal followed
+   by retrain. Save the actual handshake, negotiated rate, and frame/ATM
+   errors. Check independent pseudorandom payloads byte-for-byte in both
+   directions before and after retrain.
+
+The OpenADSL PHY currently lacks a verified duplex ADC/DAC connection to
+a line interface, so step 3 is not runnable with the repository alone.
