@@ -326,10 +326,18 @@ class MessageFieldTests(unittest.TestCase):
         messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
         n, manager = messages.native, messages.caps + 8
         word = lambda: unpack("<H", n.cpu.mem_read(messages.caps + 0x220, 2))[0]
-        # The firmware's G.hs-result setters, as select_itu_gdmt runs them:
-        # mode word 0x602, operation mode 2 (ITU G.dmt), trellis kept.
-        self.assertEqual((word(), n._call(0xC454, manager), n._r32(messages.caps + 0x210)), (0x0602, 1, 2))
+        # select_itu_gdmt: G.dmt in the Annex A mode set (caps + 0x28d), then
+        # the firmware's 0x13dbc/0xc2b0 and 0xc660. Mode word 0x402, operation
+        # mode 4 (ITU G.dmt, Annex A plan), trellis kept by the +0x290 profile.
+        self.assertEqual((word(), n._call(0xC454, manager), n._r32(messages.caps + 0x210)), (0x0402, 1, 4))
         self.assertTrue(n._call(0xBDA8, messages.caps + 0x10 + 21 * 16))
+        # The same mode in the Annex B set (caps + 0x29e) adds bit 0x200:
+        # 0x602 and operation mode 2, the Annex B carrier plan.
+        n.cpu.mem_write(messages.caps + 0x28D, b"\x00")
+        n.cpu.mem_write(messages.caps + 0x29E, b"\x02")
+        n._call(0x13DBC, messages.caps)
+        n._call(0xC660, manager, 1)
+        self.assertEqual((word(), n._r32(messages.caps + 0x210)), (0x0602, 2))
         # The T1.413 branch, taken when the ITU bit is clear (the old bench
         # word 0x0200), writes 0x22 from 0xc5e8 into m28-m35: bits 29 and 33.
         n.cpu.mem_write(messages.caps + 0x220, pack("<H", 0x0200))

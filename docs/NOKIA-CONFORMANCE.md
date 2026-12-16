@@ -66,21 +66,33 @@ with reserved bits 29 and 33 set. The bench now applies the G.hs result
 the way the firmware's own handler (`0x1f0e4`) does, in
 `select_itu_gdmt`:
 
-1. `caps + 0x28d` = 0 (no T1.413 modes) and `caps + 0x29e` = 2 (G.hs
-   selected G.dmt), then `0x13dbc`, which resets the capability manager
-   and calls `0xc2b0`. That sets the mode word to `0x0602`.
-2. `0xc660(manager, 1)` sets operation mode 2 (ITU G.dmt).
+1. `caps + 0x28d` = 2 (G.dmt in the Annex A mode set) and `caps + 0x29e`
+   = 0 (no Annex B modes), then `0x13dbc`, which resets the capability
+   manager and calls `0xc2b0`. That sets the mode word to `0x0402`.
+2. `0xc660(manager, 1)` sets operation mode 4 (ITU G.dmt, Annex A).
 
-Operation mode 2 turns trellis (capability 21) off unless bit 0 of the
-operator-profile word at `caps + 0x2a2` is set. The firmware only reads
-that block, which the host supplies. The bench sets the bit, which keeps
+`0xc2b0` adds bit `0x200`, the Annex B carrier plan, when the Annex B set
+is non-empty, and `0xc660` then picks operation mode 2 (`0x602`) instead
+of 4. The firmware's mode-request handler `0x2c950` (referenced from the
+table at `0x28ccc`) also sets operation mode 4 directly for request 4,
+through `0xbfa4` at `0x2cadc`. The mode setter's literals give the words:
+mode 1 `0x201` (T1.413 with `0x200`), mode 2 `0x602`, mode 4 `0x402` and
+mode 6 `0x508` (ITU, Lite).
+
+Operation mode 4 turns trellis (capability 21) off unless bit 0 of the
+operator-profile word at `caps + 0x290` is set (mode 2 reads
+`caps + 0x2a2`). It also turns capability 6 off (`0xc254`).
+The firmware only reads that block, which the host supplies. The bench sets the bit, which keeps
 the trellis offer the earlier runs made. Trellis in G.992.1 is agreed in
 C-MSG1/R-MSG1, not in G.hs, so this is a profile choice, not a negotiated
 value. Link rates and every other pinned training value are unchanged.
 
 `MessageFieldTests` in `test_nokia_conformance.py` pins the mode
-word, the operation mode and the T1.413 constant. No T1.413 text is in
-`sp### Bmax and K in R-MSG-RA
+word, the operation mode for both annex sets and the T1.413 constant.
+No T1.413 text is in `specs/`, so what that standard assigns to m28–m35
+is not checked here.
+
+### Bmax and K in R-MSG-RA
 
 10.9.2.8 gives an equality, Bmax = 8 × (K + R/S) + roundup(ncloaded/2) + 4 = Σbi,
 when both ends support trellis. The firmware sends Bmax 3010 and K 361
@@ -115,9 +127,6 @@ The 9 bits come from two separate departures:
 
 `test_r_msg_ra_k_omits_overhead_bytes` in `test_nokia_conformance.py`
 runs `0x2e48c` and `0x15470` directly and pins both.
-
-, so the link is unaffected. K implies 3001 bits,
-9 fewer than Bmax.
 
 ### Pilot gain
 
@@ -193,13 +202,11 @@ transmitted. G.992.1 Annex A allows upstream on carriers up to 31, and
 A.2.4.3.1 has the firmware train them in R-REVERB1, so a C-B&G that loads
 them is valid.
 
-The bench clears bit `0x200` around the plan-dependent calls (`_full_rate_annex_a`
-and the TX constructor) because `select_itu_gdmt` leaves the word at
-`0x602`. The firmware's own `0xc2b0` sets `0x200` for any G.hs
-selection, and `0xc660` then picks operation mode 2. The firmware also
-has a direct route to operation mode 4 (`0x402`), through `0xbfa4` at
-`0x2cadc` in an event handler. Which G.hs results reach that route is
-not traced. `test_carrier_plan_getters` in `test_nokia_conformance.py`
+In native dispatch the firmware is in operation mode 4 (`0x402`), so
+these getters already give the Annex A plan. The bench still clears bit
+`0x200` around the plan-dependent calls (`_full_rate_annex_a` and the TX
+constructor) for its standalone checkpoints, which start from a `0x0200`
+template. `test_carrier_plan_getters` in `test_nokia_conformance.py`
 pins both rows of the table.
 
 ## What the audit cannot judge

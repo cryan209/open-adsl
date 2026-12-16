@@ -156,7 +156,8 @@ class NativeFinalMessages:
             if self.messages.dispatcher:
                 self.messages.dispatcher.supervisor.tx = tx
                 # The runtime mapper calls the same carrier-range getters
-                # again. Keep the Annex A plan that allocated the TX rows.
+                # again. Keep the Annex A plan that allocated the TX rows
+                # (already so in dispatch, where the firmware is in mode 4).
                 original_annex &= ~0x200
             self.checks.append(FinalCheck("accepted", backup, (lo, hi), payload))
             return msg, tuple(table)
