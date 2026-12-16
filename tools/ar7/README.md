@@ -472,3 +472,28 @@ saw the DSP write state 116 at frame 37651 before the interrupt stopped
 at PC `0x375c` on the unmodeled hardware read `0x02000308`. Sustained
 data transfer, a modem-side link-up notification and copper operation
 remain unverified.
+
+### Data-mode interrupt after the 502T's rate exchange
+
+A separate diagnostic resumed the frame-37673 checkpoint with the existing
+synthetic DSP-RAM and peripheral fixtures. The exact stop without an
+additional reply is PC `0x5070`, reading `0x02010008` (32 bits). An
+explicit test reply of zero allows the interrupted frame to return; replies
+of one and all-ones also return. This is not an identification of the
+hardware reset value. Without an explicit `0x02090148` byte reply the
+next frame stops on that read at PC `0x5620`. Byte replies of 0, 1, 128
+and 255 all let four consecutive data-frame interrupts return in state 116
+with identical TX samples for the same input.
+
+The guest arms `0x8000e901` with 35 bytes and `0x8000e951` with
+238 bytes. Those are the negotiated upstream and downstream byte budgets
+per data symbol (1120 and 7616 kbit/s respectively at 4000 data symbols/s).
+On three runs of the same interrupted frame, the guest read the injected
+35-byte upstream test pattern. All three runs returned 136 TX samples,
+including the prefix, and the sample streams differed. This establishes a
+native data-buffer-to-line-samples path for one symbol; it does not prove
+correct coding, peer payload decode, ATM transfer, or link-up notification.
+
+`tools/ar7/data_dma.py` identifies both buffers from the guest's observed
+register writes and rejects incomplete or stale descriptors. Its ordinary
+unit tests use captured register values only and do not need the firmware.
