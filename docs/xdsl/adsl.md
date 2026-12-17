@@ -2,7 +2,7 @@
 
 # ADSL, ADSL2 and ADSL2+
 
-The **A** means *asymmetric*: more capacity is normally available towards the subscriber. On a shared voice line, analogue calls occupy the bottom of the spectrum. A filter keeps DSL energy out of the telephone and stops the phone's changing electrical load from disturbing DSL. The modem must see the DSL frequencies, so it doesn't go behind the phone's low-pass filter. See [why the original power mask protects V.90 and what else the filter may need to pass](telephone-coexistence.md).
+The **A** means *asymmetric*: more capacity is normally available towards the subscriber. On a shared voice line, analogue calls occupy the bottom of the spectrum. A filter keeps DSL energy out of the telephone and stops the phone's changing electrical load from disturbing DSL. The modem must see the DSL frequencies, so it doesn't go behind the phone's low-pass filter. See [splitters and microfilters](splitters.md) for what that filter must do and why every phone needs one. See [why the original power mask protects V.90 and what else the filter may need to pass](telephone-coexistence.md).
 
 ## What changed between generations?
 

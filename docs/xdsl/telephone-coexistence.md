@@ -39,4 +39,4 @@ A simplified diagram often leaves the space between 4 kHz and the first DSL data
 - **Europe:** G.992.1 §E.1.9 specifies 12 or 16 kHz pulse metering, ±1%, with less than 3 dB splitter insertion loss in 200 Ω. These were signals for metering calls.
 - **Japan:** §E.4.3.2 lists 16 kHz metering, 7.8 kHz OVS signals and OFFTALK services extending to 7 kHz. It leaves detailed measurement methods for further study.
 
-That's why “pass speech and reject everything above 4 kHz” isn't a universal splitter design. Which services must survive depends on the local telephone network.
+That's why “pass speech and reject everything above 4 kHz” isn't a universal splitter design. Which services must survive depends on the local telephone network. See [the Annex E reference designs](splitters.md) for a European filter that passes metering.
