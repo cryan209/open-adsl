@@ -62,7 +62,7 @@ The survey reads each archive in memory, pulls `co_flash_data` out of the DMT4 h
 - **DMT4:** ADI, from the `ADI 2183` messages and the flash format above.
 - **DMT4F and DMT4FI:** Alcatel, from SACHEM-specific functions and C++ G.hs capability classes.
 - **DMT8G, DMT8C, DMT8XA/XB/XC:** Globespan. Each prints a "Globespan Firmware Version" status block and uses `GTI_` configuration items, including Annex C pilot and TTR (TCM-ISDN timing) settings in DMT8C and DMT8XA/XB/XC.
-- **DMT8A4:** Texas Instruments. Its status header reads `DMT8TI`, it reads a register "from AC5", and it loads three images from flash: `dmt8a4co.stm` (`14-POTS`, the modem), `dmt8a4oa.stm` (`10-OAM`) and `dmt8a4od.stm` (`12-DIAG`). The host also has an ISDN modem load ID, but no ISDN image ships. AC5 is the name in the string, not a verified part number.
+- **DMT8A4:** Texas Instruments. Its status header reads `DMT8TI`, it reads a register "from AC5", and it loads three images from flash: `dmt8a4co.stm` (`14-POTS`, the modem), `dmt8a4oa.stm` (`10-OAM`) and `dmt8a4od.stm` (`12-DIAG`). The host also has an ISDN modem load ID, but no ISDN image ships. The same host object names the part: `TNETD5800 Load Process Failed` and `TNETD5800 Management Interface Test Done with ERROR`. AC5 is the name the diagnostics use for it.
 
 ### DMT8A4 `.stm` header
 
@@ -107,7 +107,7 @@ After the 32-byte header and the version and date strings, each image holds a ta
 | Data space, `0x8000xxxx` | 78 records | 33 records |
 | Peripheral registers | DMA (`0x01840000`, 0x74 bytes), McBSP0 and McBSP1 (0x20 bytes each from SPCR), interrupt selector (0xC bytes: MUXH, MUXL, EXTPOL), and 0x20 bytes at `0x01a40008` (unidentified) | None |
 
-The register records have exactly the extents of the TMS320C620x/C670x peripheral blocks in TI's [peripherals reference (SPRU190)](https://www.ti.com/lit/ug/spru190d/spru190d.pdf). Separate program space at `0x0` and data space at `0x80000000` matches the C620x memory map 1, and the program extent exceeds 64 KB. Together these make a C620x-class core the best fit. That is an inference from addresses; AC5 is still not a verified part number.
+The register records have exactly the extents of the TMS320C620x/C670x peripheral blocks in TI's [peripherals reference (SPRU190)](https://www.ti.com/lit/ug/spru190d/spru190d.pdf). Separate program space at `0x0` and data space at `0x80000000` matches the C620x memory map 1, and the program extent exceeds 64 KB. Together these make a C620x-class core the best fit for the TNETD5800's DSP. That is an inference from addresses, not from a TI data sheet for the TNETD5800.
 
 ### Start-up
 
@@ -163,7 +163,7 @@ The coefficient sets mostly contain two symmetric triples `(b, c, b)`, the shape
 
 The selection routine runs from `0x9f80` to `0xa260`:
 
-1. It interpolates a value from two halfword tables at `0x80009f18` and `0x80009f58`, clamps it to 0–30000, stores it and reports it as `LUP`.
+1. It estimates the loop length, clamps it to 0–30000 and reports it as `LUP` (see [LUP is a loop length in feet](#lup-is-a-loop-length-in-feet)).
 2. It reads a halfword from the line's state and maps it to a far-end class mask. The codes match the T1.413 vendor IDs that the [M1122 firmware study](../../docs/NOKIA-CONFORMANCE.md#peer-vendor-workarounds) pairs with G.994.1 provider codes:
 
 | Far-end code | Vendor (from the M1122 study) | Mask | Presets eligible besides `ALL` |
@@ -171,15 +171,49 @@ The selection routine runs from `0x9f80` to `0xa260`:
 | `0x1c` | Analog Devices | `0x11` | ADI |
 | `0x22` | Alcatel | `0x05` | ALCA; also sets line-class bit 8 |
 | `0x39` | Globespan | `0x09` | GSI |
-| `0x10` | Not identified here | `0x21` | SHRTPAIR |
-| `0x4f` | Not identified here | `0x05` | ALCA; also sets line-class bit 8 |
-| `0xaa` | Not identified here | `0x05` | ALCA except `MID ALCA`; sets line-class bit 4, which no entry uses |
-| `0x04` | Not identified here | `0x03` | None by far-end bit |
+| `0x10` | PairGain Technologies | `0x21` | SHRTPAIR |
+| `0x4f` | Alcatel Microelectronics | `0x05` | ALCA; also sets line-class bit 8 |
+| `0xaa` | Not in the 1998 list | `0x05` | ALCA except `MID ALCA`; sets line-class bit 4, which no entry uses |
+| `0x04` | Texas Instruments | `0x03` | None by far-end bit |
 | Anything else | | `0x01` | None |
 
 3. Starting at entry 2, so never choosing `SNGLTONE` or `PARATEST`, it takes the first entry whose far-end bit is in the mask, whose line class matches, and whose limits contain `LUP`. It stores the index and reports it as `TXF`.
 
-Vendor-specific presets come before the generic `ALL` rows, so a recognised ADI, Alcatel or Globespan modem gets its own filter where one covers its `LUP`. This is the exchange-side counterpart of the per-vendor workarounds in the Alcatel-based M1122. In New Zealand it would distinguish the ADI M10 from the Alcatel M11 and M1122 generations, if a DMT8A4 ever served them, which is not established. `LUP`'s units are not established. The 0–30000 range and limits such as 7500, 12000 and 15500 resemble loop lengths in feet, but nothing in the image confirms that.
+Vendor-specific presets come before the generic `ALL` rows, so a recognised ADI, Alcatel or Globespan modem gets its own filter where one covers its `LUP`. This is the exchange-side counterpart of the per-vendor workarounds in the Alcatel-based M1122. In New Zealand it would distinguish the ADI M10 from the Alcatel M11 and M1122 generations, if a DMT8A4 ever served them, which is not established.
+
+### Far-end vendor codes
+
+The host prints this field as the ATU-R `VID`, separately from the G.994.1 provider code. Its values are T1.413 vendor ID numbers. The names above come from the list in the [udslctl driver source](https://sabi.co.uk/Proj/udsl/udslctl.c), which says it copies Annex D of T1.413-1998. That list agrees with the three IDs found independently in the M1122 firmware (`0x1c`, `0x22`, `0x39`). The wiki's [vendor ID page](../../docs/xdsl/vendor-ids.md) has the full list.
+
+- **`0x4f`, Alcatel Microelectronics:** Alcatel's chip division. It gets the same presets and line-class bit as Alcatel Network Systems (`0x22`).
+- **`0x10`, PairGain:** gets its own preset, so `SHRTPAIR` reads as short-loop PairGain rather than "short pair".
+- **`0x04`, Texas Instruments:** TI's own modems get mask `0x03`. No entry has far-end bit `0x02`, so only the generic presets apply.
+- **`0xaa` (170):** beyond the 82 entries of the 1998 list. The firmware always groups it with Alcatel. Besides this selector, the functions at `0x101d4` and `0x10ac4` each test `0x22`, `0x4f` and `0xaa` together. Its owner, perhaps a later assignment or a private code, is not established.
+
+### LUP is a loop length in feet
+
+The calculation from `0x9f80` to `0x9ffc` is:
+
+```text
+M   = log2q8(P)                         0x1b6e8: 256 × log2 of line-state word +0x2c
+LUP = B[i] − ((M − 85·g − 0xE00) · A[i] >> 8)     clamped to 0..30000
+```
+
+- `0x1b6e8` is a fixed-point log2 in Q8. It normalises with `LMBD` and adds a 256-entry mantissa table at `0x80000a58`. So one unit of `M` is 3.0103/256 ≈ 0.01176 dB of power.
+- `g` is a signed byte from line state +5. Its multiplier, 85/256 of an octave, is 0.9996 dB, so `g` is a gain in whole dB, removed from the measurement.
+- `0xE00` is 14 octaves, a 42.1 dB reference.
+- `i` is line-state byte +0x26, or 17 when bit 0 of byte +3 is set. The slope table `A` (`0x80009f18`) and intercept table `B` (`0x80009f58`) have 32 entries. Entries 0–5 are empty: slope 0 and intercept 12000. That matches upstream ADSL tones 6–31, so `i` is the tone whose received power is measured.
+
+`LUP` therefore falls by A[i]/3.0103 per dB of received power. Read as feet, the slopes give cable attenuations that follow 26 AWG PIC cable across the whole upstream band. The cable model is this repo's G.996.1 model (`g9961.Loop`), with slopes taken between 8 and 12 kft:
+
+| Tone | kHz | A[i] | Firmware dB/kft | 26 AWG dB/kft | 24 AWG dB/kft |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 6 | 25.9 | 1219 | 2.47 | 2.41 | 1.75 |
+| 12 | 51.8 | 996 | 3.02 | 2.93 | 2.03 |
+| 20 | 86.2 | 901 | 3.34 | 3.25 | 2.25 |
+| 31 | 133.7 | 828 | 3.64 | 3.54 | 2.51 |
+
+The agreement is within 3% at every tone. Read as metres, the same slopes would be under 1 dB/kft, far below any telephone cable. So `LUP` is the estimated loop length in feet of 26 AWG-equivalent cable, capped at 30 kft. The preset limits then read naturally: `SHRT ADI` up to 7.5 kft, `MED  ADI` 7.5–12 kft, `LONG ALL` beyond 15.5 kft. The intercepts `B[i]` (about 8,000–12,000) set the length at the 42 dB reference; what `P` measures in absolute terms is not established.
 
 ### Provenance limits
 

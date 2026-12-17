@@ -50,6 +50,7 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Do I need a filter on every phone? What does a splitter do? | [Splitters and microfilters](splitters.md) |
 | What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
 | Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
+| Which company is vendor ID 0x22 or ANDV? Why does the exchange care? | [T1.413 vendor numbers and G.hs provider codes](vendor-ids.md) |
 | Can one download use two copper pairs? | [Ethernet bonding, delay budgets and group membership](bonding.md) |
 | Is the line noisy, capped or losing sync? | [Reading line statistics](line-stats.md) |
 | Can nine severely errored seconds disappear without a reboot? | [Unavailable seconds and retroactive counters](unavailable-seconds.md) |
