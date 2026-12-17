@@ -718,6 +718,49 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual((restart, n._call(0x287C0)), (1, 0))
         self.assertEqual(run(vendor=(0x39, 1), source=2)[0], 0)
 
+    def test_interop_restart_inputs(self):
+        from struct import pack, unpack, unpack_from
+        import unicorn.arm_const as A
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        text = lambda pc, offset: image[((pc + 4) & ~3) + offset:].split(b"\0")[0]
+        double = lambda at: unpack("<d", image[at + 4:at + 8] + image[at:at + 4])[0]   # FPA word order
+        # Field 3: 0x31398 (subscribed by 0x30cb0) divides P_tot by 10^(gain/10).
+        self.assertEqual(unpack_from("<I", image, 0x30E9C)[0], 0x31399)
+        self.assertEqual(bl_sites(image, 0x19BC4), [0x2FC5C, 0x313A6])
+        self.assertEqual(bl_sites(image, 0x7D54), [0x164AE, 0x313BA])
+        self.assertEqual(double(0x31440), 10.0)
+        self.assertEqual(unpack_from("<HH", image, 0x31410), (0x1C01, 0x2003))   # adds r1, r0; movs r0, #3
+        self.assertEqual([text(pc, off) for pc, off in ((0x19D1C, 0x4C), (0x19D2E, 0x50))],
+                         [b"P_Rx      =  %e \r\n", b"P_echo    =  %e \r\n"])
+        self.assertEqual(text(0x80D2, 0x18), b"Putting analog gain to %i dB\r\n")
+        # Field 4: 0x161d4 rounds 2x the attenuation in dB into the channel's
+        # halfword +0x56 (R-MSG-RA/R-MSG2) and passes half of it on.
+        self.assertEqual(bl_sites(image, 0x161D4), [0x2B59A])
+        self.assertEqual([double(a) for a in (0x16330, 0x16338, 0x16340, 0x1634C)],
+                         [2.0 ** 30, -10.0, 14.91, 2.0])
+        self.assertAlmostEqual(unpack_from("<f", image, 0x16348)[0], 24.07, places=5)
+        self.assertEqual(unpack_from("<4H", image, 0x1631A),
+                         (0x82C8, 0x8AC8, 0x0841, 0x2004))   # strh +0x16; ldrh; lsrs r1, #1; movs r0, #4
+
+        # The float library helpers, confirmed by running them.
+        n = NativeHandshake(image)
+
+        def d(x):
+            lo, hi = unpack("<II", pack("<d", x))
+            return hi, lo
+
+        def call(addr, a, b):
+            n._call(addr, *d(a), *d(b))
+            hi, lo = (n.cpu.reg_read(A.UC_ARM_REG_R0), n.cpu.reg_read(A.UC_ARM_REG_R1))
+            return unpack("<d", pack("<II", lo, hi))[0]
+
+        self.assertEqual(call(0x36CFC, 3.0, 10.0), 0.3)                   # a / b
+        self.assertEqual(call(0x35A70, 10.0, 2.0), 100.0)                 # a ** b
+        self.assertAlmostEqual(call(0x36268, 4.0, 10.0), 2.5)             # b / a
+        self.assertAlmostEqual(call(0x36458, 1000.0, 0.0), 3.0)           # log10 a
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

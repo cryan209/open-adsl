@@ -391,8 +391,8 @@ Its seven callers:
 | 0 | `+0` provider code, `+4` version, `+6` byte | `0x30cb0` "+++ TRAINING +++" (vtable `0x968`), from the G.hs vendor ID it logs as "vendor code"/"version code", in ITU modes only |
 | 1 | `+8` vendor ID, `+0xc`, `+0x10` | the C-MSG1 handler `0x299a4`, in T1.413: m28–m35 and the m18–m22, m23–m25 fields |
 | 2 | `+0x14` source | `0x7b64` (vtable `0xb5c`): 1 on "ANSI_FOUND", 2 on "ITU_HS_FOUND"; "ITU_FR_FOUND" leaves it |
-| 3 | `+0x18`, a float product capped at 2^32, stored unsigned | `0x31414` in `0x31398` (vtable `0x30e9c`) |
-| 4 | `+0x1c` | `0x16322`, half of a halfword `0x161d4` computes (called from `0x2b59a`) |
+| 3 | `+0x18`, the received power at the line input, capped at 2^32 | `0x31414` in `0x31398`, a callback `0x30cb0` subscribes (pointer at `0x30e9c`) |
+| 4 | `+0x1c`, the estimated loop attenuation in whole dB | `0x16322` in `0x161d4`, which the post-C-MSG2 state `0x2b4b0` calls at `0x2b59a` |
 | 5 | `+0x24` | `0x2a21e` in the C-MSG2 handler, the upstream rate in kbps (928 on the bench, the link's upstream rate) |
 
 The image initializes the record to provider `ALCB`, vendor `0x22`,
@@ -400,6 +400,26 @@ source 0 and `+0x20` = 1. Until field 2 is set, `0x2871c` returns 0
 whatever the IDs say.
 
 ### The interop restart
+
+Field 3 is the total received power referred to the line input.
+`0x19bc4` sums the measured power over the receive carriers ("P_Rx")
+and over the transmit carriers ("P_echo"), and logs them with their sum
+"P_tot". `0x31398` divides P_tot by 10^(G/10), where G is the analog
+receive gain in dB that the gain controller at interface `+0x8c` last
+set (`0x7d58`, which logs "Putting analog gain to %i dB"). The result
+is in the DSP's own power units, so the threshold of 10^8 has no
+absolute meaning without the front end's scaling.
+
+Field 4 is the same downstream loop attenuation the firmware reports.
+`0x161d4` computes it in dB as −10·log10 of the measured receive power
+(scaled by 2^−30 and by the receive gain step `0x1034c` reads from the
+DSP), plus a difference of two values from the object at interface
+`+0x10c`. It then adds 14.91 dB, or, depending on a flag at the
+channel's `+0xc`, 24.07 dB plus a signed byte at `+0x6a` minus a
+channel value. Negative results become 0. It doubles and rounds the
+result into the channel's halfword `+0x56`, the 0.5 dB attenuation that
+R-MSG-RA and R-MSG2 carry, and passes half of it to the record. So the
+arm check's 16–39 is the attenuation from 16 to 39.5 dB.
 
 Fields 3–5 are read only by `0x287c0`. The C-MSG2 handler `0x2a3d8`
 ("C_MESSAGES2 received completely") calls it once C-MSG2 decodes and
@@ -420,16 +440,19 @@ The flag is read in three places: `0x30d0a` logs "we are sending less
 power in upstream for Cisco ADI interop", and the nominal TX gain
 computation `0x195d4` logs "sending less power in upstream for ADI
 interop" and divides the gain it passes on to `0xe7d4` by 2.5. So an
-older ADI peer whose upstream is below 400 kbps, with fields 3 and 4 in
-range, gets one restart, and the next attempt transmits less upstream
-power. What fields 3 and 4 measure is untraced. Nothing I found writes
+older ADI peer gets one restart, and the next attempt transmits less
+upstream power, when the loop attenuation is 16 to 39.5 dB, the received
+power is high and the upstream rate is below 400 kbps. Nothing I found writes
 `+0x2c`; it stays 0 from the image. The Globespan restart changes
 nothing in the record apart from `+0x20`, and what the second attempt
 does differently is untraced.
 
 On the bench in mode 4 the heuristic runs once and returns 0. Fields 3
-and 4 are never set (`0x31398` and `0x161d4` don't run), field 5 is 928
-and the class is 0. G.992.1 doesn't define restarting initialization
+and 4 are never set, field 5 is 928 and the class is 0. The bench skips
+the call at `0x2b596` (`training_timer.py`) and writes the attenuation
+halfword itself. The two measurements can't run anyway: the gain
+controller and the power objects they read (interface `+0x8c`, `+0xcc`,
+`+0x104`, `+0x10c`) are null on the bench. G.992.1 doesn't define restarting initialization
 after C-MSG2 or a lower upstream transmit power for a given peer; the
 restart path goes back through the standard startup, so it doesn't
 break a message format.
