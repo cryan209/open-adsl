@@ -71,12 +71,115 @@ The survey reads each archive in memory, pulls `co_flash_data` out of the DMT4 h
 | 0–1 | `1f c0` |
 | 2–3 | `01 03` for POTS and DIAG, `00 02` for OAM; meaning unverified |
 | 4–11 | NUL-padded label, for example `14-POTS` |
-| 12–15 | Little-endian word; meaning unverified |
+| 12–15 | POTS and DIAG: little-endian count of load records (89 and 36). OAM: `0x294a4`, not a count |
 | 16–19 | Little-endian payload length, equal to file size minus 32 |
 | 20–27 | Zero in POTS and DIAG; `0x00100400`, `0x00100420` in OAM (possible load and entry addresses, unverified) |
 | 28–31 | Probably a check value. It is not CRC-32, nor an 8-, 16- or 32-bit sum of the payload |
 
-Each payload starts with the version string `3 50 0` and a build time on 26 December 2002. The OAM payload then opens with ARM instructions that set the processor mode (`mov r0, #0xdb; msr cpsr_c, r0`), so at least that image runs on an ARM core. The POTS and DIAG payloads have not been disassembled.
+Each payload starts with the version string `3 50 0` and a build time on 26 December 2002. The OAM payload then opens with ARM instructions that set the processor mode (`mov r0, #0xdb; msr cpsr_c, r0`), so that image runs on an ARM core. The POTS and DIAG images are TI C6000 DSP load tables, described next. 11.1.0 and 11.1.1 ship byte-identical copies of all three images.
+
+| Image | SHA-256 |
+| --- | --- |
+| `dmt8a4co.stm` | `aa77bd4b9f21b435707afc254194bfdd80a88f08a1ddf87ca575d741ad72fe3d` |
+| `dmt8a4oa.stm` | `99fb5cab43ff0e83050128ab497f841537e7d55b0d7a23d8f1968882c96aa43d` |
+| `dmt8a4od.stm` | `a6a16b44c7394087e5715dab6aa73416562673a7a123704cf38b104674c67651` |
+
+## DMT8A4 modem and diagnostics: C6000 disassembly
+
+```sh
+python3 -m tools.nokia_d50.ti_stm dmt8a4co.stm                  # load map and c_int00
+python3 -m tools.nokia_d50.ti_stm dmt8a4co.stm --disasm 9f80:2f0 # one range
+python3 -m tools.nokia_d50.ti_stm dmt8a4od.stm --strings        # strings and the code that loads them
+python3 -m tools.nokia_d50.ti_stm dmt8a4co.stm --listing        # every program-space record
+python3 -m unittest tools.nokia_d50.test_ti_stm
+```
+
+Disassembly uses [Capstone](https://www.capstone-engine.org/) 5's TMS320C64x decoder, which covers the C62x instruction set; the parsing tests run without it. The tool adds parallel bars from each word's p-bit, resolves `MVK`/`MVKLH` constant pairs and names the strings and peripheral blocks they point at. Resolved constants come from a straight-line sweep, so they are annotations rather than proven run-time values.
+
+### Load table
+
+After the 32-byte header and the version and date strings, each image holds a table at file byte `0x40` of 12-byte little-endian records: destination address, size, and an offset counted from file byte `0x34`. The data follow in table order, each padded with zeros to four bytes; the parser rejects any other gap or trailing byte. Both images tile exactly.
+
+| Destination | Modem (`14-POTS`) | Diagnostics (`12-DIAG`) |
+| --- | --- | --- |
+| `0x0`, interrupt service table | 512 bytes (16 fetch packets) | 288 bytes |
+| Rest of program space | `0x200`–`0x1ce20`, about 115 KB in five records | `0x400`–`0xb6c4`, about 45 KB |
+| Data space, `0x8000xxxx` | 78 records | 33 records |
+| Peripheral registers | DMA (`0x01840000`, 0x74 bytes), McBSP0 and McBSP1 (0x20 bytes each from SPCR), interrupt selector (0xC bytes: MUXH, MUXL, EXTPOL), and 0x20 bytes at `0x01a40008` (unidentified) | None |
+
+The register records have exactly the extents of the TMS320C620x/C670x peripheral blocks in TI's [peripherals reference (SPRU190)](https://www.ti.com/lit/ug/spru190d/spru190d.pdf). Separate program space at `0x0` and data space at `0x80000000` matches the C620x memory map 1, and the program extent exceeds 64 KB. Together these make a C620x-class core the best fit. That is an inference from addresses; AC5 is still not a verified part number.
+
+### Start-up
+
+Both reset vectors branch to TI's C compiler start-up routine, `c_int00`:
+
+| | Modem | Diagnostics |
+| --- | --- | --- |
+| Reset vector | `MVK 0x1a60,B0; MVKLH 0,B0; B B0`, clearing IER in the delay slots | `B 0xb560` |
+| Stack (B15) | `0x80010028` + `0x7fc`, rounded down to 8 | `0x80000060` + `0x3fc`, rounded down to 8 |
+| Data page (B14) | `0x800004d8` | `0x80000920` |
+| `_auto_init(-1, B14)` | `0x15c0` | `0xb040` |
+| `main` | `0x191dc`, with `argc`, `argv` and `envp` read from a `.args` block at `0x80010000` | `0x25a0` |
+| `exit` | `0x1a08` | `0xacc0`, called with 1 |
+
+A cinit pointer of −1 is the compiler's RAM model: the loader, not the DSP, initializes variables. That matches the data-space records above. The linear sweep resolves 115 distinct call targets in the modem and 85 in diagnostics. That is a lower bound, because calls through tables or computed registers are not counted.
+
+### Diagnostics
+
+`main` at `0x25a0` is the self-test driver. Its strings (from `--strings`) give the sequence:
+
+1. Print `AC5 ADSLdiag Start...` with version, date, test type, system configuration and modem count.
+2. Run the DSP memory test, the digital interface tests, the data path test and the AFE tests.
+3. Report:
+   - memory, BIST and interrupt results;
+   - for each of modems 0–7, Data, OAM, CRC and FEC results;
+   - the eight AFE serial control channels and the eight AFE data/DSPA channels;
+   - codec ID and revision, `LineRanger Status`, and the DSP clock in kHz;
+   - on a memory failure, the address and the write and read patterns.
+
+So one DSP image serves all eight ports of the DMT8 card, each with its own analogue front end. `LineRanger` is the name in the string; its hardware is not identified.
+
+### Modem: transmit-filter presets chosen by far-end vendor
+
+The modem has few strings. Most are 8-character display fields sent to the host, such as `LUP`, `TXF`, `ATN`, `MAR` and the failure codes `BAD_CRC`, `BAD_BIT`, `BADREVRB`, `BADSEGUE`, `TIMEOUT`, `LOS`, `RACKFAIL`, `BAD_CARS` and `BAD_TREL`. The most informative data is a 16-entry table at `0x80009a7c`. Each 60-byte entry has the following fields:
+
+| Offset | Field |
+| --- | --- |
+| 0 | Far-end class bit |
+| 4 | Line class |
+| 6, 8 | Low and high limits, unsigned |
+| 12 | Nine-character name |
+| 24 | 18 signed 16-bit coefficients |
+
+| Far-end bit | Entries and limits |
+| --- | --- |
+| `0x01` (any far end) | `SNGLTONE`, `PARATEST`, `HALFRATE` (line class 2), `SHRT ALL` 6700–11500, `MED0 ALL` 11500–12500, `MED1 ALL` 12500–15500, `LONG ALL` 15500–30000, `VSHRTALL` 0–30000 |
+| `0x04` | `MID ALCA` 6700–8000 (line class 8), `MID2ALCA` 12500–14500, `LONGALCA` 14500–30000 |
+| `0x08` | `GSI AN13` 12600–14000 |
+| `0x10` | `SHRT ADI` 0–7500, `MED  ADI` 7500–12000, `LONG ADI` 12000–30000 |
+| `0x20` | `SHRTPAIR` 6700–12500 |
+
+The coefficient sets mostly contain two symmetric triples `(b, c, b)`, the shape of second-order filter numerators. `LONG ALL` reuses `PARATEST`'s coefficients exactly.
+
+The selection routine runs from `0x9f80` to `0xa260`:
+
+1. It interpolates a value from two halfword tables at `0x80009f18` and `0x80009f58`, clamps it to 0–30000, stores it and reports it as `LUP`.
+2. It reads a halfword from the line's state and maps it to a far-end class mask. The codes match the T1.413 vendor IDs that the [M1122 firmware study](../../docs/NOKIA-CONFORMANCE.md#peer-vendor-workarounds) pairs with G.994.1 provider codes:
+
+| Far-end code | Vendor (from the M1122 study) | Mask | Presets eligible besides `ALL` |
+| --- | --- | --- | --- |
+| `0x1c` | Analog Devices | `0x11` | ADI |
+| `0x22` | Alcatel | `0x05` | ALCA; also sets line-class bit 8 |
+| `0x39` | Globespan | `0x09` | GSI |
+| `0x10` | Not identified here | `0x21` | SHRTPAIR |
+| `0x4f` | Not identified here | `0x05` | ALCA; also sets line-class bit 8 |
+| `0xaa` | Not identified here | `0x05` | ALCA except `MID ALCA`; sets line-class bit 4, which no entry uses |
+| `0x04` | Not identified here | `0x03` | None by far-end bit |
+| Anything else | | `0x01` | None |
+
+3. Starting at entry 2, so never choosing `SNGLTONE` or `PARATEST`, it takes the first entry whose far-end bit is in the mask, whose line class matches, and whose limits contain `LUP`. It stores the index and reports it as `TXF`.
+
+Vendor-specific presets come before the generic `ALL` rows, so a recognised ADI, Alcatel or Globespan modem gets its own filter where one covers its `LUP`. This is the exchange-side counterpart of the per-vendor workarounds in the Alcatel-based M1122. In New Zealand it would distinguish the ADI M10 from the Alcatel M11 and M1122 generations, if a DMT8A4 ever served them, which is not established. `LUP`'s units are not established. The 0–30000 range and limits such as 7500, 12000 and 15500 resemble loop lengths in feet, but nothing in the image confirms that.
 
 ### Provenance limits
 

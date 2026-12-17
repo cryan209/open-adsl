@@ -33,7 +33,7 @@ Five Nokia D50 exchange-side releases survive in the [FreeCalypso archive](https
 | DMT8C, DMT8XA/XB/XC | Globespan | R9.1.3 |
 | DMT8A4 | Texas Instruments | 11.1.0 |
 
-The ADI card's DSP data is byte-identical in all five releases, so Nokia kept shipping the original ADI datapump into the 11.x releases (whose TI images were built in December 2002) while it added Alcatel, Globespan and TI cards beside it. The [D50 firmware notes](../../tools/nokia_d50/README.md) decode that flash image, trace the DSP's boot and list each release's line-card files.
+The ADI card's DSP data is byte-identical in all five releases, so Nokia kept shipping the original ADI datapump into the 11.x releases (whose TI images were built in December 2002) while it added Alcatel, Globespan and TI cards beside it. The [D50 firmware notes](../../tools/nokia_d50/README.md) decode that flash image, trace the DSP's boot and list each release's line-card files. They also disassemble the TI card's C6000 DSP code, which picks a transmit-filter preset by the customer modem's chipset vendor: separate presets for ADI, Alcatel and Globespan modems, the three chipset families of New Zealand's first ADSL generations.
 
 **Source limits:** None of these archives is tied to Telecom's V3 or V5 cards. A release containing the ADI card supports Telecom's account of an ADI first generation but doesn't prove that Telecom's DSLAMs ran that build. The ADI CO image's version is also not confirmed to match the M10's `2220ca05` datapump.
 
