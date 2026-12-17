@@ -48,6 +48,32 @@ def bl_sites(image, target, end=0x40000):
     return sites
 
 
+def r1_constants(image, site):
+    """The movs r1, #n values that reach the BL at site, directly or by an
+    unconditional branch (movs r1, #2; b bl; ...; movs r1, #4; bl)."""
+    from struct import unpack_from
+
+    def before(at):
+        for back in range(at - 2, at - 8, -2):
+            word = unpack_from("<H", image, back)[0]
+            if word >> 8 == 0x21:           # movs r1, #imm
+                return {word & 0xFF}
+            if word >> 11 == 0x1C:          # b: fallthrough ends here
+                return set()
+        return set()
+
+    values = before(site)
+    for at in range(max(0, site - 0x40), site, 2):
+        word = unpack_from("<H", image, at)[0]
+        if word >> 11 == 0x1C:
+            offset = (word & 0x7FF) << 1
+            if offset & 0x800:
+                offset -= 0x1000
+            if at + 4 + offset == site:
+                values |= before(at)
+    return values
+
+
 class Peer:
     """A conformant simulated ATU-C's messages, encoded by the bench."""
 
@@ -402,17 +428,14 @@ class MessageFieldTests(unittest.TestCase):
         from tools.nokia.training_messages import NativeMessages1
 
         image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
-        # Every call to the mode setter 0xbfa4 and the movs r1, #n before it.
-        modes = {}
-        for at in bl_sites(image, 0xBFA4):
-            for back in range(at - 2, at - 12, -2):
-                word = unpack_from("<H", image, back)[0]
-                if word >> 8 == 0x21:       # movs r1, #imm
-                    modes.setdefault(at, set()).add(word & 0xFF)
-                    # 0xc660: movs r1, #2; b; movs r1, #4; bl
-                    if unpack_from("<H", image, back - 2)[0] >> 11 != 0x1C:
-                        break
-        self.assertEqual(sorted(m for site in modes.values() for m in site), [2, 3, 3, 4, 4, 6, 6, 6])
+        # Every call to the mode setter 0xbfa4 and the modes it can pass.
+        modes = {at: r1_constants(image, at) for at in bl_sites(image, 0xBFA4)}
+        self.assertEqual(modes, {
+            0xC688: {2, 4},     # 0xc660, by the Annex B bit
+            0xC6DC: {6},
+            0x2CA84: {6}, 0x2CA9C: {6}, 0x2CAC0: {3}, 0x2CADC: {4},   # request handler 0x2c950
+            0x2CC4A: {1, 3},    # event dispatcher 0x2cb80, by the Annex B bit
+        })
         self.assertNotIn(pack("<I", 0xBFA5), image)
 
         def apply(mode):
@@ -429,15 +452,17 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual(apply(5), (0x104, 0, 1, {0, 7, 9, 10, 16, 20, 21}))
         self.assertEqual(apply(6), (0x508, 1, 1, {0, 3, 6, 10, 20}))
 
-    def test_operation_mode_1_is_unreachable_t1413_annex_b(self):
+    def test_operation_mode_1_is_t1413_annex_b(self):
         from struct import unpack_from
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1
 
         image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
-        # No call passes 1 (test_operation_mode_5_is_non_itu_lite pins the
-        # setter's callers). The stored mode has two readers: 0x16c3e tests
-        # 2, 3 and 4, and 0x299b0 tests 5.
+        # Only 0x2cc4a passes 1, when the Annex B bit is set
+        # (test_operation_mode_5_is_non_itu_lite pins the setter's callers).
+        self.assertEqual(r1_constants(image, 0x2CC4A), {1, 3})
+        # The stored mode has two readers: 0x16c3e tests 2, 3 and 4, and
+        # 0x299b0 tests 5.
         self.assertEqual(bl_sites(image, 0xC3DC), [0x16C3E, 0x299B0])
 
         def apply(mode):
@@ -453,9 +478,39 @@ class MessageFieldTests(unittest.TestCase):
 
         # Annex B plan, not ITU, not G.dmt, not Lite; trellis (21) stays on.
         self.assertEqual(apply(1), (0x201, (1, 0, 0, 0), {4, 6, 7, 9, 10, 16, 26, 27, 31}))
-        # Mode 3, the T1.413 mode the request handler does select: the same
-        # word without the Annex B bit.
+        # Mode 3, T1.413 on the Annex A plan: the same word without 0x200.
         self.assertEqual(apply(3)[:2], (0x001, (0, 0, 0, 0)))
+
+    def test_operation_mode_3_initialization(self):
+        from struct import pack, unpack_from
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        # 0x299a4 logs the two flags 0xc35c derives from the configuration.
+        text = lambda pc, off: image[((pc + 4) & ~3) + off:].split(b"\0")[0]
+        self.assertIn(b"ALCATEL PROPRIETARY", text(0x29C22, 0x1D4))        # flag A
+        self.assertIn(b"VERSION 0 MODE STARTUP", text(0x29C36, 0x20C))     # flag B
+        self.assertIn(b"STANDARD COMPLIANT", text(0x29C3A, 0x22C))         # flag A clear
+
+        def apply(value, version):
+            messages = NativeMessages1(NativeHandshake(image))
+            n, caps = messages.native, messages.caps
+            n._call(0xC1C8, caps + 8, n._r32(messages.message + 4))
+            config = n._r32(n._r32(caps + 8 + 4) + 0x88)
+            n.cpu.mem_write(config + 0x16, pack("<HB", value, version))
+            enabled = lambda: {k for k in range(32) if n._call(0xBDA8, caps + 0x10 + 16 * k)}
+            before = enabled()
+            n._call(0xBFA4, caps + 8, 3)
+            word = unpack_from("<H", n.cpu.mem_read(caps + 0x220, 2))[0]
+            flags = n._call(0xC3E8, caps + 8), n._call(0xC3F4, caps + 8)
+            return word, flags, before - enabled()
+
+        always = {7, 9, 10, 16, 21, 31}     # 0xbe4c, trellis by caps + 0x28e, and 31
+        self.assertEqual(apply(0, 0), (0x001, (1, 0), always | {2, 4, 5, 6, 11, 26, 27}))
+        self.assertEqual(apply(0x21, 0), (0x001, (1, 0), always | {2, 4, 5, 6, 11, 26, 27}))
+        self.assertEqual(apply(0x22, 0), (0x001, (0, 1), always | {1, 22}))
+        self.assertEqual(apply(0x22, 1), (0x001, (0, 0), always))
 
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1

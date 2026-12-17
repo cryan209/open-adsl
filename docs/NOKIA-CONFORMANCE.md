@@ -104,17 +104,20 @@ Capability 7 has no other reader. The mode setter leaves these states
 | --- | --- | --- | --- | --- |
 | 1 | `0x201` | off | off | only the new initial margin |
 | 2 | `0x602` | off | on | G.992.1 layout |
-| 3 | from configuration (`0xc35c`) | off | off | only the new initial margin |
+| 3, standard compliant | `0x001` | on | off | the other layout |
+| 3, Alcatel proprietary | `0x001` | off | off | only the new initial margin |
 | 4 | `0x402` | off | on | G.992.1 layout (the bench) |
 | 5 | `0x104` | on | off | the other layout |
 | 6 | `0x508` | off | on | G.992.1 layout |
 
 Modes 3 and 5 disable capability 7 through `0xbe4c`, and mode 1 disables
 6 and 7 through `0xbef0`. `0xc274` marks 7 unsupported, with 9, 10 and 16,
-when the selected modes have no DMT bit. Only mode 5 (Lite bit and bit 2,
-no ITU bit) keeps capability 6. So the other layout belongs to a non-ITU
-Lite mode, perhaps pre-standard G.lite; nothing in `specs/` confirms it.
-`test_c_msg_ra_layout_per_mode` pins the table, except mode 3.
+when the selected modes have no DMT bit. Capability 6 stays on only in
+modes without the ITU bit: T1.413 mode 3 with standard-compliant
+initialization, and mode 5. So the other layout is most likely
+T1.413's; there is no T1.413 text in `specs/` to check.
+`test_c_msg_ra_layout_per_mode` pins the table, except mode 3, which
+`test_operation_mode_3_initialization` pins.
 
 The mode setter's `0xbf5c` disables capabilities 10 and 6 in both ITU
 G.dmt modes, and mode 4 also clears capability 6's supported flag. The
@@ -137,42 +140,80 @@ the host through shared memory, which this bench doesn't model.
 
 ### Operation mode 1
 
-Operation mode 1 has no caller either (see mode 5 below). Its case
+The event dispatcher `0x2cb80` selects operation mode 1. In state 5 its
+event 0 writes state 6 and calls the mode setter at `0x2cc4a`. That call
+passes 1 when the Annex B bit is set and 3 otherwise. Mode 1's case
 (`0xbfd8`) disables capability 31 and runs `0xbef0`, then writes mode word
 `0x201`: bit `0x1` and the Annex B carrier-plan bit `0x200`, with no ITU
 bit and no G.dmt bit `0x2`. Mode 3, which the request handler does
 select, writes `0x001`, and its configuration check (`0xc35c`) compares a
 byte with `0x22`, the constant the R-MSG1 builder's T1.413 branch writes.
 So bit `0x1` reads as T1.413, and mode 1 as T1.413 on the Annex B carrier
-plan. That matches ETSI's ADSL over ISDN, which predates G.992.1 Annex B;
+plan. Unlike mode 3, mode 1 skips the initialization check. That matches ETSI's ADSL over ISDN, which predates G.992.1 Annex B;
 nothing in `specs/` confirms it.
 
-| | Mode 1 (`0x201`) | Mode 3 (`0x001` on the bench) | Mode 4 (`0x402`, the bench) |
+| | Mode 1 (`0x201`) | Mode 3 (`0x001`, Alcatel proprietary) | Mode 4 (`0x402`, the bench) |
 | --- | --- | --- | --- |
 | Annex B plan `0x200` | set | clear | clear |
 | ITU bit `0x400` | clear | clear | set |
 | Capabilities disabled | 4, 6, 7, 9, 10, 16, 26, 27, 31 | 2, 4–7, 9–11, 16, 21, 26, 27, 31 | 6, 10, 21, 31 |
-| Trellis (capability 21) | left on | off with zero configuration | per profile bit |
+| Trellis (capability 21) | left on | per T1.413 profile bit | per profile bit |
 | C-MSG-RA margins | only the new initial margin | only the new initial margin | G.992.1 layout |
 
-Mode 3's capabilities come from the bench's zeroed configuration bytes.
-The stored operation mode has only two readers, through the getter
+Mode 3's column is for the bench's zeroed configuration. The stored operation mode has only two readers, through the getter
 `0xc3dc`. `0x16c3e`, just before the final allocator `0x9f14`, picks the
 limit its third argument is checked against: 31 minus a configuration
 byte in modes 2 and 4, 15 in mode 3, and 31 otherwise, which covers mode
 1. `0x299b0` checks only for mode 5. No code tests bit `0x1` of the word
-at the offset the word helpers use. Since nothing selects mode 1, it
-can't cause a conformance problem.
-`test_operation_mode_1_is_unreachable_t1413_annex_b` pins the readers,
+at the offset the word helpers use. Mode 1 is a non-ITU mode, so
+G.992.1 doesn't apply to it, and the bench never enters it.
+`test_operation_mode_1_is_t1413_annex_b` pins the callers, the readers,
 the words and mode 1's capabilities.
+
+### Operation mode 3
+
+The mode-request handler `0x2c950` selects mode 3 for request 5, at
+`0x2cac0`. The event dispatcher `0x2cb80` also selects it when the Annex
+B bit is clear (see mode 1). Its case (`0xc052`) disables capability 31,
+runs `0xbe4c`, writes mode word `0x001` and then runs `0xc35c`, which
+takes three values from a host configuration block (`[owner + 0x88]`,
+where `owner` is `[manager + 4]`). `0xbe4c` turns trellis (capability 21)
+off unless bit 0 of `caps + 0x28e` is set, the T1.413 counterpart of
+mode 4's `caps + 0x290`.
+
+`0xc35c` sets two flags from halfword `+0x16` and byte `+0x18` (byte
+`+0x19` is passed but unused). `0x299a4` logs both flags at
+initialization:
+
+| Halfword `+0x16` | Byte `+0x18` | Flag A (`0xc3e8`) | Flag B (`0xc3f4`) | Logged |
+| --- | --- | --- | --- | --- |
+| not `0x22` | any | 1 | 0 | ALCATEL PROPRIETARY INITIATIZATION |
+| `0x22` | 0 | 0 | 1 | STANDARD COMPLIANT INITIATIZATION, VERSION 0 MODE STARTUP |
+| `0x22` | not 0 | 0 | 0 | STANDARD COMPLIANT INITIATIZATION |
+
+Flag A (`0xc118`) disables capabilities 2, 4, 5, 6, 11, 26 and 27. Flag B
+(`0xc184`) disables 1 and 22 and enables 26 and 27. It also masks a bit
+out of two words that `0x18338` and `0x184bc` pass on to `0x17188`, and
+it changes a count in `0x1781c`. With the bench's zeroed block, mode 3
+would run the Alcatel proprietary initialization. The value `0x22` is
+also the constant the R-MSG1 builder's T1.413 branch puts in m28–m35.
+Standard-compliant mode 3 keeps capability 6, so the C-MSG-RA extractor
+reads its margins in the other layout. The stored mode's reader
+`0x16c3e` gives mode 3 a limit of 15, where the G.dmt modes get 31 minus
+a configuration byte.
+
+T1.413 is not in `specs/`, and the bench always selects mode 4, so none
+of this is checked against a standard. `test_operation_mode_3_initialization`
+pins the three rows.
 
 ### Operation mode 5
 
 Operation mode 5 has no caller in this image. Every call to the mode
 setter `0xbfa4` passes a constant: 2 or 4 from `0xc660` (by the Annex B
 bit), 6 from `0xc6bc` and the request handler, 3 and 4 from the request
-handler. No code holds the setter's address, so nothing reaches it
-indirectly either. Mode 1 has no caller for the same reason.
+handler, and 1 or 3 from the event dispatcher `0x2cb80` (by the Annex B
+bit). No code holds the setter's address, so nothing reaches it
+indirectly either.
 
 Mode 5's case (`0xc07c`) runs `0xbf80`, which disables capabilities 0 and
 20 as mode 6 does, then `0xbe4c`, as mode 3 does, then disables trellis
