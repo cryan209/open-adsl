@@ -489,9 +489,9 @@ class MessageFieldTests(unittest.TestCase):
         image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
         # 0x299a4 logs the two flags 0xc35c derives from the configuration.
         text = lambda pc, off: image[((pc + 4) & ~3) + off:].split(b"\0")[0]
-        self.assertIn(b"ALCATEL PROPRIETARY", text(0x29C22, 0x1D4))        # flag A
+        self.assertIn(b"ALCATEL PROPRIETARY", text(0x29C22, 0x1D4))        # flag A clear
         self.assertIn(b"VERSION 0 MODE STARTUP", text(0x29C36, 0x20C))     # flag B
-        self.assertIn(b"STANDARD COMPLIANT", text(0x29C3A, 0x22C))         # flag A clear
+        self.assertIn(b"STANDARD COMPLIANT", text(0x29C3A, 0x22C))         # flag A set
 
         def apply(value, version):
             messages = NativeMessages1(NativeHandshake(image))
@@ -643,6 +643,39 @@ class MessageFieldTests(unittest.TestCase):
         self.assertIn(b"CODING GAIN SETTINGS FOR GSI", text(0x2E222, 0x110))
         self.assertEqual(text(0x8ADE, 0x74), b"setTargetMargin: margin = %d")
         self.assertEqual(len(bl_sites(image, 0x2871C)), 13)
+
+    def test_peer_vendor_record_setter(self):
+        from struct import unpack_from
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        record = 0x40694
+        # The image's initial record: ALCB, T1.413 vendor 0x22, source 0.
+        self.assertEqual(image[record:record + 4][::-1], b"ALCB")
+        self.assertEqual(unpack_from("<II", image, record + 8)[0], 0x22)
+        self.assertEqual(unpack_from("<I", image, record + 0x14)[0], 0)
+        # 0x28694(field, ...) is variadic: push {r0-r3} before the frame.
+        self.assertEqual(unpack_from("<H", image, 0x28694)[0], 0xB40F)
+        self.assertEqual(len(bl_sites(image, 0x28694)), 7)
+        # Field 2 (source) and field 0 (G.hs vendor) come from vtable methods.
+        self.assertEqual(unpack_from("<I", image, 0xB5C)[0], 0x7B65)
+        self.assertEqual(unpack_from("<I", image, 0x968)[0], 0x30CB1)
+        text = lambda pc, offset: image[((pc + 4) & ~3) + offset:].split(b"\0")[0]
+        self.assertEqual((text(0x7B76, 0x68), text(0x7B7C, 0x70)), (b"ITU_HS_FOUND", b"ANSI_FOUND"))
+        self.assertEqual(text(0x30CEA, 0x11C), b"vendor code: %x\r\n")
+
+        n = NativeHandshake(image)
+        # Until the source is set the class is 0, even with the ALCB default.
+        self.assertEqual(n._call(0x2871C), 0)
+        n._call(0x28694, 2, 2)                                   # ITU_HS_FOUND
+        self.assertEqual(n._call(0x2871C), 4)
+        n._call(0x28694, 0, unpack_from("<I", b"VDNA")[0], 0, 0)  # provider ANDV, version 0
+        self.assertEqual(n._call(0x2871C), 1)
+        n._call(0x28694, 2, 1)                                   # ANSI_FOUND: T1.413 ID 0x22
+        self.assertEqual(n._call(0x2871C), 4)
+        n._call(0x28694, 1, 0x39, 1, 0)
+        self.assertEqual(n._call(0x2871C), 2)
+        self.assertEqual(n._call(0x28694, 6, 0), 0xFFFFFFFF)     # unknown field: -1
 
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1

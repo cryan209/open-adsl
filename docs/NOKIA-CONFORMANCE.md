@@ -104,8 +104,8 @@ Capability 7 has no other reader. The mode setter leaves these states
 | --- | --- | --- | --- | --- |
 | 1 | `0x201` | off | off | only the new initial margin |
 | 2 | `0x602` | off | on | G.992.1 layout |
-| 3, standard compliant | `0x001` | on | off | the other layout |
-| 3, Alcatel proprietary | `0x001` | off | off | only the new initial margin |
+| 3, Alcatel proprietary | `0x001` | on | off | the other layout |
+| 3, standard compliant | `0x001` | off | off | only the new initial margin |
 | 4 | `0x402` | off | on | G.992.1 layout (the bench) |
 | 5 | `0x104` | on | off | the other layout |
 | 6 | `0x508` | off | on | G.992.1 layout |
@@ -114,8 +114,8 @@ Modes 3 and 5 disable capability 7 through `0xbe4c`, and mode 1 disables
 6 and 7 through `0xbef0`. `0xc274` marks 7 unsupported, with 9, 10 and 16,
 when the selected modes have no DMT bit. Capability 6 stays on only in
 modes without the ITU bit: T1.413 mode 3 with standard-compliant
-initialization, and mode 5. So the other layout is most likely
-T1.413's; there is no T1.413 text in `specs/` to check.
+initialization, and mode 5. So the other layout is Alcatel's
+proprietary one, used with an Alcatel T1.413 peer.
 `test_c_msg_ra_layout_per_mode` pins the table, except mode 3, which
 `test_operation_mode_3_initialization` pins.
 
@@ -152,7 +152,7 @@ So bit `0x1` reads as T1.413, and mode 1 as T1.413 on the Annex B carrier
 plan. Unlike mode 3, mode 1 skips the initialization check. That matches ETSI's ADSL over ISDN, which predates G.992.1 Annex B;
 nothing in `specs/` confirms it.
 
-| | Mode 1 (`0x201`) | Mode 3 (`0x001`, Alcatel proprietary) | Mode 4 (`0x402`, the bench) |
+| | Mode 1 (`0x201`) | Mode 3 (`0x001`, standard compliant) | Mode 4 (`0x402`, the bench) |
 | --- | --- | --- | --- |
 | Annex B plan `0x200` | set | clear | clear |
 | ITU bit `0x400` | clear | clear | set |
@@ -220,24 +220,30 @@ where `owner` is `[manager + 4]`). `0xbe4c` turns trellis (capability 21)
 off unless bit 0 of `caps + 0x28e` is set, the T1.413 counterpart of
 mode 4's `caps + 0x290`.
 
-`0xc35c` sets two flags from halfword `+0x16` and byte `+0x18` (byte
-`+0x19` is passed but unused). `0x299a4` logs both flags at
-initialization:
+`0x22` is Alcatel's T1.413 vendor ID. The R-MSG1 builder's T1.413
+branch sends it in m28–m35 as this modem's own ID, and the vendor
+classifier `0x2871c` pairs it with the G.994.1 provider code `ALCB`.
+`0xc35c` sets two flags from the host's halfword `+0x16` and byte
+`+0x18` (byte `+0x19` is passed but unused). Once C-MSG1 arrives, the
+C-MSG1 handler `0x299a4` reads the peer's vendor ID from m28–m35 and a
+version from m18–m22. It passes them to `0xc39c`, which sets flag A
+whenever the peer isn't `0x22`, and it logs the result:
 
-| Halfword `+0x16` | Byte `+0x18` | Flag A (`0xc3e8`) | Flag B (`0xc3f4`) | Logged |
+| Host `+0x16` and peer ID | Version (host `+0x18`, then peer m18–m22) | Flag A (`0xc3e8`) | Flag B (`0xc3f4`) | Logged |
 | --- | --- | --- | --- | --- |
-| not `0x22` | any | 1 | 0 | ALCATEL PROPRIETARY INITIATIZATION |
-| `0x22` | 0 | 0 | 1 | STANDARD COMPLIANT INITIATIZATION, VERSION 0 MODE STARTUP |
-| `0x22` | not 0 | 0 | 0 | STANDARD COMPLIANT INITIATIZATION |
+| either is not `0x22` | any | 1 | 0 | STANDARD COMPLIANT INITIATIZATION |
+| both `0x22` | 0 | 0 | 1 | ALCATEL PROPRIETARY INITIATIZATION, VERSION 0 MODE STARTUP |
+| both `0x22` | not 0 | 0 | 0 | ALCATEL PROPRIETARY INITIATIZATION |
 
-Flag A (`0xc118`) disables capabilities 2, 4, 5, 6, 11, 26 and 27. Flag B
-(`0xc184`) disables 1 and 22 and enables 26 and 27. It also masks a bit
-out of two words that `0x18338` and `0x184bc` pass on to `0x17188`, and
-it changes a count in `0x1781c`. With the bench's zeroed block, mode 3
-would run the Alcatel proprietary initialization. The value `0x22` is
-also the constant the R-MSG1 builder's T1.413 branch puts in m28–m35.
-Standard-compliant mode 3 keeps capability 6, so the C-MSG-RA extractor
-reads its margins in the other layout. The stored mode's reader
+So the Alcatel-proprietary startup runs only when the host allows it
+and the peer is also Alcatel. Flag A, standard compliant (`0xc118`),
+disables capabilities 2, 4, 5, 6, 11, 26 and 27, Alcatel's proprietary
+extras. Flag B (`0xc184`) disables 1 and 22 and enables 26 and 27. It
+also masks a bit out of two words that `0x18338` and `0x184bc` pass on
+to `0x17188`, and it changes a count in `0x1781c`. With the bench's
+zeroed block, mode 3 would run the standard-compliant initialization.
+Alcatel-proprietary mode 3 keeps capability 6, so the C-MSG-RA
+extractor reads its margins in the other layout. The stored mode's reader
 `0x16c3e` gives mode 3 a limit of 15, where the G.dmt modes get 31 minus
 a configuration byte.
 
@@ -374,10 +380,27 @@ revision halfword at `+4`). The code pairs the two kinds of ID:
 | 2 | `GSPN` (Globespan) with revision below 2 | `0x46` revision `0x12`, `0x39` revision below 2 |
 | 0 | anything else | anything else |
 
-`0x28890` uses the same record for a narrower Globespan check. The
-record's setter is `0x28696`. I found no direct call to it and no stored
-pointer, so where it's filled is untraced. Thirteen call sites act on
-the class. Those whose purpose shows:
+`0x28890` uses the same record for a narrower Globespan check.
+
+The record's setter is `0x28694(field, ...)`, a variadic function: it
+pushes r0–r3 before its frame at `0x28696`, so calls target `0x28694`.
+Its seven callers:
+
+| Field | Record | Set by |
+| --- | --- | --- |
+| 0 | `+0` provider code, `+4` version, `+6` byte | `0x30cb0` "+++ TRAINING +++" (vtable `0x968`), from the G.hs vendor ID it logs as "vendor code"/"version code", in ITU modes only |
+| 1 | `+8` vendor ID, `+0xc`, `+0x10` | the C-MSG1 handler `0x299a4`, in T1.413: m28–m35 and the m18–m22, m23–m25 fields |
+| 2 | `+0x14` source | `0x7b64` (vtable `0xb5c`): 1 on "ANSI_FOUND", 2 on "ITU_HS_FOUND"; "ITU_FR_FOUND" leaves it |
+| 3 | `+0x18` float, capped at 2^32 | `0x31414` |
+| 4 | `+0x1c` | `0x16322`, half of a halfword `0x161d4` computes |
+| 5 | `+0x24` | `0x2a21e`, from a getter on the transmit-side object |
+
+Fields 3–5 are read only by `0x287c0`, a heuristic for older ADI peers
+(class 1), which the C-MSG-RA handler `0x2a3d8` calls. The image
+initializes the record to provider `ALCB`, vendor `0x22` and source 0.
+Until field 2 is set, `0x2871c` returns 0 whatever the IDs say.
+
+Thirteen call sites act on the class. Those whose purpose shows:
 
 | Site | Class | Effect |
 | --- | --- | --- |
@@ -390,8 +413,11 @@ the class. Those whose purpose shows:
 | `0x31052` | 2 | "fix for Globespan: do not send complex conjugate on tones 32-64" |
 | `0x287d0`, `0x2880c`, `0x28830` | 1, 2 | inside the record's own helpers |
 
-The bench's G.hs CL carries a zero vendor ID, so in a full run every one
-of the 440 calls returns 0. Only the setTargetMargin clamp applies. Its
+On the bench, every one of the 440 calls in a full run returns 0. That
+isn't because of the bench's zero vendor ID. `0x7b64` never runs, so the
+source stays 0, and `0x30cb0` skips the G.hs vendor record because the
+bench's checkpoint word at that point (`0x0200`) has no ITU bit. A run
+whose CL carried `TSTC` left the record at its image defaults. Only the setTargetMargin clamp applies. Its
 first call passes 96 (6 dB, the margin C-MSG1 asked for). It leaves
 carriers 38–190 at 96 and sets 191–255 to 192. Forcing class 4 at that
 site gives the same rates (7616/928 kbps) and the same 2153 downstream
