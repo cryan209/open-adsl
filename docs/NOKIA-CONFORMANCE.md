@@ -359,6 +359,53 @@ confirms `0x2ef98` is entered once and returns at once.
 `test_teq_solver_is_skipped_in_lite` pins the caller, the Lite branch
 and the three tables.
 
+### Peer vendor workarounds
+
+`0x2871c` classifies the ATU-C by vendor, from a record at `0x40694`.
+`+0x14` says where the identity came from: 1 for T1.413 (vendor ID at
+`+8`, revision at `+0xc`) and 2 for G.994.1 (provider code at `+0`,
+revision halfword at `+4`). The code pairs the two kinds of ID:
+
+| Class | G.994.1 provider code | T1.413 vendor ID |
+| --- | --- | --- |
+| 4 | `ALCB` (Alcatel) | `0x22` |
+| 3 | `ANDV` (Analog Devices) | `0x1c` |
+| 1 | `ANDV` with revision 0 | `0x1c` with revision 9 |
+| 2 | `GSPN` (Globespan) with revision below 2 | `0x46` revision `0x12`, `0x39` revision below 2 |
+| 0 | anything else | anything else |
+
+`0x28890` uses the same record for a narrower Globespan check. The
+record's setter is `0x28696`. I found no direct call to it and no stored
+pointer, so where it's filled is untraced. Thirteen call sites act on
+the class. Those whose purpose shows:
+
+| Site | Class | Effect |
+| --- | --- | --- |
+| `0x2efac` "Calculate final TEQ" | 4 | adds virtual noise before solving the TEQ |
+| `0x8b04` `setTargetMargin` | not 4 | raises the target margin to at least 192 (12 dB) on downstream carriers above 190 |
+| `0x7372`, `0x737c` | 3 or 1 | "use elliptic biquad filter for ADI" |
+| `0x16e7a`, `0x16e8a` | 3 or 1 | skips a step for ADI |
+| `0x2e514` pre-builder coding gain, `0x2e1fe` R-MSG-RA builder | 2 | "CODING GAIN SETTINGS FOR GSI" |
+| `0x30d64` | 2 | "interop fix for GSPN: wait 100 msec to avoid protocol error" |
+| `0x31052` | 2 | "fix for Globespan: do not send complex conjugate on tones 32-64" |
+| `0x287d0`, `0x2880c`, `0x28830` | 1, 2 | inside the record's own helpers |
+
+The bench's G.hs CL carries a zero vendor ID, so in a full run every one
+of the 440 calls returns 0. Only the setTargetMargin clamp applies. Its
+first call passes 96 (6 dB, the margin C-MSG1 asked for). It leaves
+carriers 38–190 at 96 and sets 191–255 to 192. Forcing class 4 at that
+site gives the same rates (7616/928 kbps) and the same 2153 downstream
+bits per symbol, with 644 bits rather than 715 on carriers 191–255.
+
+Forcing class 2 at both GSI sites changes R-MSG-RA only in its coding
+gain field, which goes from 3.5 dB to 0. The message stays well formed,
+and the audit's other R-MSG-RA checks don't change. None of these
+workarounds breaks a G.992.1 message format that the bench checks.
+They're chipset interop choices the Recommendation doesn't constrain.
+The "complex conjugate on tones 32-64" fix (`0x31038`) never runs on
+the bench, so I haven't checked what it transmits.
+`test_peer_vendor_classes` pins the classifier and the log strings.
+
 `MessageFieldTests` in `test_nokia_conformance.py` pins the mode
 word, the operation mode for both annex sets and the T1.413 constant.
 No T1.413 text is in `specs/`, so what that standard assigns to m28–m35

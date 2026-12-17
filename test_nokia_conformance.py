@@ -610,6 +610,40 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual(unpack_from("<H", image, 0x2F046)[0], 0x295E)           # cmp r1, #94
         self.assertEqual([unpack_from("<h", image, t)[0] for t in tables], [4095, 3752, -2750])
 
+    def test_peer_vendor_classes(self):
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        n = NativeHandshake(image)
+        record = 0x40694      # +0 provider code, +4 revision, +8/+0xc T1.413 ID/revision, +0x14 source
+
+        def classify(source, code=b"\0" * 4, revision=0, t1413=0, t1413_revision=0):
+            n.cpu.mem_write(record, code[::-1] + pack("<H", revision))
+            n.cpu.mem_write(record + 8, pack("<II", t1413, t1413_revision))
+            n.cpu.mem_write(record + 0x14, pack("<I", source))
+            return n._call(0x2871C)
+
+        # Source 2: the G.994.1 provider code.
+        self.assertEqual(classify(2, b"ALCB", 5), 4)
+        self.assertEqual(classify(2, b"ANDV", 1), 3)
+        self.assertEqual(classify(2, b"ANDV", 0), 1)
+        self.assertEqual((classify(2, b"GSPN", 1), classify(2, b"GSPN", 2)), (2, 0))
+        self.assertEqual(classify(2, b"TSTC", 0), 0)
+        self.assertEqual(classify(2), 0)            # the bench's zero vendor ID
+        # Source 1: the T1.413 vendor ID and revision, paired the same way.
+        self.assertEqual(classify(1, t1413=0x22), 4)
+        self.assertEqual((classify(1, t1413=0x1C, t1413_revision=3), classify(1, t1413=0x1C, t1413_revision=9)), (3, 1))
+        self.assertEqual((classify(1, t1413=0x46, t1413_revision=0x12), classify(1, t1413=0x39, t1413_revision=1)), (2, 2))
+        # The workarounds keyed on it, by their own log strings.
+        text = lambda pc, offset: image[((pc + 4) & ~3) + offset:].split(b"\0")[0]
+        self.assertEqual(text(0x7384, 0x34), b"use elliptic biquad filter for ADI\r\n")
+        self.assertIn(b"GSPN: wait 100 msec", text(0x30D6C, 0x130))
+        self.assertIn(b"complex conjugate on tones 32-64", text(0x3105A, 0x5C))
+        self.assertIn(b"CODING GAIN SETTINGS FOR GSI", text(0x2E222, 0x110))
+        self.assertEqual(text(0x8ADE, 0x74), b"setTargetMargin: margin = %d")
+        self.assertEqual(len(bl_sites(image, 0x2871C)), 13)
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1
