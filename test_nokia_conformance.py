@@ -550,6 +550,46 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual([i for i, b in enumerate(bits) if b], [1, 2, 3, 9, 10, 12, 13, 14, 15])
         self.assertEqual((header["trellis"], header["framing"], header["max_bits"]), (0, 3, 14))
 
+    def test_operation_mode_2_annex_b(self):
+        from struct import pack, unpack_from
+        from tools.nokia.ghs import Configuration, NativeHandshake, late_slot1
+        from tools.nokia.training_messages import NativeMessages1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        messages = NativeMessages1(NativeHandshake(image), shared_capabilities=True)
+        n = messages.native
+        channel = n._alloc(16)
+        n._w32(channel + 4, n._r32(messages.message + 4))
+        getter = lambda table, slot: unpack_from("<I", image, table + slot)[0] & ~1
+        plans = {}
+        for word in (0x402, 0x602):
+            n.cpu.mem_write(messages.caps + 0x220, pack("<H", word))
+            plans[word] = {name: n._call(getter(table, slot), channel) for name, table, slot in (
+                ("up first", 0x890, 0x10), ("up last", 0x890, 0x14),
+                ("R-MSG2", 0x890, 0x38), ("R-MSG2 second", 0x890, 0x3C),
+                ("down first", 0x7E0, 0x10), ("pilot", 0x7E0, 0x34),
+                ("C-MSG2", 0x7E0, 0x38), ("C-MSG2 second", 0x7E0, 0x3C))}
+        # Annex B: pilot 96 (B.1.2), C-MSG2 on 75/91 (B.3.9), R-MSG2 on
+        # 44/49 (B.3.10). The upstream range is 29-48, not B.1's 33-63.
+        self.assertEqual(plans[0x602], {"up first": 29, "up last": 48, "R-MSG2": 44, "R-MSG2 second": 49,
+                                        "down first": 63, "pilot": 96, "C-MSG2": 75, "C-MSG2 second": 91})
+        self.assertEqual(plans[0x402], {"up first": 7, "up last": 29, "R-MSG2": 10, "R-MSG2 second": 20,
+                                        "down first": 38, "pilot": 64, "C-MSG2": 43, "C-MSG2 second": 91})
+        # The CLR offers G.992.1 Annex A only (SPar(1) 0x81), with or
+        # without the Annex B bit, so G.hs can never agree Annex B or its
+        # "tones 1 to 32" option.
+        for word in (0x402, 0x602):
+            clr = NativeHandshake(image, Configuration(dmt=word >> 1, lite=False)).compose("CLR")
+            self.assertEqual(g.decode_modes(clr)[1].keys(), {"A"})
+        # Mode 2 keeps trellis only with bit 0 of caps + 0x2a2.
+        for profile, trellis in ((0, 0), (1, 1)):
+            fresh = NativeMessages1(NativeHandshake(image))
+            m, caps = fresh.native, fresh.caps
+            m._call(0xC1C8, caps + 8, m._r32(fresh.message + 4))
+            m.cpu.mem_write(caps + 0x2A2, pack("<H", profile))
+            m._call(0xBFA4, caps + 8, 2)
+            self.assertEqual((m._r32(caps + 0x220) & 0xFFFF, m._call(0xBDA8, caps + 0x10 + 21 * 16)), (0x602, trellis))
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

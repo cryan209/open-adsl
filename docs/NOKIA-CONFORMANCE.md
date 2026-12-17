@@ -170,6 +170,45 @@ G.992.1 doesn't apply to it, and the bench never enters it.
 `test_operation_mode_1_is_t1413_annex_b` pins the callers, the readers,
 the words and mode 1's capabilities.
 
+### Operation mode 2
+
+Mode 2 is ITU G.dmt on the Annex B carrier plan. `0xc660(manager, 1)`
+picks it instead of mode 4 when the mode word has bit `0x200`, which
+`0xc2b0` sets when the host's Annex B mode set (`caps + 0x29e`) is not
+empty. Its case (`0xbfee`) disables capability 31, keeps trellis
+(capability 21) only if bit 0 of `caps + 0x2a2` is set, runs `0xbf5c`
+(capabilities 6 and 10), and writes `0x602`.
+
+The firmware can't negotiate Annex B. Its CLR offers only G.992.1 Annex
+A (SPar(1) `0x81`), with or without bit `0x200`, so G.hs never agrees
+Annex B or its "Tones 1 to 32" option (Tables B.3 and B.4). Mode 2 then
+runs the Annex B plan after G.hs agreed Annex A, purely on the host's
+configuration. The Nokia M11x2 is an Annex A product, so the host
+presumably never sets it.
+
+The plan getters (transmit vtable `0x890`, receive `0x7e0`) against
+Annex B:
+
+| Getter | Mode 4 (`0x402`) | Mode 2 (`0x602`) | Annex B | |
+| --- | --- | --- | --- | --- |
+| Pilot (`0x7e0 + 0x34`) | 64 | 96 | 96 (B.1.2) | conforms |
+| C-MSG2 carriers (`+0x38`, `+0x3c`) | 43, 91 | 75, 91 | 75, 91 (B.3.9) | conforms |
+| R-MSG2 carriers (`0x890 + 0x38`, `+0x3c`) | 10, 20 | 44, 49 | 44, 49 (B.3.10) | conforms |
+| Downstream first (`0x7e0 + 0x10`) | 38 | 63 | 33 or the FDM filter (B.1.1) | allowed |
+| Upstream range (`0x890 + 0x10`, `+0x14`) | 7–29 | 29–48 | 33–63; 1–32 only if negotiated (B.1, B.2.3) | **deviates** |
+
+In a full mode 4 run, the upstream range pair is the only transmit range
+the firmware reads, at `0x10d10`, `0x122a8` and `0x2a19a`. The wider
+transmit pair (`+0x8`, `+0xc`: 5–63, or 20–54 in Annex B) is never
+called. So in mode 2 the ATU-R would use tones 29–32 without the
+"Tones 1 to 32" bit, which B.2.3 requires for those tones. It would
+also stop at 48. B.2.3 leaves the upper limit to the manufacturer's FDM filters, but
+B.1 requires the ATU-R to transmit on tones 33 to 63. The bench never
+runs the Annex B plan (it clears `0x200` around plan-dependent calls,
+and its peer is Annex A), so neither point is counted in the 46 checks.
+`test_operation_mode_2_annex_b` pins the getters, the CLR and the
+trellis profile bit.
+
 ### Operation mode 3
 
 The mode-request handler `0x2c950` selects mode 3 for request 5, at

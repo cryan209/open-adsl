@@ -515,7 +515,9 @@ with bits on carriers 30 and 31 that the firmware accepts but never maps
 (its Annex A TX getters return the constants 7 and 29).
 `run(..., mask_upstream=False)` reproduces the last one. Outside the
 bench's G.dmt mode, a ROM test also finds that G.lite (operation mode 6)
-sends R-MSG1 with bits 12–14 set, which G.992.2 reserves. See
+sends R-MSG1 with bits 12–14 set, which G.992.2 reserves. The Annex B
+plan (operation mode 2) transmits upstream on 29–48, not Annex B's 33–63.
+Its CLR never offers Annex B. See
 [docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).
 
 ### MEDLEY measurements and firmware-selected rates
