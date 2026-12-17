@@ -135,6 +135,37 @@ watching that entry recorded no access at all; the same watch saw
 capability 6 read once by the C-MESSAGES-RA extractor. It may be read by
 the host through shared memory, which this bench doesn't model.
 
+### Operation mode 1
+
+Operation mode 1 has no caller either (see mode 5 below). Its case
+(`0xbfd8`) disables capability 31 and runs `0xbef0`, then writes mode word
+`0x201`: bit `0x1` and the Annex B carrier-plan bit `0x200`, with no ITU
+bit and no G.dmt bit `0x2`. Mode 3, which the request handler does
+select, writes `0x001`, and its configuration check (`0xc35c`) compares a
+byte with `0x22`, the constant the R-MSG1 builder's T1.413 branch writes.
+So bit `0x1` reads as T1.413, and mode 1 as T1.413 on the Annex B carrier
+plan. That matches ETSI's ADSL over ISDN, which predates G.992.1 Annex B;
+nothing in `specs/` confirms it.
+
+| | Mode 1 (`0x201`) | Mode 3 (`0x001` on the bench) | Mode 4 (`0x402`, the bench) |
+| --- | --- | --- | --- |
+| Annex B plan `0x200` | set | clear | clear |
+| ITU bit `0x400` | clear | clear | set |
+| Capabilities disabled | 4, 6, 7, 9, 10, 16, 26, 27, 31 | 2, 4–7, 9–11, 16, 21, 26, 27, 31 | 6, 10, 21, 31 |
+| Trellis (capability 21) | left on | off with zero configuration | per profile bit |
+| C-MSG-RA margins | only the new initial margin | only the new initial margin | G.992.1 layout |
+
+Mode 3's capabilities come from the bench's zeroed configuration bytes.
+The stored operation mode has only two readers, through the getter
+`0xc3dc`. `0x16c3e`, just before the final allocator `0x9f14`, picks the
+limit its third argument is checked against: 31 minus a configuration
+byte in modes 2 and 4, 15 in mode 3, and 31 otherwise, which covers mode
+1. `0x299b0` checks only for mode 5. No code tests bit `0x1` of the word
+at the offset the word helpers use. Since nothing selects mode 1, it
+can't cause a conformance problem.
+`test_operation_mode_1_is_unreachable_t1413_annex_b` pins the readers,
+the words and mode 1's capabilities.
+
 ### Operation mode 5
 
 Operation mode 5 has no caller in this image. Every call to the mode
