@@ -590,6 +590,26 @@ class MessageFieldTests(unittest.TestCase):
             m._call(0xBFA4, caps + 8, 2)
             self.assertEqual((m._r32(caps + 0x220) & 0xFFFF, m._call(0xBDA8, caps + 0x10 + 21 * 16)), (0x602, trellis))
 
+    def test_teq_solver_is_skipped_in_lite(self):
+        from struct import unpack_from
+        from tools.nokia.ghs import late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        text = lambda address: image[address:].split(b"\0")[0]
+        literal = lambda pc, offset: unpack_from("<I", image, ((pc + 4) & ~3) + offset)[0]
+        # 0x2ef98 "Calculate final TEQ" is the solver's only caller.
+        self.assertEqual(bl_sites(image, 0x30974), [0x2F010])
+        self.assertEqual(text(((0x2EF9E + 4) & ~3) + 0x120), b"Calculate final TEQ \r\n")
+        # isLITE (0xc51c) at 0x2efea; non-zero branches past the solver.
+        self.assertEqual(bl_sites(image, 0xC51C, 0x2F000)[-1], 0x2EFEA)
+        self.assertEqual(unpack_from("<HH", image, 0x2EFF8), (0x2800, 0xD115))   # cmp r0, #0; bne 0x2f028
+        # Lite taps by estimated downstream attenuation (0.5 dB units).
+        tables = [literal(0x2F042, 0xE0), literal(0x2F04C, 0xD8), literal(0x2F050, 0xD8)]
+        self.assertEqual(tables, [0x40754, 0x40814, 0x40854])
+        self.assertEqual(unpack_from("<HH", image, 0x2F03C), (0x2932, 0xDA02))   # cmp r1, #50; bge
+        self.assertEqual(unpack_from("<H", image, 0x2F046)[0], 0x295E)           # cmp r1, #94
+        self.assertEqual([unpack_from("<h", image, t)[0] for t in tables], [4095, 3752, -2750])
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

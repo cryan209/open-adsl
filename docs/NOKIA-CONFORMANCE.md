@@ -297,7 +297,8 @@ G.992.2 Table 35 shares. Two code paths test the Lite bit (`0xc51c`):
   (`0x2dfb2`), even though capability 21 stays on. G.992.2 has no
   trellis coding; Appendix I leaves it to G.994.1 Non-Standard
   Facilities. This conforms.
-- `0x2efea` skips a call to `0x30974` in Lite. I didn't trace it.
+- In Lite, "Calculate final TEQ" (`0x2ef98`) skips the TEQ solver
+  `0x30974` and loads preset taps instead (see "The TEQ solver" below).
 
 R-MSG1 in mode 6, built natively against the bench's G.992.1 C-MSG1,
 compared with Table 32/G.992.2:
@@ -325,6 +326,38 @@ A plan, with the receiver range ending at carrier 255. G.992.2 has 128
 downstream subcarriers (Table 8). Whether bits would ever be loaded
 above 127 depends on the G.992.2 ATU-C's C-B&G and the receiver's
 R-B&G, which needs a G.992.2 peer the bench doesn't have.
+
+### The TEQ solver
+
+`0x30974` is the receiver's time-domain equalizer (TEQ) solver. Its one
+caller, `0x2ef98`, logs "Calculate final TEQ" and is called once per
+training. It first fills a parameter block (`0x2e620`): 32 taps, a
+512-sample block, the receive band from the receive-plan getters (38–255
+on the Annex A plan), and constants 15 and −8 (−14 on the Annex B plan).
+If `0x2871c()` returns 4 it logs "inserting virtual noise for TEQ
+calculation" and adjusts 32 noise entries first. Then:
+
+- Outside Lite, `0x30974` allocates two work buffers and computes taps
+  from the measured channel in floating point (`0x35f10`, `0x3654c`,
+  then `0x307d4`). `0x30a64` follows.
+- In Lite (mode word bit `0x100`), it doesn't call the solver. It copies
+  one of three preset 32-tap tables, chosen by the estimated downstream
+  loop attenuation: the halfword the R-MSG-RA builder (`0x2e062`) clamps
+  to 127 and sends in 0.5 dB units. Below 50 (25 dB) it uses `0x40754`,
+  below 94 (47 dB) `0x40814`, and otherwise `0x40854`.
+
+Both paths write the 32 taps to the receiver block (`+0x88`) and load
+them with `0x186f8`.
+
+Neither G.992.1 nor G.992.2 specifies the TEQ, which is internal to the
+receiver, so there's nothing here to check against the standards. The
+bench can't run the solver either. `training_medley_irq.py` stubs
+`0x2ef98`, with "Calculate final window move" (`0x2ed6c`) and two more,
+because the wire's PCM meter stands in for the receiver front end and
+there are no time-domain samples to solve from. A watched full run
+confirms `0x2ef98` is entered once and returns at once.
+`test_teq_solver_is_skipped_in_lite` pins the caller, the Lite branch
+and the three tables.
 
 `MessageFieldTests` in `test_nokia_conformance.py` pins the mode
 word, the operation mode for both annex sets and the T1.413 constant.
