@@ -87,6 +87,28 @@ PY
 
 The model puts notches at tones **39, 124 and 211**. Using the first spacing and an assumed velocity of 190 million m/s gives **259 m**, close to the inserted 250 m. The gross downstream estimate falls from 2,700 to 2,084 kbit/s even though the working route is still 4 km. Real cable velocity varies with frequency and construction. Multiple branches, mixed gauges or interference can make a single length estimate misleading. Check [Hlog against QLN and SNR](diagnostic-codes.md) rather than treating every gap in a bit plot as a reflection.
 
+## A 100-fold discrepancy in a published loop drawing
+
+[G.996.1 (02/2001)](https://www.itu.int/rec/T-REC-G.996.1-200102-I/en) Figure 9 labels the second section of T Loop #13 **“6.10 m (2 kft)”**. That's in the drawing itself, not just extracted PDF text. Two thousand feet is 609.6 m. [g9961.py](../../g9961.py) uses 610 m, interpreting the metric decimal point as a typo. That's an engineering interpretation, not an official correction.
+
+How much does the choice matter? Keep both 457 m bridged taps and every other section fixed:
+
+```python
+from g9961 import LOOPS, Loop
+
+model = LOOPS['T#13']
+literal = Loop('literal', [model.parts[0], ('section', 24, 6.10), *model.parts[2:]])
+for loop in (model, literal):
+    print(loop.length, [round(loop.loss_db(f), 2) for f in (138000, 300000, 1000000)])
+```
+
+| Second section | Through length | Loss at 138 kHz | At 300 kHz | At 1 MHz |
+| --- | ---: | ---: | ---: | ---: |
+| 610 m | 3,658 m | 46.47 dB | 60.68 dB | 95.87 dB |
+| 6.10 m | 3,054.1 m | 41.44 dB | 53.94 dB | 83.42 dB |
+
+The short interpretation makes the simulated loop **12.45 dB less lossy at 1 MHz**. Always check both units and the actual section list when comparing test reports. For a different use of the same family of loops, see the [T#7 impulse experiment](impulse-tests.md).
+
 ## What isn't included
 
 These trials use a single straight pair except for the explicit branch example. They don't include loading coils, changing impedance, crosstalk, radio interference, wet joints, operator service minima or a real analogue front end. The ADSL2+ model applies per-tone magnitude and a fixed delay rather than a dispersive waveform channel. See [Annex L](reach-extended.md) for another spectrum plan and [SHDSL test lengths](shdsl.md) for why the same loss can correspond to such different cable distances.

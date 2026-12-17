@@ -51,6 +51,8 @@ Data A and B must still be consecutive frames from the framing layer. The marker
 
 See G.992.3 §8.7, Table 9-31 and §§9.5.1–9.5.3. Link power states are different from the numbered training states in a [startup trace](../../STARTUP.md).
 
+VDSL2 has a separate [two-stage low-power procedure](vdsl-low-power.md). A receiver detecting repetitive impulse noise can request a return from L2.2 to L2.1 even without new user traffic.
+
 ## ADSL: a last message before power fails
 
 A subscriber modem can report **loss of power (LPR)** before its signal disappears. A technician looking at the network end can then distinguish a reported power problem from an unexplained loss of signal. The signalling changed between generations:

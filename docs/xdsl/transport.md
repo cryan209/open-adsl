@@ -33,6 +33,8 @@ That one extra byte in the second row costs a whole cell. In the last row the in
 
 Trace it in [aal5.py](../../aal5.py) and [atm.py](../../atm.py), or [send a file through the G.dmt bench](../../STARTUP.md#sending-binary-packets-over-atm).
 
+With [ADSL G.INP](adsl-ginp.md), a retransmitted unit can contain multiple whole ATM cells. In the [retry lab](adsl-ginp-lab.md), the modem only needs a second copy of the middle 15 cells of a 32-cell packet. The usual ATM payload scrambler is disabled in this mode.
+
 ## PTM: count blocks, not cells
 
 **Packet Transfer Mode** can carry Ethernet frames without chopping them into ATM cells. The bench uses 64/65-octet encapsulation: a full data block carries 64 data octets with one sync octet. The ratio `64/65 ≈ 98.46%` describes that block alone. Packet boundaries, checks, idle time and higher-layer headers also matter. See [ptm_tc.py](../../ptm_tc.py) and its [round-trip tests](../../test_ptm_tc.py).

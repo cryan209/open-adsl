@@ -54,6 +54,8 @@ The second line illustrates a familiar low-overhead configuration. More parity o
 
 The same clause defines optional **S = 1/2** for downstream AS0 on the interleaved path. Two codewords fit in one frame, raising that path's framing ceiling to `510 × 8 × 4,000 = 16.320 Mbit/s`. It doesn't double the tones. On the split-band example above, **13.320 Mbit/s gross** would bind first, even with that option. Neither number is a promise of net sync. In the [shared-tone experiment](echo-cancellation.md), enabling both overlap and half-S produced **8,448 kbit/s downstream** in the G.dmt simulator.
 
+A later exception is [G.992.1 Annex I](gdmt-annexes.md). It extends the grid to 2.208 MHz and adds an optional three-codeword mode whose mux-rate formula reaches **24,448 kbit/s**. That's a different calculation from the similarly numbered ADSL2+ requirement below.
+
 ## Why do ITU tables say 14,656 and 24,432 kbit/s?
 
 The informative Appendix V in each of G.992.3 and G.992.5 gives configuration rules for controlling differential delay in a bonding group. Read the rows as limits **under those rules**, per member line. For example, with the 1 ms delay setting and minimum impulse noise protection of zero:

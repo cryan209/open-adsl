@@ -44,6 +44,8 @@ At 4,000 G.dmt data symbols/s these four tones contribute **56 kbit/s gross** ei
 
 Moving a bit like this is a **bit swap**. It requires spare capacity elsewhere and coordination between the two ends. **Seamless rate adaptation (SRA)** can change the total rate without a restart if supported and enabled. A **retrain** interrupts service and repeats initialization.
 
+An earlier [G.dmt dynamic rate adaptation proposal](gdmt-rate-changes.md) fell between the two: no restart, but an explicit allowance for lost data during the change.
+
 ## Follow a trace in Open ADSL
 
 Run `python3 ghs_pcm.py` to inspect mode negotiation and `python3 gdmt_init.py` to follow G.dmt through to data. See [startup notes](../../STARTUP.md) for the message sequence. The [ADSL2+](../../adsl2_init.py) and [VDSL2](../../vdsl2_init.py) Python initialization benches start with a mode already chosen; a missing G.hs exchange there is expected.

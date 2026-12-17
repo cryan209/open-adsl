@@ -2,7 +2,7 @@
 
 # VDSL and VDSL2
 
-**VDSL** stands for *very-high-speed digital subscriber line*. A router labelled “VDSL” often means VDSL2. Check the negotiated recommendation: [G.993.1](https://www.itu.int/rec/T-REC-G.993.1/en) is first-generation VDSL; [G.993.2](https://www.itu.int/rec/T-REC-G.993.2/en) is VDSL2. The rest of this page describes VDSL2.
+**VDSL** stands for *very-high-speed digital subscriber line*. A router labelled “VDSL” often means VDSL2. Check the negotiated recommendation: [G.993.1](https://www.itu.int/rec/T-REC-G.993.1/en) is first-generation VDSL; [G.993.2](https://www.itu.int/rec/T-REC-G.993.2/en) is VDSL2. First-generation VDSL even had a [QAM alternative to DMT and an unacknowledged bit-swap option for DMT](early-dsl.md#vdsl-before-vdsl2). The rest of this page describes VDSL2.
 
 Higher frequencies give a short copper pair room for many more tones than ADSL2+. They also tend to suffer more loss as cable length increases. Moving the DSLAM from the exchange to a nearby cabinet can therefore make a bigger difference than changing the modem.
 
@@ -51,13 +51,15 @@ PY
 
 Expect **down** on 998ADE17 and **up** on 997. See G.993.2 Table 6-1 and Annex B Table B.1 for the profile and band-plan definitions.
 
+A gap inside a band can also be a deliberate [radio protection notch](phoneline-lan.md#a-notch-can-protect-a-radio-not-the-modem), not a fault on the pair.
+
 ## Why neighbouring lines matter
 
 Signals leak between pairs in the same cable. A new subscriber can raise the noise floor on an existing line without changing its length. Several techniques address different parts of the problem:
 
 * **Upstream power back-off (UPBO)** reduces transmit power on short loops so they don't overwhelm weaker upstream signals from longer loops at the DSLAM.
 * **Vectoring** ([G.993.5](https://www.itu.int/rec/T-REC-G.993.5/en)) coordinates a group of lines to cancel far-end crosstalk between them. It can't generally cancel interference from unrelated transmitters outside the group.
-* **Retransmission** (G.INP, [G.998.4](https://www.itu.int/rec/T-REC-G.998.4/en)) resends damaged data units. It helps with bursts of noise rather than removing the coupling between pairs.
+* [G.INP retransmission](ginp.md) resends damaged data units. It helps with bursts of noise rather than removing the coupling between pairs. In the optional [L2.2 keep-alive state](vdsl-low-power.md) retries stop and most downstream symbol positions go quiet.
 
 If a burst of interference affects hundreds of tones, [Save Our Showtime (SOS)](link-events.md) can cut the rate in groups of tones to avoid a retrain.
 

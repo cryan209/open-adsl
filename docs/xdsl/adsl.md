@@ -2,7 +2,7 @@
 
 # ADSL, ADSL2 and ADSL2+
 
-The **A** means *asymmetric*: more capacity is normally available towards the subscriber. On a shared voice line, analogue calls occupy the bottom of the spectrum. A filter keeps DSL energy out of the telephone and stops the phone's changing electrical load from disturbing DSL. The modem must see the DSL frequencies, so it doesn't go behind the phone's low-pass filter.
+The **A** means *asymmetric*: more capacity is normally available towards the subscriber. On a shared voice line, analogue calls occupy the bottom of the spectrum. A filter keeps DSL energy out of the telephone and stops the phone's changing electrical load from disturbing DSL. The modem must see the DSL frequencies, so it doesn't go behind the phone's low-pass filter. See [why the original power mask protects V.90 and what else the filter may need to pass](telephone-coexistence.md).
 
 ## What changed between generations?
 
@@ -36,12 +36,18 @@ An annex letter only makes sense alongside a recommendation. **G.992.1 Annex B**
 | --- | --- |
 | A | Plain old telephone service (POTS) below DSL |
 | B | ISDN on the pair; leaves more low-frequency spectrum for the underlying service |
-| C | Operation in a cable alongside time-compression multiplexed ISDN; interference changes with the ISDN timing |
+| [C](gdmt-annexes.md) | Operation in a cable alongside time-compression multiplexed ISDN; interference changes with the ISDN timing |
+| [H (G.992.1)](gdmt-annexes.md) | Synchronized symmetric DMT, taking turns around the ISDN interference |
+| [I (G.992.1)](gdmt-annexes.md) | Short-loop operation up to 2.208 MHz alongside time-compression multiplexed ISDN |
 | J (ADSL2/2+) | All-digital operation with extended upstream use of low frequencies |
 | [L (ADSL2)](reach-extended.md) | Reach Extended ADSL2 over POTS; concentrates power below 552 kHz with split or overlapping directions |
 | M (ADSL2/2+) | Extends upstream above the usual Annex A split, potentially trading downstream capacity for upload speed |
 
 Annex M doesn't create more spectrum. Moving the split can give away some of the strongest downstream tones. Both endpoints and the operator's configuration must allow the change.
+
+## Can ADSL use G.INP?
+
+ADSL2 and ADSL2+ can negotiate [downstream retransmission over ATM or PTM](adsl-ginp.md). The return channel uses 24 bits of every upstream data frame. A data interleaver depth of one is normal in this mode, not evidence that protection is disabled. The [packet experiment](adsl-ginp-lab.md) shows why retry memory matters even when there's plenty of SNR.
 
 ## Try it
 

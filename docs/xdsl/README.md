@@ -14,6 +14,20 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 
 | Question | Article |
 | --- | --- |
+| What were CAP, RADSL, HDSL and G.lite? Was VDSL always DMT? | [Early DSL and competing line codes](early-dsl.md) |
+| Could G.dmt be symmetric or use 2.208 MHz? | [Annexes C, H and I: timing, spectrum and framing](gdmt-annexes.md) |
+| Could original ADSL change rate without retraining? | [G.dmt's proposed dynamic rate changes](gdmt-rate-changes.md) |
+| How could a 7 MHz home LAN interfere with 1.1 MHz ADSL? | [Phone wiring, aliasing and radio notches](phoneline-lan.md) |
+| Why did ADSL engineers put a microphone against a phone? | [Handsets, V.90 and metering pulses](telephone-coexistence.md) |
+| Can two 50 mV spikes give completely different error counts? | [ITU impulse waveforms and an interleaving experiment](impulse-tests.md) |
+| Does loading the extra ADSL2+ tones cost packets during a burst? | [A controlled upper-band experiment](plus-impulses.md) |
+| Can a modem spot periodic noise even when CRCs stay clean? | [ADSL2 impulse histograms and their hidden settings](impulse-monitor.md) |
+| Can ADSL2+ use G.INP over ATM? How can I tell? | [Handshake fields, upload cost and Lantiq driver evidence](adsl-ginp.md) |
+| How much memory does an ADSL retry need? | [Recover an AAL5 packet and calculate the retry window](adsl-ginp-lab.md) |
+| When does interleaving beat a retry? | [Sampled ADSL2+ burst recovery and delivery timing](adsl-ginp-waveform.md) |
+| Can upstream noise make the exchange skip a needed retry? | [Sampled G.INP feedback and false ACKs](adsl-rrc-lab.md) |
+| How does G.INP protect the request to resend? | [Retransmission, Golay coding and counters](ginp.md) |
+| Why would VDSL2 transmit only nine symbols out of 64? | [Low-power states L2.1 and L2.2](vdsl-low-power.md) |
 | How far can ADSL reach? How do branches affect the line? | [Loop lengths, handshake and packet tests](loop-reach.md) |
 | Can one pair carry 2 Mbit/s each way? | [SHDSL, TC-PAM and regenerators](shdsl.md) |
 | Why can SHDSL pick the wrong amplitude but recover the right bits? | [Run the 16- and 32-TCPAM lab](shdsl-lab.md) |
@@ -24,6 +38,7 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | When does sharing frequencies help a long copper line? | [Reach Extended ADSL2: four Annex L modes and a 6 km experiment](reach-extended.md) |
 | What do 17a, 35b, 998 and vectoring mean? | [VDSL and VDSL2](vdsl.md) |
 | How does a modem decide how many bits each frequency can carry? | [From handshake to showtime](signals.md) |
+| What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
 | Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
 | Is the line noisy, capped or losing sync? | [Reading line statistics](line-stats.md) |
 | Can a zero-bit tone still transmit? Why is the noise plot frozen? | [Raw diagnostic codes, blackouts and virtual noise](diagnostic-codes.md) |
@@ -35,9 +50,11 @@ Look for **mode** or **modulation** on the modem's status page. An advertised li
 
 | Mode | ITU-T recommendation | Distinguishing feature |
 | --- | --- | --- |
-| ADSL (G.dmt) | G.992.1 | Asymmetric; about 1.1 MHz over analogue telephone service |
+| [HDSL](early-dsl.md) | G.991.1 | Symmetric 1.544 or 2.048 Mbit/s service using 2B1Q or, for some configurations, CAP |
+| ADSL (G.dmt) | G.992.1 | Typically asymmetric; about 1.1 MHz over analogue telephone service in Annex A |
 | G.lite | G.992.2 | Reduced-rate ADSL designed for splitterless installation |
 | ADSL2 | G.992.3 | Similar spectrum to ADSL, revised framing and adaptation |
+| [Splitterless ADSL2](early-dsl.md) | G.992.4 | Reduced mandatory rates; higher rates optional |
 | ADSL2+ | G.992.5 | Extends downstream to about 2.2 MHz |
 | VDSL | G.993.1 | First-generation very-high-speed DSL; distinct from VDSL2 |
 | VDSL2 | G.993.2 | Multiple bands per direction; up to about 35 MHz on profile 35b |

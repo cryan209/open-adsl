@@ -64,6 +64,10 @@ for raw in (60, 1009, 1023, 512):
 PY
 ```
 
+## Bursts that don't show up in CRC counts
+
+ADSL2's optional [impulse noise monitor](impulse-monitor.md) reports two histograms: estimated protection needed per cluster and time between clusters. Its default timing bins group all intervals of nine or more data symbols together. Check the histogram settings before concluding that two lines have the same interference pattern.
+
 ## Virtual noise: why the margin can look pessimistic
 
 In optional `SNRM_MODE = 2`, the receiver uses the **larger** of the current external noise and a configured virtual noise floor at the same reference point. It doesn't add the two powers or inject a signal onto the pair. The transmitter-referred floor is converted to a received value using the channel power gain `|H(f)|²`.

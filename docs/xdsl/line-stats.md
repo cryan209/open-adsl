@@ -24,7 +24,7 @@ Start with **negotiated mode, direction and time since the last sync**. Record t
 * **ES / SES** (errored / severely errored seconds): count affected seconds rather than individual errors. Several failures can fall in one second. Exact criteria depend on the monitored layer and standard.
 * **LOS / retrains**: loss of signal and restarts. Not every restart is a line fault; configuration changes and modem reboots also interrupt sync.
 
-**Interleaving** spreads a short burst of errors across codewords so each may still be correctable, at the cost of delay. Interleaver depth isn't a delay in milliseconds. **INP** describes impulse noise protection; it isn't a count of observed impulses. [G.INP retransmission](vdsl.md) offers another way to protect data.
+**Interleaving** spreads a short burst of errors across codewords so each may still be correctable, at the cost of delay. Interleaver depth isn't a delay in milliseconds. The [two-impulse experiment](impulse-tests.md) shows what changing depth from 4 to 64 buys on one simulated loop. **INP** describes impulse noise protection; it isn't a count of observed impulses. [G.INP retransmission](ginp.md) offers another way to protect data. Its `rtx-tx` counter counts attempts, while `rtx-c` counts recovered units, so their difference isn't a loss count.
 
 ### Worked example: did the DSL link drop?
 
