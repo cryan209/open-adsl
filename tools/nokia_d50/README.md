@@ -188,7 +188,8 @@ The host prints this field as the ATU-R `VID`, separately from the G.994.1 provi
 - **`0x4f`, Alcatel Microelectronics:** Alcatel's chip division. It gets the same presets and line-class bit as Alcatel Network Systems (`0x22`).
 - **`0x10`, PairGain:** gets its own preset, so `SHRTPAIR` reads as short-loop PairGain rather than "short pair".
 - **`0x04`, Texas Instruments:** TI's own modems get mask `0x03`. No entry has far-end bit `0x02`, so only the generic presets apply.
-- **`0xaa` (170):** beyond the 82 entries of the 1998 list. The firmware always groups it with Alcatel. Besides this selector, the functions at `0x101d4` and `0x10ac4` each test `0x22`, `0x4f` and `0xaa` together. Its owner, perhaps a later assignment or a private code, is not established.
+- **`0xaa` (170): probably Alcatel's MTK-20141.** It is beyond the 82 entries of the 1998 list, and the firmware always groups it with Alcatel. Besides this selector, the functions at `0x101d4` and `0x10ac4` each test `0x22`, `0x4f` and `0xaa` together. The routine at `0x177a0` then splits the family. Alcatel `0x22` with a flag set leads to an adjustment logged as `ALCA REV` (`0x178c8`), while `0xaa` leads to a different one logged as `A141 REV` (`0x17830`). Alcatel Microelectronics' MTK-20141 was its 1999 "DynaMiTe" PCI ADSL chipset, built on the MTC-20154 front end ([product brief](https://www.insidegadgets.com/wp-content/uploads/2012/05/mtk20154.pdf)). `A141` is most likely that part, so `0xaa` would be the ID those PCI modems sent. The label is the only link; no MTK-20141 firmware or capture showing `0xaa` has been examined.
+- **`GSPN_BUG`:** `0x17f00`–`0x17fc0` sets bit 7 of line-state byte +15 and logs `GSPN_BUG` when the far end is Globespan (`0x39`), a mode field equals 4, and `LUP` is between 14,000 and 15,500 ft. That is a Globespan workaround applied only on loops of about 14–15.5 kft.
 
 ### LUP is a loop length in feet
 
@@ -213,7 +214,25 @@ LUP = B[i] − ((M − 85·g − 0xE00) · A[i] >> 8)     clamped to 0..30000
 | 20 | 86.2 | 901 | 3.34 | 3.25 | 2.25 |
 | 31 | 133.7 | 828 | 3.64 | 3.54 | 2.51 |
 
-The agreement is within 3% at every tone. Read as metres, the same slopes would be under 1 dB/kft, far below any telephone cable. So `LUP` is the estimated loop length in feet of 26 AWG-equivalent cable, capped at 30 kft. The preset limits then read naturally: `SHRT ADI` up to 7.5 kft, `MED  ADI` 7.5–12 kft, `LONG ALL` beyond 15.5 kft. The intercepts `B[i]` (about 8,000–12,000) set the length at the 42 dB reference; what `P` measures in absolute terms is not established.
+The agreement is within 3% at every tone. Read as metres, the same slopes would be under 1 dB/kft, far below any telephone cable. So `LUP` is the estimated loop length in feet of 26 AWG-equivalent cable, capped at 30 kft. The preset limits then read naturally: `SHRT ADI` up to 7.5 kft, `MED  ADI` 7.5–12 kft, `LONG ALL` beyond 15.5 kft. The intercepts `B[i]` (about 8,000–12,000) set the length at the 42 dB reference.
+
+### What P measures
+
+`0x9f40` is not called directly. It is the entry action of a startup state in two state tables, at `0x80017e60` and `0x800180e0`. Each 32-byte entry holds an entry function, flags, two state-number bytes, an 8-character name, a duration and the common handler `0x17720`. Previous and next states below are the neighbouring table entries:
+
+| Table | State running `0x9f40` | Duration | Previous state | Next state |
+| --- | --- | ---: | --- | --- |
+| G.992.1 / T1.413 (`0x800180c0`) | `CQUIET3B` | 4000 | `CQUIET3A` | `CQUIET3C`, then `CREVERB1` |
+| G.hs variant (`0x80017e40`) | `QIET3BHS` | 9000 | `QIET3AHS` | `RST_GHS` |
+
+In G.992.1 (10.4), the exchange sends C-PILOT1 or C-QUIET3A while the customer modem sends R-REVERB1, a known wideband upstream signal. The exchange measures R-REVERB1 to set its receive gain and choose the downstream power cut-back; this repo's bench does the same in `gdmt_init.py`, averaging R-REVERB1 over a 512-symbol timer. `CQUIET3B` follows that window, and `CREVERB1` is the first wideband downstream signal. So:
+
+- `P` is the received R-REVERB1 power on upstream tone `i`.
+- `g` is the receive gain the exchange applied while measuring it.
+- `LUP` converts the resulting loss into feet of 26 AWG.
+- `TXF` is chosen just before `CREVERB1` is sent, so the first wideband downstream signal already uses the chosen transmit filter.
+
+This rests on the state, the tone range and the units. The store that fills `P` (structure offset `+0x2c`, reached through a pointer) has not been located, so the identification of `P` with R-REVERB1 power is an inference. The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (time-domain equaliser lengths) and `CAP` come from the same training phase.
 
 ### Provenance limits
 

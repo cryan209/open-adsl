@@ -21,13 +21,13 @@ A status page or log showing `VID 0022` is reporting the T1.413 form. One showin
 | `0x22` | `ALCB` | Alcatel Network Systems | M1122 Alcatel proprietary start-up; D50 DMT8A4 Alcatel presets |
 | `0x39`, `0x46` | `GSPN` | Globespan | M1122 vendor classifier; D50 DMT8A4 `GSI AN13` preset (`0x39` only) |
 | `0x4f` | | Alcatel Microelectronics | D50 DMT8A4, grouped with `0x22` |
-| `0xaa` | | Not in the 1998 list | D50 DMT8A4, grouped with `0x22` |
+| `0xaa` | | Probably Alcatel MTK-20141 (PCI chipset); not in the 1998 list | D50 DMT8A4: Alcatel group, but its own `A141 REV` adjustment |
 
 Sources: [Nokia M1122 peer vendor workarounds](../NOKIA-CONFORMANCE.md#peer-vendor-workarounds) and [D50 far-end vendor codes](../../tools/nokia_d50/README.md#far-end-vendor-codes). The G.hs codes are those [go-dsl](https://github.com/janh/go-dsl) uses to label modems. The 1998 list gives `0x46` to Cisco Systems; see the note under the list.
 
 ## The 1998 list
 
-ANSI T1.413-1998 assigns the numbers in its Annex D. The list below is the copy in the [udslctl driver source](https://sabi.co.uk/Proj/udsl/udslctl.c), which says it follows Annex D. It agrees with every ID the firmware above confirms independently (`0x1c`, `0x22`, `0x39`), but it was not checked against the standard's own text. IDs 0 and 1 are unassigned. It ends at 82, so later numbers such as `0xaa` are missing. The [T1.413a-2001 supplement](https://webstore.ansi.org/standards/atis/t1413a2001) describes deriving 16-bit IDs from T1.220 four-letter company codes instead.
+ANSI T1.413-1998 assigns the numbers in its Annex D. The list below is the copy in the [udslctl driver source](https://sabi.co.uk/Proj/udsl/udslctl.c), which says it follows Annex D. It agrees with every ID the firmware above confirms independently (`0x1c`, `0x22`, `0x39`), but it was not checked against the standard's own text. IDs 0 and 1 are unassigned. It ends at 82, so later numbers such as `0xaa` are missing. The D50's TI firmware labels `0xaa` `A141`, which points to Alcatel's MTK-20141 PCI chipset; see [D50 far-end vendor codes](../../tools/nokia_d50/README.md#far-end-vendor-codes). The [T1.413a-2001 supplement](https://webstore.ansi.org/standards/atis/t1413a2001) describes deriving 16-bit IDs from T1.220 four-letter company codes instead.
 
 | ID | Vendor | ID | Vendor | ID | Vendor |
 | ---: | --- | ---: | --- | ---: | --- |
