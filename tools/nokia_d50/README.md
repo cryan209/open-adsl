@@ -271,7 +271,38 @@ The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (t
 
 So `P` is the 32-symbol average of |Σ FFT[tone 8]|², the coherently integrated received power of the activation tone.
 
-**What the accumulator does not include.** The FFT itself (the per-tone (re, im) array that step 1 reads) is computed elsewhere, probably in the symbol interrupt, and was not traced. Two other energy routines are separate from this path:
+### The receive FFT
+
+The FFT does not run in an interrupt. Each symbol, the state dispatcher calls the receive routine and then the state's entry function, all in the main loop.
+
+**Interrupts.** The service table at address 0 uses only four vectors:
+
+| Vector | Handler | Role |
+| --- | --- | --- |
+| INT4 | `0x1b40` | Sets a bit in the interrupt selector (`0x019c0200`) |
+| INT5 | `0xf80` | Generic dispatcher. It indexes a 16-byte-per-entry handler table at `0x800005f4` (handler, mask, flags, argument), which is filled at run time and is not in the image |
+| INT6, INT7 | `0x1b70`, `0x1c28` | Ring-buffer transmit for McBSP0 and McBSP1 (host serial links) |
+
+The routine at `0x8d60`–`0x8dc0` programs DMA channel registers (`0x0184004c`, `0x01840054`). That suggests samples reach memory by DMA rather than per-sample interrupts, but the DMA source was not traced.
+
+**Receive routine `0x141c0`.** The dispatcher calls it at `0x14a64` with the port structure, a mode in `b4` (1, 2 or 4), and a pointer to a slot in its own frame (`b15 + 0xc`).
+
+1. It handles the sample buffer with `0x600` and `0x788`. The sample count is 0x40 or 0x80; these steps were not decoded further.
+2. It calls the FFT driver `0x1cae0` (`0x14344`, or `0x143a4` on the other path). The input is `*(port + 0x28)`, a per-line-group sample buffer at `0x800012dc` or `0x80010828`, and the output starts `0x200` bytes later. `b6` is log2 N: 6 for 64 points, the 32 upstream tones of Annex A, or 7 for 128 points.
+3. It stores the driver's result into the frame slot (`0x14374`/`0x143cc`).
+
+**FFT driver `0x1cae0` and passes `0x19aa0`.**
+
+- The driver calls `0x19aa0` (log2 N + 1) / 2 times, alternating buffers with a ping-pong flag. So the FFT is radix-4, with a radix-2 pass when log2 N is odd.
+- `0x19aa0` is hand-written assembly. It saves every register on two stacks, uses circular addressing (AMR), and picks a twiddle descriptor from `0x80000498`. Its butterflies are complex multiplies built from Q15 partial products: `smpyh`, `smpylh` and `smpyhl`, plus `mpyus`/`mpyluhs` for 32 × 16-bit precision.
+- **Twiddle tables.** The descriptor at `0x80000498` (`0x800004b8` for the other line group) points to interleaved Q15 (sin, cos) tables: `0x80000800` (N = 64, sin(2πk/64) = 0, 3212, 6393, 9512, …) and `0x80000958` (N = 128). The remaining pointers (`0x80000900`, `0x80000940`, `0x800009e1`, …) are probably bit-reversal and stage tables; they were not checked.
+- The output is 8 bytes per bin (32-bit re and im), which is the stride `0xc8a8` uses.
+
+**Hand-off to the detector.** The dispatcher loads the frame slot into `b8` (`0x14b44`) before calling the entry function. Both detectors move it into `b6` in the delay slots of their call to `0xc8a8` (`MV b8, b6` at `0xd5a8` in `C_T1ACT` and `0xcbe8` in `C_TONES`). Inside `0xc8a8`, `b6` becomes the per-tone base (`MV b6, a13` at `0xc90c`), and the accumulate loop reads bin k at base + 8k. So the chain from samples to `P` is:
+
+samples → `0x141c0` → FFT `0x1cae0`/`0x19aa0` → bins → `0xc8a8` coherent sums → |sum|² → `0xd548` 32-symbol average → `P` → `LUP`.
+
+**Other energy routines.** Two other energy routines are separate from this path:
 
 - `0x504` is a sum of squares of 16-bit time samples. The AGC at `0xc140`–`0xc240` sums four 128-sample blocks from the receive ring buffer with it, takes `0x1b6e8`'s log, and derives a gain step `(0x2700 − log) · 3 >> 8`. That is probably the source of LUP's gain `g`, but the store into line-state byte +5 has not been followed.
 - `0x5684` is a sliding-window energy over a circular sample buffer: it adds each new sample's square and subtracts the oldest. It is a time-domain signal detector.
