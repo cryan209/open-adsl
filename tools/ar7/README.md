@@ -1,7 +1,10 @@
 # TI AR7 / D-Link DSL-502T line DSP
 
-This is an offline reset trace of the **C62x DSL PHY**, not an emulated MIPS
-router. It neither generates DSL symbols nor claims line-side readiness.
+This emulates the **C62x DSL PHY** offline, not the MIPS router around it.
+The DSP's own transmit samples drive the bench's central-office peer, which
+[reaches G.dmt SHOWTIME](#ghs-cleardown-and-gdmt-peer-showtime) in
+checkpointed replays. Sustained data transfer, a modem-side link-up and
+copper operation are unverified.
 
 ## Original router image
 
