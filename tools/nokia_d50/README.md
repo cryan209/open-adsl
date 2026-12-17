@@ -139,6 +139,48 @@ A cinit pointer of −1 is the compiler's RAM model: the loader, not the DSP, in
 
 So one DSP image serves all eight ports of the DMT8 card, each with its own analogue front end. `LineRanger` is the name in the string; its hardware is not identified.
 
+### Execute the diagnostics reset prefix
+
+```sh
+python3 -m tools.nokia_d50.diag_probe dmt8a4od.stm
+python3 -m tools.nokia_d50.diag_probe dmt8a4od.stm --parameters 3f000008
+python3 -m tools.nokia_d50.diag_probe dmt8a4od.stm --parameters 3f000008 --clock-period 16
+D50_DIAG_STM=/path/to/dmt8a4od.stm python3 -m unittest tools.nokia_d50.test_diag_probe
+```
+
+The strict run starts the original reset vector, using only the 36 image load
+records. It reaches `c_int00`, `_auto_init(-1)`, then diagnostics `main` and
+publishes a result-area pointer `0x800077a4` at `0x8001fffc`. It stops at PC
+`0x2ba8` (639 execute packets, 1,047 cycles) on the first read of the four bytes
+at `0x8001fff8`; the DSP image does not initialize these bytes.
+
+The companion ARM OAM initializes the word in its diagnostics loader. At
+`0x10b964–0x10b970` it passes address `0x8001fff8` and the four-byte value to
+`0x10ed6c`, which writes the HPI address and data at ARM addresses
+`0x00800004` and `0x00800000`. The bytes, in address order, are a test mask
+`0x3f`, the low nibbles of cfg bytes `0x6f` (high nibble) and `0x70` (low),
+board flags (bit 4 from the first read and bit 5 shifted left once from the
+second read of `0x0040007c`), and the modem count (bits 6:4 of the
+port-configuration byte; zero maps to eight). The ARM also writes
+`0xffffffff` at `0x8001fffc`; the DSP overwrites it before reading these
+parameters, and the probe does not need to seed it. Actual board values
+have not been measured.
+
+The explicit eight-modem fixture `3f 00 00 08` is copied by the native DSP
+to `0x800074dc`. It reaches PC `0xaf78` in 942 packets (1,421 cycles) and stops
+at the first hardware read: McBSP0 PCR0, `0x018c0024`. The next instruction
+pair sets `0x2000` (XIOEN) without setting CLKXM, and the routine counts
+rising edges of CLKXP (bit 1), which reads the CLKX pin in this mode.
+See the [TI McBSP reference](https://www.ti.com/lit/ug/spru580g/spru580g.pdf#page=62).
+With an explicitly simulated CLKX square wave, the original code completes
+its clock count and restores PCR0. The clock field at `0x800077a8` reports
+129,539 with a 16-cycle input, 259,040 with a 32-cycle input. These values
+test the guest's response to a synthetic pin, not the actual D50 clock.
+Both runs stop on the guest's first Timer0 control write,
+`0x01940000 = 0x000003c1` at PC `0x988c`. No timer/interrupt, AFE, or line
+test has passed. No extra CPU instructions or AR7 board behavior were
+added to the shared core.
+
 ### Modem: transmit-filter presets chosen by far-end vendor
 
 The modem has few strings. Most are 8-character display fields sent to the host, such as `LUP`, `TXF`, `ATN`, `MAR` and the failure codes `BAD_CRC`, `BAD_BIT`, `BADREVRB`, `BADSEGUE`, `TIMEOUT`, `LOS`, `RACKFAIL`, `BAD_CARS` and `BAD_TREL`. The most informative data is a 16-entry table at `0x80009a7c`. Each 60-byte entry has the following fields:
