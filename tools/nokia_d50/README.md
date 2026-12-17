@@ -231,11 +231,11 @@ So LUP and TXF are computed as soon as the exchange goes quiet after activation,
 
 **The store.** P (line state +0x2c) is written by the activation detector at `0xd548`, the entry function of state `C_T1ACT` (`0x80017ce8`; `C_T1adi` at `0x80017fc0` in the other table). That state has duration `0xffff`, so it waits until the remote answers.
 
-1. `0xc8a8` arms the tone detector (see [The tone accumulator](#the-tone-accumulator)). Its first output, receiver block +0x38/+0x3c, is the power on tone 8.
-2. On each pass, the detector reads a 64-bit energy from receiver block +0x38/+0x3c. It tests that energy against `0x9c4000` and 10000, logging `IN DELTA`, `OUTDELTA`, `ST_T1ACT` or `ACT_RST`. It keeps a smoothed copy in receiver word +8: `avg += (x − avg) >> 5` (`0xd8d8`–`0xd8ec`), an exponential average with a 32-symbol time constant.
+1. `0xc8a8` arms the tone detector (see [The tone accumulator](#the-tone-accumulator)). Its first output, detector block +0x38/+0x3c, is the power on tone 8.
+2. On each pass, the detector reads a 64-bit energy from detector block +0x38/+0x3c (`ldw *+b10[14]`/`[15]` at `0xd5c0`, where `b10` holds its `a6` argument). It tests that energy against `0x9c4000` and 10000, logging `IN DELTA`, `OUTDELTA`, `ST_T1ACT` or `ACT_RST`. It keeps a smoothed copy in receiver-block word +8: `avg += (x − avg) >> 5` (`0xd8d8`–`0xd8ec`), an exponential average with a 32-symbol time constant.
 3. When `0xc360` confirms the detection, `0xd790`–`0xd7a4` sets line-state byte +0x26 (the LUP tone index `i`) to **8** and copies the smoothed energy into line state +0x2c, which is **P**.
 
-`0xd44c`–`0xd464` and `0xcf94`–`0xcfb0` copy a second accumulator (receiver word +0x5c, summed in steps of x >> 5) into the same field on other detection paths. I have not decoded which tone index those paths set.
+`0xd44c`–`0xd464` and `0xcf94`–`0xcfb0` copy a second accumulator (word 23, +0x5c, of the block in `b10`, summed in steps of x >> 5) into the same field on other detection paths. Which block `b10` holds there, and which tone index those paths set, have not been decoded.
 
 **Meaning.** Tone 8 is 34.5 kHz. To my knowledge it is the T1.413 tone for R-ACT-REQ and R-ACK1, with 10 for R-ACK2, which matches the detector parameters 8 and 10. That comes from memory of T1.413; no copy of the standard has been checked here. In G.hs mode, line-state byte +3 bit 0 makes LUP use tone 17 instead, one of the three A43 upstream G.hs carriers (9, 17, 25 in [`ghs.py`](../../ghs.py)). Either way:
 
@@ -253,12 +253,14 @@ The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (t
 
 `0xc8a8` is both the detector's setup and its per-call measurement. `a4` selects which.
 
-**Setup (`a4` ≠ 0).** It writes a list of seven tone indices into the detector block at +0x1c: **8, 6, 10, c, c − 2, c + 2, 17**, where c is line-state byte +0x27. The first three cover the 25.9–43.1 kHz upstream activation tones, and 17 is a G.hs upstream carrier. It also sets `b10` = receiver block + 0x38, the start of the output array.
+**Arguments.** Both callers swap the two block pointers in the last delay slot of the call (`MV a11, a6 || MV a6, b4` at `0xd5a0`–`0xd5b0`, and likewise at `0xcbcc`–`0xcbd8`). So inside `0xc8a8`, `b4` is the detector block (`*(port + 0xd0)`) and `a6` is the receiver block (`*(port + 0xb0)`).
+
+**Setup (`a4` ≠ 0).** It writes a list of seven tone indices into the receiver block at +0x1c: **8, 6, 10, c, c − 2, c + 2, 17**, where c is line-state byte +0x27. The first three cover the 25.9–43.1 kHz upstream activation tones, and 17 is a G.hs upstream carrier. It also sets `b10` = detector block + 0x38, the start of the output array.
 
 **Measurement (`a4` = 0).** This runs with interrupts masked (CSR GIE cleared):
 
-1. `0xc990`–`0xca90` takes each listed tone's FFT output (re, im; 8 bytes per tone) and adds it into a running complex sum in the receiver block, words 0–13. These are coherent sums, not power sums, so a steady tone adds up while noise partly cancels.
-2. `0xcad8`–`0xcb10` turns each sum into power. It shifts re and im left 8 bits (`sshl`), squares the high halves (`mpyh`), halves and adds them, and stores |sum|² as a 64-bit value at words 14–27: 32-bit power, with a high word from `shr 0x1f`.
+1. `0xc990`–`0xca90` takes each listed tone's FFT output (re, im; 8 bytes per tone) and adds it into a running complex sum in the detector block, words 0–13. These are coherent sums, not power sums, so a steady tone adds up while noise partly cancels.
+2. `0xcad8`–`0xcb10` turns each sum into power. It shifts re and im left 8 bits (`sshl`), squares the high halves (`mpyh`), halves and adds them, and stores |sum|² as a 64-bit value at detector-block words 14–27: 32-bit power, with a high word from `shr 0x1f`.
 3. `0xcb18` zeroes the 14 sum words through the fill routine `0x280` for the next window.
 
 **Readers.** The output layout explains every reader:
@@ -270,6 +272,20 @@ The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (t
 | 26/27 (+0x68) | 6: tone 17 | `C_TONES` detector `0xcb8c` (G.hs) |
 
 So `P` is the 32-symbol average of |Σ FFT[tone 8]|², the coherently integrated received power of the activation tone.
+
+### The receive data path
+
+**Where the samples come from is not settled.** The evidence found so far:
+
+- **An external line-interface device sits on EMIF CE0 at `0x00400000`.** Each of the eight lines has a 16 KB window: `0x00400000 + (line << 14)`. Start-up (`0x18fc8`–`0x19180`) writes device registers `0x00400040`, `0x00400044` and `0x00400070`, writes the same value to every line's `+0x320` and `+0x324`, then clears and polls interrupt 5. So INT5 (external interrupt 5) is the device's interrupt. Other code uses shared registers at `0x00401000`–`0x00401c00` and `0x0040015c`.
+- **DMA channel 3 reprograms channel 2 from a queue (a linked-list DMA).**
+  - **Channel 3 setup (`0x8d84`–`0x8dc0`).** It copies five-word records, up to six per pass, from the queue whose pointer is at `b14 + 0x228` (`0x80000700`; `b14` = `0x800004d8`), starting 4 bytes in (the count is the halfword at offset 0). Transfer count: 5 elements per frame. Priority control: `0x0702a0d1`, which by the C620x layout as I remember it means read-synchronised to event 10, frame-synchronised, with a completion interrupt.
+  - **Destination.** The completion handler (`0x8180`–`0x8220`) restarts the channel and points DST3 at `0x01840024`, inside channel 2's register block. Writing priority control last starts channel 2, so the record order is probably (count, DST, SRC, secondary control, priority control). The order of the middle two words is not settled.
+- **Records found.** Records are built at `0x79e0`–`0x80e0`, `0x9330`–`0x9700` and `0x9bc8`–`0x9dc8`:
+  - **10 words** between a RAM buffer and the line's device window + `0x328`. Priority control `0x03000051`: both addresses increment.
+  - **32 words** (`0x20`, i.e. 64 16-bit samples, one upstream symbol) between RAM `0x80000720` (`b14 + 0x248`) and the line's window + `0x1700`. Priority control `0x03000041`: one side fixed, one incrementing. If word 1 is the source, this reads a device FIFO into RAM, which is what a receive transfer would look like. If word 1 is the destination, it fills 32 device words from one RAM word. Nothing else references `0x80000720`, so this is probably not the FFT's input.
+  - A second queue at `*(b14 + 0x22c)` holds 8-byte device-register writes (register numbers such as `0xc1`–`0xc3` per line, and values such as `0x48000000`).
+- **No writer of the FFT input ring has been found.** The ring is `*(port + 0x28)` (`0x800012dc`, `0x80010828`). The receive path only reads it: `0x600` subtracts one 16-bit array from another, and `0x788` copies from the circular buffer into the FFT input with a gain shift. No DSP store or DMA record writes it. One possibility is that the line-interface device writes samples into DSP memory itself, for example through the host port interface. That has not been checked.
 
 ### The receive FFT
 
@@ -308,6 +324,10 @@ samples → `0x141c0` → FFT `0x1cae0`/`0x19aa0` → bins → `0xc8a8` coherent
 - `0x5684` is a sliding-window energy over a circular sample buffer: it adds each new sample's square and subtracts the oldest. It is a time-domain signal detector.
 
 `0x17514` (state `PARAMEAS`, a diagnostic mode with `TxREVERB`, `TxMEDLEY`, `PARAMTST` and `LOOPBACK`) computes the same per-tone |X|² for 64 tones and keeps 64-bit totals and per-tone peaks. It is not the activation path.
+
+### Disassembler note
+
+Capstone 5.0.7's TMS320C64x decoder ignores the `y` bit (bit 7) of basic-format loads and stores. It prints every one as `.D1` with A-side base and offset registers, so `stw b10, *b15--[4]` came out as `*a15--[4]`. That affected 4105 of 7474 such instructions in `dmt8a4co.stm`. `ti_stm.py` now corrects the unit and the memory operand (`_fix_d_unit`). Notes written before the fix were rechecked for the detector path. The block assignment in [The tone accumulator](#the-tone-accumulator) changed as a result: the sums and powers are in the detector block, not the receiver block.
 
 ### Provenance limits
 

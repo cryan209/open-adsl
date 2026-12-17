@@ -168,9 +168,26 @@ def _sweep(image, start, size, strings=None, md=None):
             pending = None
         elif pending:
             pending = pending[:2] + (pending[2] - 1,) if pending[2] > 1 else None
-        text = f"{insn.mnemonic} {insn.op_str.replace(chr(9) + '||', '')}".strip()
+        text = _fix_d_unit(word, f"{insn.mnemonic} {insn.op_str.replace(chr(9) + '||', '')}".strip())
         lines.append(f"{address:08x} {word:08x} {bar} {text:34}{'; ' + note if note else ''}")
     return Sweep(lines, branches, calls)
+
+
+def _fix_d_unit(word, text):
+    """Correct Capstone's base register for basic-format loads and stores.
+
+    In the C62x load/store format (bits 3-2 = 01), bit 7 (y) selects .D2 and
+    makes the base and offset registers B-side. Capstone 5.0.7 ignores y and
+    always prints .D1 with A registers, so `*b15--[4]` comes out as `*a15--[4]`.
+    """
+    if (word >> 2) & 3 != 1 or not (word >> 7) & 1:
+        return text
+    memory = re.search(r"\*[^,\s]*(?:\[[^\]]*\])?", text)
+    if not memory:
+        return text
+    operand = re.sub(r"\ba(\d+)\b", r"b\1", memory.group())
+    head = text[:memory.start()].replace(".D1", ".D2", 1)
+    return head + operand + text[memory.end():]
 
 
 def _returns_to(b3, branch):

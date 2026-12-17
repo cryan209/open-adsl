@@ -1,7 +1,7 @@
 import unittest
 from struct import pack
 
-from tools.nokia_d50.ti_stm import OFFSET_BASE, TABLE, parse
+from tools.nokia_d50.ti_stm import OFFSET_BASE, TABLE, _fix_d_unit, parse
 
 try:
     import capstone
@@ -66,6 +66,20 @@ class LoadTableTests(unittest.TestCase):
         pad = parse(raw).records[3].file_offset + 22      # Alignment after the string.
         with self.assertRaises(ValueError):
             parse(raw[:pad] + b"\x01" + raw[pad + 1:])
+
+
+class DUnitSideTests(unittest.TestCase):
+    """Bit 7 (y) of a basic-format load/store selects .D2 and a B-side base."""
+
+    def test_y_bit_moves_base_and_offset_to_b_side(self):
+        self.assertEqual(_fix_d_unit(0x053c94f6, "stw.D1T2 b10, *a15--[4]"), "stw.D2T2 b10, *b15--[4]")
+        self.assertEqual(_fix_d_unit(0x0529c2e5, "ldw.D1T1 *+a10[14], a10"), "ldw.D2T1 *+b10[14], a10")
+        self.assertEqual(_fix_d_unit(0x2290aaf6, "ldw.D1T2 *+a4[a5], b5"), "ldw.D2T2 *+b4[b5], b5")
+
+    def test_d1_and_other_formats_are_unchanged(self):
+        self.assertEqual(_fix_d_unit(0x02140275, "stw.D1T1 a4, *+a5[0]"), "stw.D1T1 a4, *+a5[0]")
+        # b14-relative 15-bit offset format (bits 3-2 = 11) already names B14.
+        self.assertEqual(_fix_d_unit(0x03808a6e, "ldw.D2T2 *+b14[0x8a], b7"), "ldw.D2T2 *+b14[0x8a], b7")
 
 
 @unittest.skipUnless(HAVE_C6X, "needs Capstone with the TMS320C64x decoder")
