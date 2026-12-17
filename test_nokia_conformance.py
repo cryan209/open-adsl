@@ -761,6 +761,32 @@ class MessageFieldTests(unittest.TestCase):
         self.assertAlmostEqual(call(0x36268, 4.0, 10.0), 2.5)             # b / a
         self.assertAlmostEqual(call(0x36458, 1000.0, 0.0), 3.0)           # log10 a
 
+    def test_globespan_restart(self):
+        from struct import unpack_from
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        # The restart posts reason 0xf as message 0x204; nothing in the image reads it back.
+        self.assertEqual(unpack_from("<2H", image, 0x2CE4A), (0x2181, 0x0089))  # movs r1, #0x81; lsls r1, #2
+        self.assertEqual(unpack_from("<I", image, 0x13E3C)[0], 0x3FB30)
+        # Training +0x24 gates the 100 ms GSPN wait: 0 on the T1.413 path.
+        self.assertEqual(bl_sites(image, 0x11428), [0x2CAA8, 0x2CC56, 0x2CC68])
+        self.assertEqual([r1_constants(image, at) for at in (0x2CAA8, 0x2CC56, 0x2CC68)], [{1}, {0}, {1}])
+        self.assertEqual(unpack_from("<4H", image, 0x30D5E), (0x6A78, 0x2801, 0xD121, 0xF7F7))
+        self.assertEqual(unpack_from("<H", image, 0x30D72)[0], 0x2064)          # movs r0, #100
+        # The conjugate fix: slot +0x28 of the training vtable; ends the tone range at 32.
+        self.assertEqual(unpack_from("<I", image, 0x980)[0], 0x31039)
+        self.assertEqual(unpack_from("<H", image, 0x31074)[0], 0x2220)          # movs r2, #0x20
+
+        n = NativeHandshake(image)
+        n._call(0x28694, 2, 1)                       # attempt 1: ANSI_FOUND
+        self.assertEqual(n._call(0x2871C), 4)        # before C-MSG1: the image's 0x22
+        n._call(0x28694, 1, 0x39, 1, 0)              # C-MSG1: Globespan
+        self.assertEqual((n._call(0x2871C), n._call(0x287C0)), (2, 1))
+        n._call(0x28694, 2, 1)                       # attempt 2: ANSI_FOUND again
+        self.assertEqual(n._call(0x2871C), 2)        # Globespan already, before C-MSG1
+        self.assertEqual(n._call(0x287C0), 0)        # and no second restart
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

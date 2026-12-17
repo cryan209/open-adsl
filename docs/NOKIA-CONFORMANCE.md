@@ -443,9 +443,46 @@ interop" and divides the gain it passes on to `0xe7d4` by 2.5. So an
 older ADI peer gets one restart, and the next attempt transmits less
 upstream power, when the loop attenuation is 16 to 39.5 dB, the received
 power is high and the upstream rate is below 400 kbps. Nothing I found writes
-`+0x2c`; it stays 0 from the image. The Globespan restart changes
-nothing in the record apart from `+0x20`, and what the second attempt
-does differently is untraced.
+`+0x2c`; it stays 0 from the image.
+
+The restart itself carries no instructions for the next attempt.
+`0x114e4` hands reason `0xf` to `0x2ce24`, which stops the startup
+state machine and posts a message of type `0x204` carrying the reason
+(`0x13e0c`) to the queue at `0x3fb30`. That queue's other users
+(`0x116cc`, `0x5de6`, `0x3bd1a`) only pass messages on, and I found no
+code that treats reason `0xf` differently from other stop reasons. What
+makes the second attempt differ is the record. Only the setter and the
+record's own helpers write it, so nothing clears it between attempts. The one-shot `+0x20` relies on
+that, or the Globespan check would restart forever.
+
+That matters for the Globespan restart. In T1.413, the source is set
+on "ANSI_FOUND" during the handshake, but the vendor ID only arrives
+with C-MSG1. Until then the record holds the previous attempt's ID, or
+the image's `0x22`, so on the first T1.413 attempt after boot every
+class check before C-MSG1 sees an Alcatel peer (class 4). On the second
+attempt the same checks see class 2. That's the point of the restart:
+it gives the Globespan workarounds that act before C-MSG1 a chance to
+apply. Two of the class-2 sites are such training-time checks:
+
+- `0x31052`, in the training class's method `0x31038` (vtable slot
+  `+0x28` at `0x980`), logs "fix for Globespan: do not send complex
+  conjugate on tones 32-64". It ends the transmit tone range passed to
+  `0x2c000` at 32 instead of the upstream plan's last tone. I haven't
+  found what calls that slot, and it doesn't run on the bench.
+- `0x30d64`, in `0x30cb0`, waits 100 ms ("interop fix for GSPN: wait
+  100 msec to avoid protocol error"). It only checks the class when the
+  training object's `+0x24` is 1. The dispatcher sets that flag with
+  `0x11428`: 0 on the T1.413 path at `0x2cc56` (after selecting mode 1
+  or 3), and 1 at `0x2caa8` (mode 6) and `0x2cc68`. So it never helps
+  the T1.413 Globespan peer the restart is for; it can only apply after
+  G.994.1.
+
+The same staleness also works against the firmware. A first T1.413
+attempt after boot runs any class-4 (Alcatel) workaround that comes
+before C-MSG1 against whatever DSLAM is there. A first attempt after a
+link to a different vendor uses that vendor's workarounds. This
+includes the TEQ virtual noise at `0x2efac`, if the TEQ is solved
+before C-MSG1. The bench can't show it because it stubs the TEQ.
 
 On the bench in mode 4 the heuristic runs once and returns 0. Fields 3
 and 4 are never set, field 5 is 928 and the class is 0. The bench skips
