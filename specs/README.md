@@ -62,8 +62,10 @@ document.
 | [G.992.4 (2002)](https://www.itu.int/rec/T-REC-G.992.4/en) | Splitterless ADSL2 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.4-200207-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.5 (2009)](https://www.itu.int/rec/T-REC-G.992.5/en) | ADSL2+ | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.5-200901-I%21%21ZPF-E&lang=e&type=items) |
 | [G.993.2 (2019)](https://www.itu.int/rec/T-REC-G.993.2/en) | VDSL2. Table 6-1 profiles, 10.4 DMT sizing and Annex B band plans in `phy.py`, `vdsl2_link.py`; clause 9 PMS-TC in `vdsl2_pmstc.py`; L.3 PTM-TC (with G.992.3 Annex N) in `ptm_tc.py` | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.2-201902-I%21%21PDF-E&lang=e&type=items) |
+| [G.993.5 (2019)](https://www.itu.int/rec/T-REC-G.993.5-201902-I/en) | [VDSL2 self-FEXT vectoring](../docs/xdsl/vectoring.md): 6.2 pilot sequences, 7.2 and 7.4 error feedback, 10.1 initialization | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.5-201902-I%21%21PDF-E&lang=e&type=items) |
 | [G.996.1 (2001)](https://www.itu.int/rec/T-REC-G.996.1/en) | DSL transceiver testing | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.996.1-200102-I%21%21PDF-E&lang=e&type=items) |
 | [G.997.1 (2019)](https://www.itu.int/rec/T-REC-G.997.1/en) | Physical layer management | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.997.1-201902-I%21%21PDF-E&lang=e&type=items) |
+| [G.998.2 (2018)](https://www.itu.int/rec/T-REC-G.998.2-201811-I/en) | [Ethernet multi-pair bonding](../docs/xdsl/bonding.md): 6.2 aggregation and delay, 8 discovery, 9 partial shutdown, Annex C BACP | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.998.2-201811-I%21%21PDF-E&lang=e&type=items) |
 | [G.998.4 (2018)](https://www.itu.int/rec/T-REC-G.998.4/en) | Impulse noise protection | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.998.4-201811-I%21%21PDF-E&lang=e&type=items) |
 | [G-series Supplement 50 (2011)](https://www.itu.int/rec/T-REC-G.Sup50/en) | Overview of the DSL standards family | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.Sup50-201109-I%21%21PDF-E&lang=e&type=items) |
 

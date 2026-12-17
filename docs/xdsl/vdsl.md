@@ -24,6 +24,8 @@ A modem might show **17a**, **998ADE17** and **80/20 Mbit/s**. Those answer thre
 
 The number isn't a speed in Mbit/s. See [the 17a speed calculation](speed-limits.md) for how to count the two directions separately. Even profiles in the same frequency class can differ in power limits. **30a** is an important exception when converting a tone number to frequency. The bench's [profile table](../../phy.py) covers 8a through 30a, not 35b.
 
+[G.fast](gfast.md) is a different standard, not the next VDSL2 profile. It keeps DMT but alternates upstream and downstream in time rather than assigning separate bands.
+
 ## Reading the bands
 
 Here's the bench's 17a example using the 998ADE17 plan with the low upstream band enabled. **US** is upstream; **DS** is downstream. Edges are nominal, not instructions to transmit at full power right up to each boundary.
@@ -49,7 +51,7 @@ for plan in ('998ADE17', '997'):
 PY
 ```
 
-Expect **down** on 998ADE17 and **up** on 997. See G.993.2 Table 6-1 and Annex B Table B.1 for the profile and band-plan definitions.
+Expect **down** on 998ADE17 and **up** on 997. See G.993.2 Table 6-1 and Annex B Table B.1 for the profile and band-plan definitions. The bench's `997` key stops at 12 MHz. For a full 17a comparison including 997E17's extra bands, see [Chorus NZ's 997 to 998ADE migration](chorus-nz.md).
 
 A gap inside a band can also be a deliberate [radio protection notch](phoneline-lan.md#a-notch-can-protect-a-radio-not-the-modem), not a fault on the pair.
 
@@ -57,8 +59,8 @@ A gap inside a band can also be a deliberate [radio protection notch](phoneline-
 
 Signals leak between pairs in the same cable. A new subscriber can raise the noise floor on an existing line without changing its length. Several techniques address different parts of the problem:
 
-* **Upstream power back-off (UPBO)** reduces transmit power on short loops so they don't overwhelm weaker upstream signals from longer loops at the DSLAM.
-* **Vectoring** ([G.993.5](https://www.itu.int/rec/T-REC-G.993.5/en)) coordinates a group of lines to cancel far-end crosstalk between them. It can't generally cancel interference from unrelated transmitters outside the group.
+* [Upstream power back-off (UPBO)](power-backoff.md) limits the power of short loops to protect longer loops at the DSLAM. Downstream back-off can instead protect exchange-fed lines passing a cabinet.
+* [Vectoring](vectoring.md) (G.993.5) coordinates a group of lines to cancel far-end crosstalk between them. It can't generally cancel interference from unrelated transmitters outside the group.
 * [G.INP retransmission](ginp.md) resends damaged data units. It helps with bursts of noise rather than removing the coupling between pairs. In the optional [L2.2 keep-alive state](vdsl-low-power.md) retries stop and most downstream symbol positions go quiet.
 
 If a burst of interference affects hundreds of tones, [Save Our Showtime (SOS)](link-events.md) can cut the rate in groups of tones to avoid a retrain.

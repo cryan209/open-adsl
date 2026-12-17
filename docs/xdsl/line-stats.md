@@ -21,10 +21,12 @@ Start with **negotiated mode, direction and time since the last sync**. Record t
 
 * **FEC** (forward error correction): a correction count often records Reed–Solomon codewords repaired without retransmitting. A rising count alone doesn't mean packets were lost.
 * **CRC** (cyclic redundancy check): failed integrity checks. A CRC event isn't necessarily one lost IP packet.
-* **ES / SES** (errored / severely errored seconds): count affected seconds rather than individual errors. Several failures can fall in one second. Exact criteria depend on the monitored layer and standard.
+* **ES / SES** (errored / severely errored seconds): count affected seconds rather than individual errors. Several failures can fall in one second. Exact criteria depend on the monitored layer and standard. [Unavailable seconds (UAS)](unavailable-seconds.md) can retroactively replace a run of ES and SES, making provisional counters go backwards.
 * **LOS / retrains**: loss of signal and restarts. Not every restart is a line fault; configuration changes and modem reboots also interrupt sync.
 
 **Interleaving** spreads a short burst of errors across codewords so each may still be correctable, at the cost of delay. Interleaver depth isn't a delay in milliseconds. The [two-impulse experiment](impulse-tests.md) shows what changing depth from 4 to 64 buys on one simulated loop. **INP** describes impulse noise protection; it isn't a count of observed impulses. [G.INP retransmission](ginp.md) offers another way to protect data. Its `rtx-tx` counter counts attempts, while `rtx-c` counts recovered units, so their difference isn't a loss count.
+
+An operator's **Dynamic Line Management (DLM)** system can use a line's history to change the balance between rate, protection and delay. The [Chorus New Zealand example](chorus-nz.md) explains why DLM-3 to DLM-4 could mean *less* latency even though the number went up.
 
 ### Worked example: did the DSL link drop?
 

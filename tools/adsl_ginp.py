@@ -34,23 +34,31 @@ IDLE = atm.IDLE_HEADER + bytes([atm.hec(atm.IDLE_HEADER)]) + bytes([atm.IDLE_PAY
 EMPTY = IDLE * CELLS
 
 
-def words(sid, stamp, cells):
-    """Type 1: no ATM payload scrambling, reset the PMS scrambler per DTU."""
+class CrcFailure(ValueError):
+    """Type-2 tail check failed after RS decoding and descrambling."""
+
+
+def words(sid, stamp, cells, *, crc=False):
+    """Type 1 or 2: no ATM payload scrambling, reset the PMS scrambler per DTU."""
     if len(cells) != CELLS * atm.CELL:
         raise ValueError('expected 15 cells')
-    plain = bytes([sid, stamp]) + bytes(3) + cells
+    plain = bytes([sid, stamp]) + bytes(2 if crc else 3) + cells
+    if crc:  # G.998.4 §8.1.2: trade a padding byte for the CRC, same Q and H.
+        plain += bytes([data.crc8(plain)])
     scrambled = data.Scrambler()(plain)
     for i in range(0, len(scrambled), H):
         block = scrambled[i:i+H]
         yield block + rs.encode(block, R)
 
 
-def recover(blocks):
+def recover(blocks, *, crc=False):
     if len(blocks) != Q or any(len(block) != N for block in blocks):
         raise ValueError('expected four 208-byte RS words')
     decoded = [rs.decode(block, R) for block in blocks]
     plain = data.Scrambler(descramble=True)(b''.join(b for b, _ in decoded))
-    return plain[0], plain[5:], sum(n for _, n in decoded)
+    if crc and data.crc8(plain[:-1]) != plain[-1]:
+        raise CrcFailure('DTU CRC mismatch')
+    return plain[0], plain[4:-1] if crc else plain[5:], sum(n for _, n in decoded)
 
 
 def acquire(direction, seed):

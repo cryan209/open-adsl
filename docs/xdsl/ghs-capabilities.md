@@ -92,6 +92,8 @@ The **Profiles** child is an `NPar(3)` bitmap, with the same six payload bits pe
 
 So a profile field of `00 43` advertises 17a and 30a; `00 44` advertises 35b. Here the profile block ends with `40`, not `C0`, when more children follow. The `G.993.5` child is distinct from the standalone flags for **vectoring-friendly** operation: a friendly line is not necessarily itself vectored.
 
+**35b has a separate transform-size extension.** The `04` in Profiles octet 2 means 35b. It does not set the transform size. That lives in the Initial IDFT Size child (`SPar(2)` octet 1 mask `10`): the child's low four bits hold the base exponent `n` (`2N = 2ⁿ`, `n = 6…13`), and mask `10` **inside that child** flags the extended size for 35b. These are two different uses of `10` at different levels. See Table 11.68.5. The current bench decoder accepts the base exponent only; the 17a example below does not exercise the extension.
+
 ## Worked bytes
 
 These are **S-field slices from the bench format**, not complete wire frames:

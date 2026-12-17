@@ -39,6 +39,10 @@ With [ADSL G.INP](adsl-ginp.md), a retransmitted unit can contain multiple whole
 
 **Packet Transfer Mode** can carry Ethernet frames without chopping them into ATM cells. The bench uses 64/65-octet encapsulation: a full data block carries 64 data octets with one sync octet. The ratio `64/65 ≈ 98.46%` describes that block alone. Packet boundaries, checks, idle time and higher-layer headers also matter. See [ptm_tc.py](../../ptm_tc.py) and its [round-trip tests](../../test_ptm_tc.py).
 
+## Can one frame use two lines?
+
+Yes. [G.998.2 Ethernet bonding](bonding.md) splits frames into fragments and reassembles them across DSL pairs. The faster line can deliver later fragments while an earlier one is still arriving on the slow line. That's why a bonding group has a differential delay budget as well as a rate budget.
+
 ## Which rate are you comparing?
 
 * **Gross mapped bits:** sum the [bits on the tones](signals.md) over time. Some carry framing and error protection.

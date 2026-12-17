@@ -115,7 +115,7 @@ Queue accounting uses **800**, not 832: §§A.1.1 and B.1.1 bound `Qtx × Q × H
 
 ## Can lowering the rate make the queue fit?
 
-Keep the same DTU and processing assumptions. For an isolated burst only, use `INP_min = 16` symbols, `delay_max = 8 ms`, no REIN and one reference retry. Section 9.5.1 subtracts the possible sync positions from the time budget. At this delay there are **31** usable positions in the conservative bound, not 32.
+Keep the same DTU and processing assumptions. For the additional constraint at 100 and 120 Hz see the [continuous REIN experiment](adsl-ginp-rein.md). For an isolated burst only, use `INP_min = 16` symbols, `delay_max = 8 ms`, no REIN and one reference retry. Section 9.5.1 subtracts the possible sync positions from the time budget. At this delay there are **31** usable positions in the conservative bound, not 32.
 
 ```python
 from fractions import Fraction as F

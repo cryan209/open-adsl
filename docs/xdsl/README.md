@@ -25,6 +25,8 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Can ADSL2+ use G.INP over ATM? How can I tell? | [Handshake fields, upload cost and Lantiq driver evidence](adsl-ginp.md) |
 | How much memory does an ADSL retry need? | [Recover an AAL5 packet and calculate the retry window](adsl-ginp-lab.md) |
 | When does interleaving beat a retry? | [Sampled ADSL2+ burst recovery and delivery timing](adsl-ginp-waveform.md) |
+| Can periodic interference hit both the original and its retry? | [Continuous G.INP, 100/120 Hz bursts, queue limits and CRC-8](adsl-ginp-rein.md) |
+| What does downstream G.INP cost an actual ATM upload? | [Sharing upstream tones with the return channel](adsl-ginp-upload.md) |
 | Can upstream noise make the exchange skip a needed retry? | [Sampled G.INP feedback and false ACKs](adsl-rrc-lab.md) |
 | How does G.INP protect the request to resend? | [Retransmission, Golay coding and counters](ginp.md) |
 | Why would VDSL2 transmit only nine symbols out of 64? | [Low-power states L2.1 and L2.2](vdsl-low-power.md) |
@@ -36,13 +38,21 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Can ADSL send both ways on one frequency like V.34? | [Echo cancellation and the shared-tone experiment](echo-cancellation.md) |
 | Can an adaptive filter track changing echoes? How many ADC bits help? | [Echo lab: tracking, conversion and neighbouring ports](echo-lab.md) |
 | When does sharing frequencies help a long copper line? | [Reach Extended ADSL2: four Annex L modes and a 6 km experiment](reach-extended.md) |
-| What do 17a, 35b, 998 and vectoring mean? | [VDSL and VDSL2](vdsl.md) |
+| What do 17a, 35b and 998 mean? | [VDSL and VDSL2](vdsl.md) |
+| Did Chorus NZ use different VDSL frequencies? What were DLM-1 to DLM-8? | [New Zealand: DLM, 8b/17a and the 997 to 998ADE migration](chorus-nz.md) |
+| How does a cabinet learn the interference between pairs? | [Vectoring, error feedback and friendly modems](vectoring.md) |
+| Why would a short line transmit less power? | [Upstream and downstream power back-off](power-backoff.md) |
+| Is G.fast just a wider VDSL2 profile? | [G.fast versus VDSL2](gfast.md) |
 | How does a modem decide how many bits each frequency can carry? | [From handshake to showtime](signals.md) |
+| What hardware did New Zealand's first JetStream network use? | [Early ADSL in New Zealand](new-zealand-adsl.md) |
+| Which DSL chipsets went into Nokia's D50 exchange cards? | [D50 releases, from ADI to Texas Instruments](new-zealand-adsl.md#nokia-d50-exchange-firmware) |
 | Why does a 1 ppm clock error break ADSL? What is the pilot tone for? | [Timing recovery, pilots and loop timing](clock-recovery.md) |
 | Do I need a filter on every phone? What does a splitter do? | [Splitters and microfilters](splitters.md) |
 | What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
 | Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
+| Can one download use two copper pairs? | [Ethernet bonding, delay budgets and group membership](bonding.md) |
 | Is the line noisy, capped or losing sync? | [Reading line statistics](line-stats.md) |
+| Can nine severely errored seconds disappear without a reboot? | [Unavailable seconds and retroactive counters](unavailable-seconds.md) |
 | Can a zero-bit tone still transmit? Why is the noise plot frozen? | [Raw diagnostic codes, blackouts and virtual noise](diagnostic-codes.md) |
 | What do SOS, L2 exit and dying gasp mean in a log? | [What the modems say when a line goes wrong](link-events.md) |
 

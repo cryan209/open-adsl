@@ -9,6 +9,7 @@ inspected here. Only the driver hash was independently matched to a published
 Separate ADSL firmware studies (not inputs to `firmware_reference.py`):
 
 - [Nokia M1122 and M11x2 family: native SNR selection, trellis arithmetic and training schedules](NOKIA-M-SERIES.md)
+- [Nokia D50 DSLAM: ADI CO flash format, DSP boot probe and a five-release line-card survey](../tools/nokia_d50/README.md)
 
 - [DSL-502T modem: TI AR7 line DSP, AU and NZ builds](DLINK-DSL-502T.md)
 - [DAS-3248 DSLAM: exchange-side G24 firmware](DLINK-DAS-3248.md)

@@ -1,0 +1,83 @@
+# Nokia D50 DMT4 ADI flash update format
+
+This offline reference follows the big-endian PowerPC `Dmt4.o` host driver in [Nokia D50 R5.1.2](https://www.freecalypso.org/pub/net/DSLAMs/D50/d50-fw-r5.1.2.tar.bz2). It does not contact a device, flash hardware, or emulate the ADI DSP. R5.1 and R5.1.2 carry a byte-identical `co_flash_data` symbol even though their host objects differ. The symbol is CO (exchange-side) data; the examined branch declines RT upgrades. It is not an M10 firmware image.
+
+## Container and host transfer
+
+- Big-endian 16-bit sector count, then that many records: a big-endian 32-bit destination address followed by 256 data bytes. The host processes records in file order. The archive's addresses are sparse and not sorted.
+- Four bytes follow the last record. The host copies them verbatim into the completion message; their inner meaning is not established. The remainder of the 200,000-byte symbol is zero padding that is not sent.
+- In R5.1.2 the CO branch near `.text:22dc` selects the symbol; `2358`–`2438` sends a request, skips the address, streams the data and waits for a reply before advancing 256 bytes. `dmtXcvrSendStreamedDataWriteRequest` (`a0ec`) puts the destination in a `535c 4310` message and computes reflected standard CRC-32 over the 256-byte record data (routine `f6b8`).
+- `dmtXcvrSendStreamedDataWriteMessage` (`a410`) emits 18 sixteen-byte messages with 14 data bytes after `535c`, then a nineteenth with four data bytes and ten zeros. `dmtXcvrSendCompleteDownloadRequest` (`a2c8`) emits `535c 4210` followed by eight zeros and the four trailer bytes. The driver subsequently requests a modem CRC and checks the reply; the reference does not model acknowledgements or retries.
+
+## Verified result
+
+```sh
+python3 -m tools.nokia_d50.adi_flash path/to/co_flash_data.bin
+python3 -m unittest tools.nokia_d50.test_adi_flash
+```
+
+For the known block: 711 unique sectors, 182,016 bytes of sector data, highest sector end `0x2e300` (exclusive), trailer `03 00 00 fc`, and 15,134 trailing zeros. The offline output is 14,221 mailbox messages for the successful write and completion path. Its concatenated SHA-256 is `7087a5b9948154f203cb01e06b3393334fd1937dcb2c7265f94faaed984243fd`. Removing just the message envelopes reconstructs all 711 sectors byte for byte. Recovering the DSP's reset/overlay map from the flash addresses is a separate step; these addresses are not assumed to be DSP program counters.
+
+## DSP reset probe
+
+`python3 -m tools.nokia_d50.boot_probe path/to/co_flash_data.bin --steps 512`
+
+Using the [ADSP-2183 data sheet](https://www.analog.com/media/en/technical-documentation/data-sheets/ADSP-2183.pdf)'s BDMA pin-boot mode, the 32 reset words are read as packed 24-bit instructions. The executed setup writes to the documented BDMA registers, rather than using a hardcoded table of flash offsets. Both recovered blocks give the same transfer sequence:
+
+| Flash bytes, end exclusive | Destination | Words |
+| --- | --- | ---: |
+| `000–060` | PM `0000–001f`, automatic reset load | 32 |
+| `060–1f5` | PM `0020–00a6`, first-stage continuation | 135 |
+| `1f5–295` | DM `0604–0653` | 80 |
+| `325–c7c` | PM `3c00–3f1c` | 797 |
+| `295–325` | PM `0000–002f`, context reset | 48 |
+
+After the context reset, the replacement vector calls `PM:3e7d`. Three subroutines configure integer multiply and interrupt control (`ICNTL=0x17`), initialise address registers, and perform a data-memory store. The reset vector then calls `PM:3c1f`, which saves registers and writes `0x0101` to `DM:0005` before reading `DM:0001` at `PM:3c2e`. That low data RAM is outside the observed `DM:0604..0653` boot transfer. The probe reports the read as unknown rather than treating it as zero or as an external modem register. Looking at the immediately following instructions, the code loads test constants `0x1111`, `0x2222`, `0x3333`, and `0x4444` around reads of `DM:0001..0004`; what originally supplies those words is unverified.
+
+The probe models BDMA completion at IDLE or context reset, not cycle timing, physical board straps, later hardware initialization, or DSL training. Missing flash bytes stop the probe; it does not zero-fill holes or unknown data RAM.
+
+## Release survey, R5.1 to 11.1.1
+
+```sh
+python3 -m tools.nokia_d50.survey specs/pdfs/dsl-co/local/nokia-d50/d50-fw-*.tar.bz2
+python3 -m unittest tools.nokia_d50.test_survey
+```
+
+The survey reads each archive in memory, pulls `co_flash_data` out of the DMT4 host object by its ELF symbol, and lists the other line-card objects, FPGA bitstreams (`.rbf`) and DSP images (`.stm`) by size and hash. It does not unpack, run or flash anything.
+
+| Release | DMT4 host object | `co_flash_data` | New line-card payloads |
+| --- | --- | --- | --- |
+| R5.1 | `bin/dmt4.o`, 574,555 bytes | `df348790…` | DMT4, DMT4F, DMT4FI, DMT8G, CAP4, SDSL8, IDSL8 |
+| R5.1.2 | `Dmt4.o`, 574,555 bytes | `df348790…` | CPE-side builds `Dmt4f_cpe`, `Dmt8gCPE`, `Sdsl8Cpe` |
+| R9.1.3 | `Dmt4.o`, 579,034 bytes | `df348790…` | Globespan DMT8C and DMT8XA/XB/XC, SHDSL8 |
+| 11.1.0 | `Dmt4.o`, 585,807 bytes | `df348790…` | DMT8A4 with three TI `.stm` images |
+| 11.1.1 | `bin/Dmt4.o`, 585,807 bytes | `df348790…` | None; the CPE-side objects are no longer shipped |
+
+**The ADI payload never changed.** Every release carries the same 200,000-byte `co_flash_data` (SHA-256 `df3487900daa2454e0ba7f9c8f2bd27cbda67360c77dbed19dc539f53d2cf2ed`), even though the PowerPC host object around it was rebuilt each time. The DMT4 FPGA image `dmt4.rbf` is also identical throughout. Later Nokia work on the ADI card was host-side only, so the R5.1.2 decode above covers the DSP data of all five releases.
+
+**FPGA images are shared between card types.** `dmt4f.rbf` changed in 11.1.0 while `dmt4fi.rbf` kept the earlier bitstream. In R9.1.3, `dmt8c.rbf` and `dmt8xa/xb/xc.rbf` are one file, and `dmt8c_cpe.rbf` and `shdsl8.rbf` match `dmt8g.rbf`. In 11.1.0 the `dmt8x?2.rbf` images become byte-identical to the new `dmt8a4.rbf`. Identical bitstreams suggest shared board logic; they do not prove the boards are interchangeable.
+
+### Line-card chipsets named by the host objects
+
+- **DMT4:** ADI, from the `ADI 2183` messages and the flash format above.
+- **DMT4F and DMT4FI:** Alcatel, from SACHEM-specific functions and C++ G.hs capability classes.
+- **DMT8G, DMT8C, DMT8XA/XB/XC:** Globespan. Each prints a "Globespan Firmware Version" status block and uses `GTI_` configuration items, including Annex C pilot and TTR (TCM-ISDN timing) settings in DMT8C and DMT8XA/XB/XC.
+- **DMT8A4:** Texas Instruments. Its status header reads `DMT8TI`, it reads a register "from AC5", and it loads three images from flash: `dmt8a4co.stm` (`14-POTS`, the modem), `dmt8a4oa.stm` (`10-OAM`) and `dmt8a4od.stm` (`12-DIAG`). The host also has an ISDN modem load ID, but no ISDN image ships. AC5 is the name in the string, not a verified part number.
+
+### DMT8A4 `.stm` header
+
+| Bytes | Content |
+| --- | --- |
+| 0–1 | `1f c0` |
+| 2–3 | `01 03` for POTS and DIAG, `00 02` for OAM; meaning unverified |
+| 4–11 | NUL-padded label, for example `14-POTS` |
+| 12–15 | Little-endian word; meaning unverified |
+| 16–19 | Little-endian payload length, equal to file size minus 32 |
+| 20–27 | Zero in POTS and DIAG; `0x00100400`, `0x00100420` in OAM (possible load and entry addresses, unverified) |
+| 28–31 | Probably a check value. It is not CRC-32, nor an 8-, 16- or 32-bit sum of the payload |
+
+Each payload starts with the version string `3 50 0` and a build time on 26 December 2002. The OAM payload then opens with ARM instructions that set the processor mode (`mov r0, #0xdb; msr cpsr_c, r0`), so at least that image runs on an ARM core. The POTS and DIAG payloads have not been disassembled.
+
+### Provenance limits
+
+The archive's install scripts load from an FTP path `/Speedlink/` and call the card a "Hitchhiker card", which is evidence of the product line's internal naming only. No archive here is tied to Telecom New Zealand's V3 or V5 cards; see [Early ADSL in New Zealand](../../docs/xdsl/new-zealand-adsl.md#nokia-d50-exchange-firmware).

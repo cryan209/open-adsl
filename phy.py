@@ -145,11 +145,13 @@ _4K, _8K = 4312.5, 8625.0
 
 
 def _profile(name, spacing, down, us0, rate, delay, inverse_s, ade, e997):
-    return Vdsl2Profile(name, spacing, down, 14.5, us0, rate, delay, inverse_s,
-                        {"998ADE17": ade, "997": e997})
+    tops = {"998ADE17": ade, "997": e997}
+    if spacing == _4K:
+        tops["997E17"] = e997
+    return Vdsl2Profile(name, spacing, down, 14.5, us0, rate, delay, inverse_s, tops)
 
 
-# Rows for Annex B plans 998ADE (998ADE17 here) and 997E (997 here).
+# Annex B 998ADE and 997E profile limits. The band plan may end sooner.
 G993_2_PROFILES = {p.name: p for p in (
     _profile("8a", _4K, 17.5, "required", 50_000_000, 65536, (24, 12), (1971, 1205), (1634, 2047)),
     _profile("8b", _4K, 20.5, "required", 50_000_000, 65536, (24, 12), (1971, 1205), (1634, 2047)),
@@ -163,7 +165,7 @@ G993_2_PROFILES = {p.name: p for p in (
 )}
 
 # Band plans as (direction, low Hz, high Hz), from G.993.2 Annex B Table B.1:
-# 998ADE17 and 997, with US0 at 25-138 kHz (the POTS variants). A subcarrier
+# 998ADE17, 997 and 997E17, with US0 at 25-138 kHz (POTS variants). A subcarrier
 # belongs to the band whose (low, high] holds its frequency (bench rule; the
 # Annex B limit PSD masks set the real edges). Annex A's plan 998 has the
 # same edges up to 12 MHz.
@@ -173,6 +175,8 @@ BAND_PLANS = {
     "997": (("up", 25e3, 138e3), ("down", 138e3, 3.0e6), ("up", 3.0e6, 5.1e6),
             ("down", 5.1e6, 7.05e6), ("up", 7.05e6, 12e6)),
 }
+BAND_PLANS["997E17"] = BAND_PLANS["997"] + (
+    ("down", 12e6, 14e6), ("up", 14e6, 17.664e6))
 CE_M = 5                    # Mandatory cyclic extension: m x N/32 samples (10.4.4).
 
 
@@ -202,6 +206,8 @@ def g993_2(profile="17a", plan="998ADE17", us0=None):
     downstream subcarrier and is not used by the VDSL2 bench.
     """
     p = G993_2_PROFILES[profile]
+    if plan not in p.tops:
+        raise ValueError(f"unsupported VDSL2 profile/plan: {profile}/{plan}")
     if us0 is None:
         us0 = p.us0 != "not supported"
     elif us0 and p.us0 == "not supported":

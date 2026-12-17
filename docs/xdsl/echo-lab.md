@@ -62,6 +62,6 @@ received = own coupling × own downstream symbol
 
 Give each transmitter 32 isolated pilot slots to estimate its complex coupling. Then send 1,024 independent combinations of symbols. With local cancellation alone the output signal-to-interference-plus-noise ratio is **−17.2 dB**. With access to the neighbour's transmitted symbols and its estimated coupling, it rises to **20.0 dB**.
 
-This is **coordinated near-end cancellation**, not a G.993.5 implementation. VDSL2 vectoring addresses far-end crosstalk. Here both interfering transmitters are at the same end as the receiver, so their exact symbols can be available without decoding a distant modem. It works only to the extent that the ports share timing and data, the coupling estimate stays valid, and the receiver has enough dynamic range. An uncontrolled neighbour remains an interferer.
+This is **coordinated near-end cancellation**, not a G.993.5 implementation. [VDSL2 vectoring](vectoring.md) addresses far-end crosstalk. Here both interfering transmitters are at the same end as the receiver, so their exact symbols can be available without decoding a distant modem. It works only to the extent that the ports share timing and data, the coupling estimate stays valid, and the receiver has enough dynamic range. An uncontrolled neighbour remains an interferer.
 
 Compare the [ten-neighbour Annex L experiment](reach-extended.md), where the other signals are modelled as unknown noise. The difference is access to their waveforms, not an increase in transmit power.
