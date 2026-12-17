@@ -391,14 +391,48 @@ Its seven callers:
 | 0 | `+0` provider code, `+4` version, `+6` byte | `0x30cb0` "+++ TRAINING +++" (vtable `0x968`), from the G.hs vendor ID it logs as "vendor code"/"version code", in ITU modes only |
 | 1 | `+8` vendor ID, `+0xc`, `+0x10` | the C-MSG1 handler `0x299a4`, in T1.413: m28–m35 and the m18–m22, m23–m25 fields |
 | 2 | `+0x14` source | `0x7b64` (vtable `0xb5c`): 1 on "ANSI_FOUND", 2 on "ITU_HS_FOUND"; "ITU_FR_FOUND" leaves it |
-| 3 | `+0x18` float, capped at 2^32 | `0x31414` |
-| 4 | `+0x1c` | `0x16322`, half of a halfword `0x161d4` computes |
-| 5 | `+0x24` | `0x2a21e`, from a getter on the transmit-side object |
+| 3 | `+0x18`, a float product capped at 2^32, stored unsigned | `0x31414` in `0x31398` (vtable `0x30e9c`) |
+| 4 | `+0x1c` | `0x16322`, half of a halfword `0x161d4` computes (called from `0x2b59a`) |
+| 5 | `+0x24` | `0x2a21e` in the C-MSG2 handler, the upstream rate in kbps (928 on the bench, the link's upstream rate) |
 
-Fields 3–5 are read only by `0x287c0`, a heuristic for older ADI peers
-(class 1), which the C-MSG-RA handler `0x2a3d8` calls. The image
-initializes the record to provider `ALCB`, vendor `0x22` and source 0.
-Until field 2 is set, `0x2871c` returns 0 whatever the IDs say.
+The image initializes the record to provider `ALCB`, vendor `0x22`,
+source 0 and `+0x20` = 1. Until field 2 is set, `0x2871c` returns 0
+whatever the IDs say.
+
+### The interop restart
+
+Fields 3–5 are read only by `0x287c0`. The C-MSG2 handler `0x2a3d8`
+("C_MESSAGES2 received completely") calls it once C-MSG2 decodes and
+its options check passes. If it returns 1, the handler logs
+"Initialization is stopped because of interop issues" and posts event
+`0xf` to the startup state machine (`0x114e4`), which restarts
+initialization. Three other handlers post the same event. Otherwise
+initialization goes on to the next state (`0x2b4b0`). It has three
+checks:
+
+| Check | When | Then |
+| --- | --- | --- |
+| Arm | flag `+0x28` clear, class 1 (older ADI), field 3 above 10^8, field 4 from 16 to 39, field 5 below 400 | set the flag, restart |
+| Disarm | flag set, and either the class isn't 1 or field 3 is below 10^8 | clear the flag, restart |
+| Globespan once | `+0x20` set (it starts at 1), class 2 and source 1 (a T1.413 Globespan peer), or `+0x2c` nonzero | clear `+0x20`, restart |
+
+The flag is read in three places: `0x30d0a` logs "we are sending less
+power in upstream for Cisco ADI interop", and the nominal TX gain
+computation `0x195d4` logs "sending less power in upstream for ADI
+interop" and divides the gain it passes on to `0xe7d4` by 2.5. So an
+older ADI peer whose upstream is below 400 kbps, with fields 3 and 4 in
+range, gets one restart, and the next attempt transmits less upstream
+power. What fields 3 and 4 measure is untraced. Nothing I found writes
+`+0x2c`; it stays 0 from the image. The Globespan restart changes
+nothing in the record apart from `+0x20`, and what the second attempt
+does differently is untraced.
+
+On the bench in mode 4 the heuristic runs once and returns 0. Fields 3
+and 4 are never set (`0x31398` and `0x161d4` don't run), field 5 is 928
+and the class is 0. G.992.1 doesn't define restarting initialization
+after C-MSG2 or a lower upstream transmit power for a given peer; the
+restart path goes back through the standard startup, so it doesn't
+break a message format.
 
 Thirteen call sites act on the class. Those whose purpose shows:
 
@@ -417,8 +451,8 @@ On the bench, every one of the 440 calls in a full run returns 0. That
 isn't because of the bench's zero vendor ID. `0x7b64` never runs, so the
 source stays 0, and `0x30cb0` skips the G.hs vendor record because the
 bench's checkpoint word at that point (`0x0200`) has no ITU bit. A run
-whose CL carried `TSTC` left the record at its image defaults. Only the setTargetMargin clamp applies. Its
-first call passes 96 (6 dB, the margin C-MSG1 asked for). It leaves
+whose CL carried `TSTC` left the record at its image defaults. Only
+the setTargetMargin clamp applies. Its first call passes 96 (6 dB, the margin C-MSG1 asked for). It leaves
 carriers 38–190 at 96 and sets 191–255 to 192. Forcing class 4 at that
 site gives the same rates (7616/928 kbps) and the same 2153 downstream
 bits per symbol, with 644 bits rather than 715 on carriers 191–255.

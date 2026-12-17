@@ -677,6 +677,47 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual(n._call(0x2871C), 2)
         self.assertEqual(n._call(0x28694, 6, 0), 0xFFFFFFFF)     # unknown field: -1
 
+    def test_interop_restart_heuristic(self):
+        from struct import pack, unpack_from
+        from tools.nokia.ghs import NativeHandshake, late_slot1
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        text = lambda pc, offset: image[((pc + 4) & ~3) + offset:].split(b"\0")[0]
+        # The C-MSG2 handler restarts initialization (event 0xf) when 0x287c0 says so.
+        self.assertEqual(bl_sites(image, 0x287C0), [0x2A4A6])
+        self.assertEqual(text(0x2A4AE, 0x98), b"Initialization is stopped because of interop issues\r\n")
+        self.assertEqual(bl_sites(image, 0x114E4)[2], 0x2A4B8)
+        self.assertEqual(unpack_from("<H", image, 0x114EE)[0], 0x210F)          # movs r1, #0xf
+        # The flag's only effect: the nominal TX gain is divided by 2.5.
+        self.assertEqual(sorted(bl_sites(image, 0x28884)), [0x19670, 0x287C4, 0x28804, 0x30D0A])
+        self.assertEqual(text(0x19678, 0x3C), b"sending less power in upstream for ADI interop\r\n")
+        self.assertEqual(unpack_from("<f", image, 0x196EC)[0], 2.5)
+
+        def run(vendor=(0x1C, 9), source=1, f3=200_000_000, f4=20, f5=300, flag=0):
+            n = NativeHandshake(image)
+            n._call(0x28694, 2, source)
+            n._call(0x28694, 1, vendor[0], vendor[1], 0)
+            for field, value in ((3, f3), (4, f4), (5, f5)):
+                n._call(0x28694, field, value)
+            n.cpu.mem_write(0x40694 + 0x28, pack("<I", flag))
+            restart = n._call(0x287C0)
+            return restart, unpack_from("<I", bytes(n.cpu.mem_read(0x40694 + 0x28, 4)))[0], n
+
+        self.assertEqual(NativeHandshake(image)._call(0x287C0), 0)             # image defaults
+        self.assertEqual(run()[:2], (1, 1))                                    # arm
+        for change in ({"f3": 100_000_000}, {"f4": 15}, {"f4": 40}, {"f5": 400},
+                       {"vendor": (0x1C, 8)}, {"vendor": (0x22, 0)}):
+            self.assertEqual(run(**change)[:2], (0, 0), change)
+        self.assertEqual(run(f4=16)[0], 1)
+        self.assertEqual(run(f4=39, f5=399)[0], 1)
+        self.assertEqual(run(flag=1)[:2], (0, 1))                              # stays armed
+        self.assertEqual(run(flag=1, f3=50_000_000)[:2], (1, 0))               # disarm
+        self.assertEqual(run(flag=1, vendor=(0x22, 0))[:2], (1, 0))
+        # A T1.413 Globespan peer restarts once; a G.994.1 one doesn't.
+        restart, _, n = run(vendor=(0x39, 1))
+        self.assertEqual((restart, n._call(0x287C0)), (1, 0))
+        self.assertEqual(run(vendor=(0x39, 1), source=2)[0], 0)
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1
