@@ -74,7 +74,7 @@ VDSL2 is `SPar(1)` octet 5 mask `20`. If it's the only mode listed, the bitmap i
 | `NPar(2)` octet | `01` | `02` | `04` | `08` | `10` | `20` |
 | --- | --- | --- | --- | --- | --- | --- |
 | 1 | All-digital mode | DS virtual noise | Line probing | Loop diagnostics | US0 spectrum shaping | Equalized-FEXT upstream power backoff |
-| 2 | DS vectoring-friendly operation | Alternative electrical-length estimate | Full vectoring-friendly operation | Pilot length multiple of four for full friendly mode | US frequency-domain pilot sequence for full friendly mode | DS SNR adjustment via virtual noise (SAVN) |
+| 2 | DS vectoring-friendly operation | Alternative electrical-length estimate | Full vectoring-friendly operation | Pilot length multiple of four for full friendly mode | US frequency-domain pilot sequence for full friendly mode | DS showtime adaptive virtual noise (SAVN) |
 
 | `SPar(2)` octet | `01` | `02` | `04` | `08` | `10` | `20` |
 | --- | --- | --- | --- | --- | --- | --- |
