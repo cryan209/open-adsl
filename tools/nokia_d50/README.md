@@ -231,7 +231,7 @@ So LUP and TXF are computed as soon as the exchange goes quiet after activation,
 
 **The store.** P (line state +0x2c) is written by the activation detector at `0xd548`, the entry function of state `C_T1ACT` (`0x80017ce8`; `C_T1adi` at `0x80017fc0` in the other table). That state has duration `0xffff`, so it waits until the remote answers.
 
-1. `0xc8a8` arms a tone detector. It zeroes the accumulator at receiver block +0x38 and stores the parameters 8, 6, 10 and 17, plus a centre tone (line-state byte +0x27) ± 2.
+1. `0xc8a8` arms the tone detector (see [The tone accumulator](#the-tone-accumulator)). Its first output, receiver block +0x38/+0x3c, is the power on tone 8.
 2. On each pass, the detector reads a 64-bit energy from receiver block +0x38/+0x3c. It tests that energy against `0x9c4000` and 10000, logging `IN DELTA`, `OUTDELTA`, `ST_T1ACT` or `ACT_RST`. It keeps a smoothed copy in receiver word +8: `avg += (x − avg) >> 5` (`0xd8d8`–`0xd8ec`), an exponential average with a 32-symbol time constant.
 3. When `0xc360` confirms the detection, `0xd790`–`0xd7a4` sets line-state byte +0x26 (the LUP tone index `i`) to **8** and copies the smoothed energy into line state +0x2c, which is **P**.
 
@@ -245,7 +245,38 @@ So LUP and TXF are computed as soon as the exchange goes quiet after activation,
 
 A single 34.5 kHz tone is a reasonable probe: a modem's activation tone is sent at a fixed level, and at that frequency loss grows steadily with length.
 
-**Not traced.** The per-symbol code that fills the 64-bit energy at receiver +0x38 has not been located; it may be hand-written assembly with post-increment addressing. So "energy on the detected tone" comes from the detector's structure, not from a decoded squaring loop. The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (time-domain equaliser lengths) and `CAP` come from the later training phase.
+**Shared detector blocks.** The receiver block (`*(port + 0xb0)`) and the detector block (`*(port + 0xd0)`) are fixed RAM areas, and four ports share each pair: `0x8000b778` and `0x8000bb28`, or `0x80019448` and `0x80019a58` for the other four. So each group of four lines has one tone detector, which fits activation handling one line at a time.
+
+The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (time-domain equaliser lengths) and `CAP` come from the later training phase.
+
+### The tone accumulator
+
+`0xc8a8` is both the detector's setup and its per-call measurement. `a4` selects which.
+
+**Setup (`a4` ≠ 0).** It writes a list of seven tone indices into the detector block at +0x1c: **8, 6, 10, c, c − 2, c + 2, 17**, where c is line-state byte +0x27. The first three cover the 25.9–43.1 kHz upstream activation tones, and 17 is a G.hs upstream carrier. It also sets `b10` = receiver block + 0x38, the start of the output array.
+
+**Measurement (`a4` = 0).** This runs with interrupts masked (CSR GIE cleared):
+
+1. `0xc990`–`0xca90` takes each listed tone's FFT output (re, im; 8 bytes per tone) and adds it into a running complex sum in the receiver block, words 0–13. These are coherent sums, not power sums, so a steady tone adds up while noise partly cancels.
+2. `0xcad8`–`0xcb10` turns each sum into power. It shifts re and im left 8 bits (`sshl`), squares the high halves (`mpyh`), halves and adds them, and stores |sum|² as a 64-bit value at words 14–27: 32-bit power, with a high word from `shr 0x1f`.
+3. `0xcb18` zeroes the 14 sum words through the fill routine `0x280` for the next window.
+
+**Readers.** The output layout explains every reader:
+
+| Words | Tone list entry | Read by |
+| --- | --- | --- |
+| 14/15 (+0x38) | 0: tone 8 | `C_T1ACT` detector `0xd548`; its average becomes `P`, with `i` = 8 |
+| 20/21 (+0x50) | 3: centre tone c | `C_TONES` detector `0xcb8c` |
+| 26/27 (+0x68) | 6: tone 17 | `C_TONES` detector `0xcb8c` (G.hs) |
+
+So `P` is the 32-symbol average of |Σ FFT[tone 8]|², the coherently integrated received power of the activation tone.
+
+**What the accumulator does not include.** The FFT itself (the per-tone (re, im) array that step 1 reads) is computed elsewhere, probably in the symbol interrupt, and was not traced. Two other energy routines are separate from this path:
+
+- `0x504` is a sum of squares of 16-bit time samples. The AGC at `0xc140`–`0xc240` sums four 128-sample blocks from the receive ring buffer with it, takes `0x1b6e8`'s log, and derives a gain step `(0x2700 − log) · 3 >> 8`. That is probably the source of LUP's gain `g`, but the store into line-state byte +5 has not been followed.
+- `0x5684` is a sliding-window energy over a circular sample buffer: it adds each new sample's square and subtracts the oldest. It is a time-domain signal detector.
+
+`0x17514` (state `PARAMEAS`, a diagnostic mode with `TxREVERB`, `TxMEDLEY`, `PARAMTST` and `LOOPBACK`) computes the same per-tone |X|² for 64 tones and keeps 64-bit totals and per-tone peaks. It is not the activation path.
 
 ### Provenance limits
 
