@@ -624,3 +624,9 @@ waveform pass both upstream framing CRC checks (0xc0 and 0xfc), keeping
 all 121 numbered ATM cells exact, with no skipped checks. The default
 history stays zero. A firmware-free test reproduces the first-block
 0x42 and first CRC failure with the wrong history.
+
+For cold-run troubleshooting, add `--live` to the negotiating CLI. It
+flushes the simulated frame counter, guest state changes, both sides'
+observed G.hs signals, and decoded octets as they happen. A live counter
+during a quiet tone interval means interrupts still return; it is not
+equivalent to a valid G.hs transaction or line synchronization.
