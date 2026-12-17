@@ -38,6 +38,7 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | When does sharing frequencies help a long copper line? | [Reach Extended ADSL2: four Annex L modes and a 6 km experiment](reach-extended.md) |
 | What do 17a, 35b, 998 and vectoring mean? | [VDSL and VDSL2](vdsl.md) |
 | How does a modem decide how many bits each frequency can carry? | [From handshake to showtime](signals.md) |
+| Why does a 1 ppm clock error break ADSL? What is the pilot tone for? | [Timing recovery, pilots and loop timing](clock-recovery.md) |
 | What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
 | Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
 | Is the line noisy, capped or losing sync? | [Reading line statistics](line-stats.md) |
