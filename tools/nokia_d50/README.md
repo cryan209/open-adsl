@@ -275,35 +275,77 @@ So `P` is the 32-symbol average of |Σ FFT[tone 8]|², the coherently integrated
 
 ### The receive data path
 
-**Where the samples come from is not settled.** The evidence found so far:
+The samples reach memory by DMA from an external line-interface device on EMIF CE0, not through the host port. Each symbol takes this path:
 
-- **An external line-interface device sits on EMIF CE0 at `0x00400000`.** Each of the eight lines has a 16 KB window: `0x00400000 + (line << 14)`. Start-up (`0x18fc8`–`0x19180`) writes device registers `0x00400040`, `0x00400044` and `0x00400070`, writes the same value to every line's `+0x320` and `+0x324`, then clears and polls interrupt 5. So INT5 (external interrupt 5) is the device's interrupt. Other code uses shared registers at `0x00401000`–`0x00401c00` and `0x0040015c`.
-- **DMA channel 3 reprograms channel 2 from a queue (a linked-list DMA).**
-  - **Channel 3 setup (`0x8d84`–`0x8dc0`).** It copies five-word records, up to six per pass, from the queue whose pointer is at `b14 + 0x228` (`0x80000700`; `b14` = `0x800004d8`), starting 4 bytes in (the count is the halfword at offset 0). Transfer count: 5 elements per frame. Priority control: `0x0702a0d1`, which by the C620x layout as I remember it means read-synchronised to event 10, frame-synchronised, with a completion interrupt.
-  - **Destination.** The completion handler (`0x8180`–`0x8220`) restarts the channel and points DST3 at `0x01840024`, inside channel 2's register block. Writing priority control last starts channel 2, so the record order is probably (count, DST, SRC, secondary control, priority control). The order of the middle two words is not settled.
-- **Records found.** Records are built at `0x79e0`–`0x80e0`, `0x9330`–`0x9700` and `0x9bc8`–`0x9dc8`:
-  - **10 words** between a RAM buffer and the line's device window + `0x328`. Priority control `0x03000051`: both addresses increment.
-  - **32 words** (`0x20`, i.e. 64 16-bit samples, one upstream symbol) between RAM `0x80000720` (`b14 + 0x248`) and the line's window + `0x1700`. Priority control `0x03000041`: one side fixed, one incrementing. If word 1 is the source, this reads a device FIFO into RAM, which is what a receive transfer would look like. If word 1 is the destination, it fills 32 device words from one RAM word. Nothing else references `0x80000720`, so this is probably not the FFT's input.
-  - A second queue at `*(b14 + 0x22c)` holds 8-byte device-register writes (register numbers such as `0xc1`–`0xc3` per line, and values such as `0x48000000`).
-- **No writer of the FFT input ring has been found.** The ring is `*(port + 0x28)` (`0x800012dc`, `0x80010828`). The receive path only reads it: `0x600` subtracts one 16-bit array from another, and `0x788` copies from the circular buffer into the FFT input with a gain shift. No DSP store or DMA record writes it. One possibility is that the line-interface device writes samples into DSP memory itself, for example through the host port interface. That has not been checked.
+```text
+line-interface device (CE0, 0x00400000 + line*0x4000)
+  │  window + 0x1200, 32 words = 64 x 16-bit samples
+  ▼  DMA channel 2, programmed record by record by channel 3
+DMA ring, 512 samples per line (0x8000768c for line 0)
+  │  0x788: 128 samples from the read index, scaled << 9
+  ▼
+FFT input *(port + 0x28) (0x800012dc)  →  FFT driver 0x1cae0
+```
+
+**The line-interface device.** Each of the eight lines has a 16 KB window: `0x00400000 + (line << 14)`. Start-up (`0x18fc8`–`0x19180`) does the following:
+- writes device registers `0x00400040`, `0x00400044` and `0x00400070`;
+- writes the same value to every line's `+0x320` and `+0x324`;
+- clears and polls CPU interrupt 5.
+
+Other code uses shared registers at `0x00401000`–`0x00401c00` and `0x0040015c`.
+
+**Interrupt routing.** Start-up (`0x1920`) writes the interrupt multiplexer: `0x082039a3` (high) and `0x250e308b` (low). With the C6201 selector codes as I remember them, the CPU interrupts map like this:
+
+| CPU interrupt | Event | Handler |
+| --- | --- | --- |
+| INT4 | DMA channel 3 done (`0xb`) | `0x1b40` |
+| INT5 | external pin `EXT_INT4` (`0x4`) | `0xf80` → `0x195f4` |
+| INT6 / INT7 | McBSP0 / McBSP1 transmit (`0xc`, `0xe`) | `0x1b70`, `0x1c28` |
+| INT8–INT15 | DMA 0/1, McBSP receive, host port (`DSPINT`, on INT13), timers | none: the vectors spin in place |
+
+**No host port.** Nothing in the image touches host-port or expansion-bus registers (`0x0188xxxx`). The host-port interrupt has no handler. The boot image also loads registers at `0x01a40008`, which matches a third serial port (McBSP2 on the C6202/C6203, as I remember the map). So the DSP looks like a C6202/C6203-class part with its host links on serial ports.
+
+**Symbol tick (INT5).** The `EXT_INT4` pin from the device is the symbol clock.
+- **Entry.** The dispatcher `0xf80` switches to an interrupt stack at `0x80010818`. It then calls entry 5 of the handler table at `0x800005f4`. That entry is in the image at `0x80000644`: handler `0x195f4`, mask `0x20`.
+- **The handler (`0x195f4`).**
+  - It guards against re-entry with a flag (`b14 + 0x222`), then re-enables INT5.
+  - It flips the double-buffered record queues and starts the DMA (`0x8154`).
+  - It builds the next records (`0x79e0`).
+  - It calls the per-line symbol routine `0x143f8` for two lines per tick (`0x1991c`–`0x199d0`). `0x143f8` calls the receive routine and the FFT.
+- **Consequence.** The FFT and the state handlers run inside this interrupt, not in a main loop.
+
+**Linked-list DMA.** Channel 3 writes each five-word record into channel 2's registers.
+- **Boot settings (loaded registers):**
+  - DST3 = `0x01840024` (XFRCNT2);
+  - global count reload A = 5;
+  - global index B = `0x0020fff8` (element index −8).
+- **Record order.** Each element steps down 8 bytes, so a record lands in XFRCNT2, DST2, SRC2, SECCTL2, PRICTL2, in that order. Writing PRICTL last starts channel 2.
+- **Channel 3 (`0x8d84`–`0x8dc0`).** Priority control `0x0702a0d1`: read-synchronised on event 10, which I read as channel 2's completion. So each finished transfer pulls in the next record.
+- **Queues.** Records come from the queue whose pointer is at `b14 + 0x228` (`0x80000700`; `b14` = `0x800004d8`), up to six per pass. A second queue (`b14 + 0x22c`) holds 8-byte device-register writes, for example registers `0xc1`–`0xc3`.
+
+| Builder | Count | DST | SRC | PRICTL | Purpose |
+| --- | --- | --- | --- | --- | --- |
+| `0x8760`–`0x8828` | 32 words (64 samples) | ring + 2 × write index | window + `0x1200` | `0x03000051` (both increment) | **receive samples** |
+| `0x9d8c`–`0x9dc8` | 32 words | window + `0x1700` | `0x80000720` | `0x03000041` (source fixed) | fill 32 device words from one RAM word, probably transmit idle |
+| `0x7a20`–`0x7a9c` | 10 words | window + `0x328` | per-line RAM | `0x03000051` | device register block |
+
+**The receive ring.** The per-line control table at `0x8000869c` has entries 0x54 bytes apart. Word 17 points at a 0x400-byte ring (`0x8000768c`, `0x80016c98`, `0x80007a90`, … for lines 0–7). Its write index sits right after the ring (at `+0x400`; `0x80007a8c` for line 0). The receive record builder advances that index by 64 samples, modulo 512 (`b11` = 0x200).
+
+**Ring to FFT input.**
+- **Hand-off.** `0x143f8` passes the ring to the receive routine `0x141c0` in `b6`, and `0x141c0` keeps it in `a10`.
+- **Copy (`0x788`).**
+  - **Source.** It reads 128 samples (or 64) from the ring. It starts at a read index 0x80 behind port halfword `+0x11e`, wrapping at 512.
+  - **Scaling.** It shifts each sample left by 9 bits.
+  - **Destination.** It writes them to `*(port + 0x28)`, the FFT input (`0x800012dc` or `0x80010828`).
+- **The other path.** `0x600` subtracts one 16-bit array from another.
 
 ### The receive FFT
 
-The FFT does not run in an interrupt. Each symbol, the state dispatcher calls the receive routine and then the state's entry function, all in the main loop.
+The FFT runs inside the INT5 symbol interrupt (see [The receive data path](#the-receive-data-path)). The per-line routine `0x143f8` calls the receive routine and then the state's entry function.
 
-**Interrupts.** The service table at address 0 uses only four vectors:
+**Receive routine `0x141c0`.** `0x143f8` calls it at `0x14a64` with the port structure, a mode in `b4` (1, 2 or 4), the DMA ring in `b6`, and a pointer to a slot in its own frame (`b15 + 0xc`).
 
-| Vector | Handler | Role |
-| --- | --- | --- |
-| INT4 | `0x1b40` | Sets a bit in the interrupt selector (`0x019c0200`) |
-| INT5 | `0xf80` | Generic dispatcher. It indexes a 16-byte-per-entry handler table at `0x800005f4` (handler, mask, flags, argument), which is filled at run time and is not in the image |
-| INT6, INT7 | `0x1b70`, `0x1c28` | Ring-buffer transmit for McBSP0 and McBSP1 (host serial links) |
-
-The routine at `0x8d60`–`0x8dc0` programs DMA channel registers (`0x0184004c`, `0x01840054`). That suggests samples reach memory by DMA rather than per-sample interrupts, but the DMA source was not traced.
-
-**Receive routine `0x141c0`.** The dispatcher calls it at `0x14a64` with the port structure, a mode in `b4` (1, 2 or 4), and a pointer to a slot in its own frame (`b15 + 0xc`).
-
-1. It handles the sample buffer with `0x600` and `0x788`. The sample count is 0x40 or 0x80; these steps were not decoded further.
+1. It copies the newest 0x80 (or 0x40) samples from the DMA ring into `*(port + 0x28)` with `0x788`, or runs `0x600` on the other path.
 2. It calls the FFT driver `0x1cae0` (`0x14344`, or `0x143a4` on the other path). The input is `*(port + 0x28)`, a per-line-group sample buffer at `0x800012dc` or `0x80010828`, and the output starts `0x200` bytes later. `b6` is log2 N: 6 for 64 points, the 32 upstream tones of Annex A, or 7 for 128 points.
 3. It stores the driver's result into the frame slot (`0x14374`/`0x143cc`).
 
