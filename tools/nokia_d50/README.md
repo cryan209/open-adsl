@@ -218,21 +218,34 @@ The agreement is within 3% at every tone. Read as metres, the same slopes would 
 
 ### What P measures
 
-`0x9f40` is not called directly. It is the entry action of a startup state in two state tables, at `0x80017e60` and `0x800180e0`. Each 32-byte entry holds an entry function, flags, two state-number bytes, an 8-character name, a duration and the common handler `0x17720`. Previous and next states below are the neighbouring table entries:
+P is the received power of the customer modem's single-tone activation signal, averaged over about 32 symbols. The exchange measures it before training starts, then uses that one tone's loss to estimate loop length and pick the transmit filter before any wideband signal is sent.
 
-| Table | State running `0x9f40` | Duration | Previous state | Next state |
-| --- | --- | ---: | --- | --- |
-| G.992.1 / T1.413 (`0x800180c0`) | `CQUIET3B` | 4000 | `CQUIET3A` | `CQUIET3C`, then `CREVERB1` |
-| G.hs variant (`0x80017e40`) | `QIET3BHS` | 9000 | `QIET3AHS` | `RST_GHS` |
+**State tables.** The startup states are 32-byte entries in two tables, one for T1.413/G.992.1 starting at `0x80017cc0` and one for G.hs starting at `0x80017e08`. Each entry holds two state-number bytes, an 8-character name, a duration in symbols, a per-symbol handler, flags and an entry function at +0x18. The dispatcher at `0x14b24` calls the entry function with `b4 = *(port + 0xb0)` (the receiver block) and `b6 = port + 0x100` (the line state). `0x9f40` is not called directly; it is the entry function of these states:
 
-In G.992.1 (10.4), the exchange sends C-PILOT1 or C-QUIET3A while the customer modem sends R-REVERB1, a known wideband upstream signal. The exchange measures R-REVERB1 to set its receive gain and choose the downstream power cut-back; this repo's bench does the same in `gdmt_init.py`, averaging R-REVERB1 over a 512-symbol timer. `CQUIET3B` follows that window, and `CREVERB1` is the first wideband downstream signal. So:
+| Table | State running `0x9f40` | Duration | Next state |
+| --- | --- | ---: | --- |
+| T1.413 / G.992.1 (`0x800180c8`) | `CQUIET3A` | 2 | `CQUIET3B` (4000), `CQUIET3C` (512), `CREVERB1` |
+| G.hs (`0x80017e48`) | `QIET3AHS` | 2 | `QIET3BHS` (9000) |
 
-- `P` is the received R-REVERB1 power on upstream tone `i`.
-- `g` is the receive gain the exchange applied while measuring it.
-- `LUP` converts the resulting loss into feet of 26 AWG.
-- `TXF` is chosen just before `CREVERB1` is sent, so the first wideband downstream signal already uses the chosen transmit filter.
+So LUP and TXF are computed as soon as the exchange goes quiet after activation, before `CREVERB1`, its first wideband signal.
 
-This rests on the state, the tone range and the units. The store that fills `P` (structure offset `+0x2c`, reached through a pointer) has not been located, so the identification of `P` with R-REVERB1 power is an inference. The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (time-domain equaliser lengths) and `CAP` come from the same training phase.
+**The store.** P (line state +0x2c) is written by the activation detector at `0xd548`, the entry function of state `C_T1ACT` (`0x80017ce8`; `C_T1adi` at `0x80017fc0` in the other table). That state has duration `0xffff`, so it waits until the remote answers.
+
+1. `0xc8a8` arms a tone detector. It zeroes the accumulator at receiver block +0x38 and stores the parameters 8, 6, 10 and 17, plus a centre tone (line-state byte +0x27) ± 2.
+2. On each pass, the detector reads a 64-bit energy from receiver block +0x38/+0x3c. It tests that energy against `0x9c4000` and 10000, logging `IN DELTA`, `OUTDELTA`, `ST_T1ACT` or `ACT_RST`. It keeps a smoothed copy in receiver word +8: `avg += (x − avg) >> 5` (`0xd8d8`–`0xd8ec`), an exponential average with a 32-symbol time constant.
+3. When `0xc360` confirms the detection, `0xd790`–`0xd7a4` sets line-state byte +0x26 (the LUP tone index `i`) to **8** and copies the smoothed energy into line state +0x2c, which is **P**.
+
+`0xd44c`–`0xd464` and `0xcf94`–`0xcfb0` copy a second accumulator (receiver word +0x5c, summed in steps of x >> 5) into the same field on other detection paths. I have not decoded which tone index those paths set.
+
+**Meaning.** Tone 8 is 34.5 kHz. To my knowledge it is the T1.413 tone for R-ACT-REQ and R-ACK1, with 10 for R-ACK2, which matches the detector parameters 8 and 10. That comes from memory of T1.413; no copy of the standard has been checked here. In G.hs mode, line-state byte +3 bit 0 makes LUP use tone 17 instead, one of the three A43 upstream G.hs carriers (9, 17, 25 in [`ghs.py`](../../ghs.py)). Either way:
+
+- `P` is the received power of the remote's activation tone.
+- `g` is the receive gain applied while measuring it.
+- `LUP` turns that tone's loss into feet of 26 AWG.
+
+A single 34.5 kHz tone is a reasonable probe: a modem's activation tone is sent at a fixed level, and at that frequency loss grows steadily with length.
+
+**Not traced.** The per-symbol code that fills the 64-bit energy at receiver +0x38 has not been located; it may be hand-written assembly with post-increment addressing. So "energy on the detected tone" comes from the detector's structure, not from a decoded squaring loop. The neighbouring display labels `RXF` (receive filter), `TEQ_32` and `TEQ_64` (time-domain equaliser lengths) and `CAP` come from the later training phase.
 
 ### Provenance limits
 
