@@ -513,7 +513,9 @@ relation (K leaves out the sync byte and Bmax isn't rounded), the R-B&G pilot ga
 gsync), and a C-B&G
 with bits on carriers 30 and 31 that the firmware accepts but never maps
 (its Annex A TX getters return the constants 7 and 29).
-`run(..., mask_upstream=False)` reproduces the last one. See
+`run(..., mask_upstream=False)` reproduces the last one. Outside the
+bench's G.dmt mode, a ROM test also finds that G.lite (operation mode 6)
+sends R-MSG1 with bits 12–14 set, which G.992.2 reserves. See
 [docs/NOKIA-CONFORMANCE.md](../../docs/NOKIA-CONFORMANCE.md).
 
 ### MEDLEY measurements and firmware-selected rates

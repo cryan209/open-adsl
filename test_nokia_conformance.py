@@ -512,6 +512,44 @@ class MessageFieldTests(unittest.TestCase):
         self.assertEqual(apply(0x22, 0), (0x001, (0, 1), always | {1, 22}))
         self.assertEqual(apply(0x22, 1), (0x001, (0, 0), always))
 
+    def test_operation_mode_6_r_msg1(self):
+        from unittest import mock
+        from gdmt_init import Profile
+        from tools.nokia import training, training_messages, training_reply
+        from tools.nokia.ghs import late_slot1
+        from tools.nokia.training_reply import bytes_to_bits
+
+        image = late_slot1((Path(ROM_DIR) / "Gx1x2230.R04").read_bytes())
+        # 0x1f0e4 picks mode 6 (0xc6bc) when the agreed G.hs modes have
+        # G.992.2 and not G.992.1; 0x1ed74 offers G.992.2 only with bit 0x8.
+        self.assertEqual(r1_constants(image, 0x1F16E), {0, 1})
+
+        class Captured(Exception):
+            pass
+
+        select, capture = training_messages.select_itu_gdmt, training_reply.capture_rate1
+
+        def lite(native, caps):
+            select(native, caps)
+            native._call(0xBFA4, caps + 8, 6)
+            self.assertEqual(native._r32(caps + 0x220) & 0xFFFF, 0x508)
+
+        def stop(messages):
+            raise Captured(capture(messages))
+
+        with mock.patch.object(training_messages, "select_itu_gdmt", lite), \
+             mock.patch.object(training_reply, "capture_rate1", stop):
+            with self.assertRaises(Captured) as caught:
+                training.run(image, native_rate1=True, native_messages=True, noise=0.0002,
+                             profile=Profile(showtime_superframes=4))
+        wire, header = caught.exception.args[0]
+        bits = bytes_to_bits(wire)[400:448]
+        # 0x2dfb2 sets trellis (m17) only outside Lite, as G.992.2 has none.
+        # Framing m9-m10, m15 and max bits m0-m3 follow Table 32/G.992.2, but
+        # the G.992.1 bits m12-m14 stay set where Table 32 reserves them.
+        self.assertEqual([i for i, b in enumerate(bits) if b], [1, 2, 3, 9, 10, 12, 13, 14, 15])
+        self.assertEqual((header["trellis"], header["framing"], header["max_bits"]), (0, 3, 14))
+
     def test_capability_10_is_written_but_never_read(self):
         from tools.nokia.ghs import NativeHandshake, late_slot1
         from tools.nokia.training_messages import NativeMessages1

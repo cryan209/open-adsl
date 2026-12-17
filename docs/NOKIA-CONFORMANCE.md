@@ -228,15 +228,64 @@ code tests bit `0x4`; the word helpers test `0x2`, `0x8`, `0x100`,
 | Lite bit `0x100` | set | set |
 | Capabilities disabled | 0, 7, 9, 10, 16, 20, 21 | 0, 3, 6, 10, 20 |
 | C-MSG-RA margins | the other layout (capability 6) | G.992.1 layout (capability 7) |
-| Trellis | always off | per configuration |
+| Trellis | capability off | capability on, never offered (see mode 6) |
 
 With the ITU bit clear, the R-MSG1 builder `0x2ddb4` would take its
 T1.413 branch, as the bench did before it selected an ITU mode. The mode
 looks like a pre-standard, non-ITU G.lite left in the code but
-unreachable. G.992.2 requires trellis support, and this mode turns it
-off. Since nothing selects the mode, that is not a deviation of this
-firmware. `test_operation_mode_5_is_non_itu_lite` pins the callers, the
+unreachable. Since nothing selects the mode, none of it can be a
+deviation of this firmware. `test_operation_mode_5_is_non_itu_lite` pins the callers, the
 word and the capability states.
+
+### Operation mode 6
+
+Mode 6 is ITU G.lite, G.992.2. After G.hs, `0x1f0e4` reads the agreed
+modes from the parameter table (entry 2, 3: byte 0 G.992.1, byte 1
+G.992.2). It calls `0xc660(manager, 1)` if G.992.1 was agreed, and
+otherwise `0xc6bc(manager, 1)` if G.992.2 was. `0xc6bc` sets mode 6. The
+mode-request handler also sets it for requests 6 and 14. When building
+its own G.hs capabilities, `0x1ed74` offers G.992.2 only when the mode
+word has bit `0x8`, which `0xc2b0` derives from the selected modes. The
+bench's Annex A G.dmt word `0x402` lacks it.
+
+The case (`0xc09c`) disables capability 3 unless bit 3 of
+`caps + 0x296` is set. It runs `0xbf80` (capabilities 0 and 20) and
+`0xbf5c` (6 and 10), and writes word `0x508`: ITU, Lite and bit `0x8`.
+Capability 7 stays on, so C-MSG-RA is read in the G.992.1 layout, which
+G.992.2 Table 35 shares. Two code paths test the Lite bit (`0xc51c`):
+
+- The R-MSG1 builder sets the trellis bit m17 only outside Lite
+  (`0x2dfb2`), even though capability 21 stays on. G.992.2 has no
+  trellis coding; Appendix I leaves it to G.994.1 Non-Standard
+  Facilities. This conforms.
+- `0x2efea` skips a call to `0x30974` in Lite. I didn't trace it.
+
+R-MSG1 in mode 6, built natively against the bench's G.992.1 C-MSG1,
+compared with Table 32/G.992.2:
+
+| Bits | Table 32 | Mode 6 | |
+| --- | --- | --- | --- |
+| m3–m0 | upstream max bits | 14 | conforms |
+| m10, m9 | framing mode, both 1 | 1, 1 | conforms |
+| m11 | NTR | 0 | conforms |
+| m14–m12 | reserved, 0 | 1, 1, 1 | **deviates** |
+| m15 | 1 | 1 | conforms |
+| m16 | echo cancelling | 0 | conforms |
+| m47–m17 | reserved, 0 | 0 | conforms |
+
+m12–m14 are G.992.1's dual-latency and S = 1/2 bits (Table 10-9), which
+the builder writes in every ITU mode. A G.992.2 ATU-C should ignore
+reserved bits, so this is unlikely to break a link, but it deviates from
+the "reserved bits shall be set to 0b" note. The bench never negotiates
+G.992.2, so this deviation isn't counted in the 46 checks above.
+`test_operation_mode_6_r_msg1` pins it.
+
+Not checked: the carrier-plan getters (`0x1a59c`, `0x1a5b8`, `0xdbe4`,
+`0xdd44`, `0xdc24`) ignore the Lite bit. In mode 6 they return the Annex
+A plan, with the receiver range ending at carrier 255. G.992.2 has 128
+downstream subcarriers (Table 8). Whether bits would ever be loaded
+above 127 depends on the G.992.2 ATU-C's C-B&G and the receiver's
+R-B&G, which needs a G.992.2 peer the bench doesn't have.
 
 `MessageFieldTests` in `test_nokia_conformance.py` pins the mode
 word, the operation mode for both annex sets and the T1.413 constant.
