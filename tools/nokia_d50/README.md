@@ -220,7 +220,7 @@ The agreement is within 3% at every tone. Read as metres, the same slopes would 
 
 P is the received power of the customer modem's single-tone activation signal, averaged over about 32 symbols. The exchange measures it before training starts, then uses that one tone's loss to estimate loop length and pick the transmit filter before any wideband signal is sent.
 
-**State tables.** The startup states are 32-byte entries in two tables, one for T1.413/G.992.1 starting at `0x80017cc0` and one for G.hs starting at `0x80017e08`. Each entry holds two state-number bytes, an 8-character name, a duration in symbols, a per-symbol handler, flags and an entry function at +0x18. The dispatcher at `0x14b24` calls the entry function with `b4 = *(port + 0xb0)` (the receiver block) and `b6 = port + 0x100` (the line state). `0x9f40` is not called directly; it is the entry function of these states:
+**State tables.** The startup states are 32-byte entries in two tables, one for T1.413/G.992.1 starting at `0x80017cc0` and one for G.hs starting at `0x80017e08`. Each entry holds two state-number bytes, an 8-character name, a duration in symbols, a per-symbol handler, flags and a receive function at +0x18. That function is run on every symbol, not just on entry (see the `REVERB3B` reference under [The receive data path](#the-receive-data-path)); this section calls it the entry function. The dispatcher at `0x14b24` calls it with `b4 = *(port + 0xb0)` (the receiver block) and `b6 = port + 0x100` (the line state). `0x9f40` is not called directly; it is the entry function of these states:
 
 | Table | State running `0x9f40` | Duration | Next state |
 | --- | --- | ---: | --- |
@@ -372,10 +372,37 @@ The bits likely drive output pins that signal the host or the device. Nothing in
 | 1 | 5: `C_TONES`, `C_DPSK`, `C_GHSEND`, `FR_ABORT`, `PARAMMEA` | copy and FFT |
 | 2 | 50: `REVERB3D` onward, through `SHOWTIME` | copy and FFT |
 | 3 | 29: `C_ACTX`, `REVEILLE`, `C_ECT*`, `REVERB2*`, `REVB_RAE`–`RAK`, `REVERB5D`–`5G` and others | none: `0x141c0` is not called |
-| 4 | `REVERB3B` only | `0x600` first subtracts 64 or 128 stored 16-bit values (from `*(port + 0xd0)`) from the ring samples in place, then copy and FFT |
+| 4 | `REVERB3B` only | `0x600` first subtracts 64 or 128 16-bit values, the `C_ECTB` average at the start of `*(port + 0xd0)`, from the ring samples in place, then copy and FFT |
 | 5 | none in this table | `0x1c7c0` instead of `0x141c0` |
 
-  Modes 0–2 take the same path through `0x141c0`, so they must differ somewhere after it, which hasn't been found. What mode 4 subtracts, and who fills `*(port + 0xd0)` with it, is not traced. One possibility is an averaged echo or reference symbol, removed during this one training state.
+  Modes 0–2 take the same path through `0x141c0`, so they must differ somewhere after it, which hasn't been found.
+
+**The `REVERB3B` reference.** The array that mode 4 subtracts is the first 64 or 128 halfwords of the detector block (`*(port + 0xd0)`). It is filled during `C_ECTB`, seven states earlier, so it looks like an echo estimate: the exchange's own transmit signal as it comes back on the receive side.
+
+- **Count.** `0x141c0` passes 64 when the halfword at `port + 0x68` is set, otherwise 128 (`0x14288`–`0x142a0`). That flag is set to 1 whenever the line enters a new state (`0x14ea4`); where it is cleared hasn't been traced.
+- **Per-symbol receive function.** Word 6 of a state entry (`+0x18`) is not only run on entry. `0x143f8` calls it on every symbol, after the receive routine, through `0x14b24`–`0x14b50`. The arguments:
+  - `a4` = flags bits 4–7 ANDed with the state-entry flag at `port + 0x68`, so it is 1 on a state's first symbol when bit 4 is set;
+  - `a6` = the detector block `*(port + 0xd0)`;
+  - `b4` = the receiver block;
+  - `b6` = `port + 0x100`;
+  - `b8` = the receive routine's frame slot, normally the FFT buffer `*(port + 0x28)`.
+- **The writer.** `C_ECTB`'s function `0x18300` points at the newest 128 samples in the DMA ring: write index `port + 0x11e` minus 0x80, wrapped at 512, in the ring at `*(port + 0xc8)`. It then calls `0x1c694` with the detector block as output and the block + `0x100` as 32-bit accumulators.
+- **The averaging.** `0x1c694` keeps an exponential average with weight 1/32, `acc += ((x << 15) − acc + 16) >> 5`, and writes `(acc + 0x4000) >> 15` to the output halfword. When `a4` is set it skips loading the accumulator, which leaves `acc = x << 15`. So the first symbol seeds the average.
+- **Timing.** `C_ECTB` lasts 480 symbols, so the average settles over roughly the last 100–150. Its receive mode is 3: no copy, no FFT, so the function reads the raw ring. Its transmit handler is `0x1774c`, so the exchange is sending while it listens. `REVERB3B`, the only mode-4 state, uses the same transmit handler.
+
+`C_ECT` is a vendor-defined echo-canceller training signal in T1.413 (from memory, not checked against the standard). If the exchange repeats the same symbol in `C_ECTB` and `REVERB3B`, the subtraction removes the time-domain echo before the FFT. That relies on the transmit pattern being identical, which hasn't been confirmed. Two other things are unconfirmed:
+
+- **Nothing in between overwrites it.** The functions of the states between (`0x74dc` for `REVERB2B`, `C_QUIET5` and `REVERB3A`) use the same block at `+0x100` and `+0x700`. Whether they change the reference hasn't been checked.
+- **Lines don't collide.** Four lines share one detector block, so two lines training at once would overwrite each other's reference.
+
+**The other averaging functions.** The same per-symbol hook averages the received block in other states, using `0x1c640`, the 32-bit-input version (output `>> 8`):
+
+| State | Function | Input | Output | Accumulator |
+| --- | --- | --- | --- | --- |
+| `CQUIET4E`, `REVERB3I`, `REVERB4C` | `0x18290` | FFT buffer (`b8`), 128 words | `*(port + 0x84)` | output + `0x440` |
+| `REVERB3B` | `0x182c8` | FFT buffer (`b8`), 128 words | `*(port + 0x84)` | `*(receiver block + 0x18)` |
+
+`CQUIET4E` is a quiet state, so its average is probably a noise reference; the `REVERB` ones average the received reverb symbol.
 
 ### The receive FFT
 
