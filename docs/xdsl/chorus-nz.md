@@ -13,14 +13,23 @@ Four different things were often called a *profile*:
 | `DLM-1` or `DLM-6` | Historical operator settings for protection and delay, as reported by NZ users |
 | `50/10` | A rate description, possibly a service limit or a measured line rate; check the context |
 
+**[Run the speed comparison](chorus-nz-speeds.md)** on the three loop lengths Chorus tested. A short line could gain speed in *both* directions because the migration also removed a 10 Mbit/s upstream restriction.
+
+The ADSL wholesale options **HIGH / LOW / OFF** had their own meanings, including an EUBA 0 exception. See [JetStream and UBA](nz-uba.md) for the archived ordering guides, 160 kHz loss screens and two ATM circuits.
+
 ## The New Zealand timeline
 
-- **Before the change:** Telecom NZ's *PTC 274:2010, Requirements for connection of VDSL2* describes 997 with profiles 8b and 17a. Chorus's later [modem test update](https://partners.chorus.co.nz/changes/updates/increasing-our-vdsl-coverage-and-speed-band-plan-change-update) describes testing **both profiles on both plans**. `8b → 17a` and `997 → 998` weren't interchangeable upgrades.
-- **Second half of 2015:** Chorus's [VDSL band plan change](https://partners.chorus.co.nz/changes/updates/vdsl-band-plan-change) describes moving from 997 to 998ADE and declining equipment support for 997. The former Telepermit news page reported most Chorus DSLAMs changed in the latter half of 2015. [Stuff, 29 January 2016](https://www.stuff.co.nz/business/industries/76395858/broadband-speeds-rise-after-vdsl-technology-upgrade) reported the speed changes. This was a network migration, not every line switching on one night.
-- **2016–17:** Chorus [proposed adding DLM to ADSL](https://partners.chorus.co.nz/changes/updates/wed-like-to-upgrade-copper-broadband), described a [diagnosis-driven DLM trial](https://partners.chorus.co.nz/changes/updates/trialling-diagnosis-driven-dlm) and published [Adding Dynamic Line Management to Ethernet-based ADSL](https://partners.chorus.co.nz/changes/updates/adding-dynamic-line-management-to-ethernet-based-adsl). A [contemporary NZ discussion](https://www.geekzone.co.nz/forums.asp?forumid=49&topicid=210455) reproduces an announcement of ADSL rollout and VDSL optimization from 3 April 2017. That isn't the date DLM first appeared on VDSL.
-- **Later:** [Chorus's vectoring rollout](https://partners.chorus.co.nz/changes/updates/vectoring-rollout-to-increase-speed-and-stability-of-vdsl) was another separate change. [Vectoring](vectoring.md) cancels crosstalk between coordinated lines; it isn't the DLM algorithm or a band plan.
-
-**Source limits:** The Chorus partner site now routes historical notices through a portal. The notice titles and indexed excerpts, including the modem test description, were available, not complete engineering attachments. The old Telepermit URLs for [PTC 274](https://www.telepermit.co.nz/PTC%20274_May-2010.pdf) and [news](https://www.telepermit.co.nz/news.html) now redirect. The [Commerce Commission's Part 3 interference plan](https://www.comcom.govt.nz/assets/pdf_file/0027/195480/VDSL-Interference-Management-Plan-Part-3-998-Incorporating-VDSL-Band-Plan-998-ADE.PDF) is the local reference to look for when checking deployment masks. The calculations below use the ITU tables, **not** a reconstruction of every NZ mask, card, firmware revision or DLM threshold.
+- **2010:** Telecom's [PTC 274](https://web.archive.org/web/20100602093818id_/http://www.telepermit.co.nz/PTC%20274_May-2010.pdf) lists IKANOS CO-5 release ISR 3.7.3, 997, 8b and 17a. This identifies a specified DSLAM environment, not every card later deployed. For the earlier Nokia network see [JetStream](new-zealand-adsl.md).
+- **26 November 2012:** [Telecom's multi-ADSL test profile](telecom-nz-adsl-profile.md) specifies 12 dB target margins, 8 ms maximum delays, two-symbol minimum protection and reach-extended ADSL2 Mode 2. This predates the Ethernet ADSL DLM rollout; it isn't a list of DLM levels.
+- **29 January 2015:** [Chorus's original modem call](https://web.archive.org/web/20180216002842id_/https://sp.chorus.co.nz/product-update/increasing-our-vdsl-coverage-and-speed-band-plan-change) called NZ the last country using 997 *exclusively*. It cited the cost of 997-specific fixes and upgrades as well as reach, speed and modem choice. This is Chorus's contemporary market assessment, not a claim that nobody else used 997.
+- **29 May 2015:** [Chorus's lab report](https://web.archive.org/web/20180216002330id_/https://sp.chorus.co.nz/product-update/increasing-our-vdsl-coverage-and-speed-band-plan-change-update) covers both profiles on both plans, two card generations and 100, 800 and 1,000 m. Download improved at all tested distances; one card generation gained less. Short loops gained upload with the restriction removed; longer ones mostly lost a little. All tested modems automatically resynced. The change didn't retrain ADSL ports.
+- **5 November 2015:** [Informer 295](https://web.archive.org/web/20170423182951id_/https://sp.chorus.co.nz/product-update/vdsl-band-plan-change) planned a phased software reconfiguration of 7,000 ISAMs before 18 December. [Telepermit, 16 March 2016](https://web.archive.org/web/20160402122502id_/http://www.telepermit.co.nz/news.html) confirms most DSLAMs changed in the second half of 2015 and identifies **997E17-M2x-A (B7-9) → 998ADE17-M2x-A (B8-11)**.
+- **2016:** [March PTC 274](https://web.archive.org/web/20170407233317id_/http://www.telepermit.co.nz/PTC%20274_March-2016.pdf) specifies B8-11 with both 8b and 17a. In §6.8 the modem must average at least 60% of a reference modem's rate in **each** direction over two tests each, no more than five minutes between tests. The 2010 test measured downstream only. This was equipment acceptance, not a subscriber minimum.
+- **28 April 2016:** [Informer 353](https://web.archive.org/web/20170520083637id_/https://sp.chorus.co.nz/product-update/vdsl-coverage-extension) announced a prequalification change from **10.8 to 15 dB at 160 kHz**, estimating coverage would rise from 66% to 80%. That's a loss screen, not a target noise margin or a fixed distance.
+- **From 3 April 2017:** [Chorus's rollout schedule](https://web.archive.org/web/20170419042905id_/https://sp.chorus.co.nz/product-update/adding-dynamic-line-management-ethernet-based-adsl) adds DLM to Ethernet-based ADSL and upgrades existing VDSL DLM. It starts with 100,000 ADSL lines each on 3 and 5 April; VDSL preparation was staged for Kāpiti on 7 April and elsewhere on 29 April. In the preceding **Wairarapa trial**, Chorus reported average download up 12% across lines, VDSL upload up 40%, unchanged ADSL stability and half as many unstable VDSL lines. These aren't 2015 band-plan results.
+- **December 2017:** [Beckenham trial, eSPM screenshots and the zero-touch experiment](chorus-nz-vectoring.md). Chorus reported both vectoring and G.INP on VDSL. A line could protect its neighbours without receiving vectoring gain itself.
+- **April 2018:** [Chorus's vectoring trial 2](https://web.archive.org/web/20190220201339id_/https://sp.chorus.co.nz/product-update/vectoring-rollout-increase-speed-and-stability-vdsl) reports mean downstream **56.8 → 67 Mbit/s** with 120/30 maxima to work around a DSLAM limitation. Lines previously below 30 upstream gained 1.9 Mbit/s upstream on average; those above lost 9.5. The notice also describes a separate 100 Mbit/s group for certain modem models. [Vectoring](vectoring.md) cancels coordinated crosstalk; it doesn't remove rate limits.
+- **5 December 2018:** [New ordering rules](https://web.archive.org/web/20200211025432id_/https://sp.chorus.co.nz/product-update/we-are-improving-copper-broadband-prequalification) shifted prequalification towards predicted speeds using network analytics and historical data. A technically possible VDSL upgrade with little predicted improvement could become *Inconclusive*. The 2016 attenuation screen alone can't reproduce later qualification decisions.
 
 ## What moved on the copper?
 
@@ -45,19 +54,16 @@ At **8b**, don't extrapolate the 17a table to the top of the spectrum. On the 99
 
 ### Count the candidate tones
 
-The repository's [phy.py](../../phy.py) key `997` implements the **base plan ending at 12 MHz**. Its 17a profile has the extended top indices, but calling `g993_2('17a', '997')` alone doesn't populate the two extra bands. This comparison adds them locally using the table's top indices. It doesn't alter the modem.
+Use `997E17` in [phy.py](../../phy.py) for the historical extended plan. Plain `997` still ends at 12 MHz.
 
 ```python
 from phy import g993_2
 
 for profile in ('8b', '17a'):
-    old = g993_2(profile, '997')
+    old = g993_2(profile, '997E17')
     new = g993_2(profile, '998ADE17')
-    down, up = set(old.downstream), set(old.upstream)
-    if profile == '17a':
-        down.update(range(2783, 3247))  # DS3, through tone 3246
-        up.update(range(3247, 4096))    # US3, through tone 4095
-    print(profile, len(down), len(up), len(new.downstream), len(new.upstream))
+    print(profile, len(old.downstream), len(old.upstream),
+          len(new.downstream), len(new.upstream))
 ```
 
 | Profile | 997 family down / up | 998ADE family down / up |
@@ -73,6 +79,18 @@ DLM is the operator's longer-term control loop. It can observe stability across 
 
 Examples of the available controls are target noise margin, maximum interleaving delay, minimum impulse noise protection (INP) and rate bounds. [G.997.1 §§7.2–7.3](https://www.itu.int/rec/T-REC-G.997.1-201902-I/en) defines measurements and configuration parameters. It doesn't say how many errors should cause Chorus to move a line from one named DLM setting to another.
 
+### Two generations of control
+
+Chorus's [November 2016 DLM explainer](https://web.archive.org/web/20170419043948id_/https://sp.chorus.co.nz/sites/default/files/File/What%20is%20dynamic%20line%20management.pdf) identifies Alcatel-Lucent **5530 NA-C**. The old system used stability and switch history to choose among predefined profiles. Selective validation could react in one minute after at least ten seconds active; normal operation checked daily. Chorus explicitly said it did not use the module's dynamic spectrum management dimension.
+
+The [September 2016 VDSL guide](https://web.archive.org/web/20170419/https://sp.chorus.co.nz/sites/default/files/files/VDSL%20product%20user%20guide.pdf) §§3.1.1–2 describes DLM working *within* a selected spectrum profile. It calls the default `998E` and reserves `998ADE17` for suitable short loops (attenuation corresponding to about 200 m or less). That's historical provisioning language, not a universal 17a threshold. For actual frequency boundaries use the technical tables above.
+
+The [diagnosis-driven DLM FAQ](https://web.archive.org/web/20170419/https://sp.chorus.co.nz/sites/default/files/files/diagnosis_driven_DLM_FAQs.pdf), pp. 1–4, describes **5530 version 9.1**. Its eSPM screenshot shows `EUBA-FAST-ddDLM` as a service template. The new controller could switch **8b ↔ 17a** and tune directions independently, e.g. stabilise upload while raising download.
+
+- It checked daily, validated a change and reverted an unsuccessful one. Optimising resyncs were scheduled for **4–6 am**. The FAQ says up to ten days to steady state, with monitoring continuing. Neither a port refresh nor modem power loss restarted this controller.
+- It lists target margin **6–12 dB**, minimum INP **2 symbols**, maximum interleaving delay **8 ms** and maximum PSD printed as `−40 dBm`. The latter lacks a per-Hz unit; don't substitute it for an Annex B mask. The FAQ also says “11” but enumerates `4 DS + 4 US + Op Mode`; that doesn't identify eleven separate controls.
+- Chorus describes changing margin rather than directly setting a sync rate in NZ. A modem-locked margin could limit optimisation. The FAQ's `>10 resyncs within 24 hours` is a **fault-reporting example**, not a published profile-switch threshold.
+
 ### Remember DLM-1 through DLM-8?
 
 The early NZ [Geekzone *VDSL Performance & Tuning* guide](https://www.geekzone.co.nz/forums.asp?topicid=105744) and [GP Forums guide](https://www.gpforums.co.nz/please-read-important-vdsl-information-t472725.html) circulated this mapping. It is **historical community documentation**, not an official or timeless configuration table. The values below are the published delay labels in milliseconds, not a numerical interleaver depth or a measured Internet ping.
@@ -85,7 +103,7 @@ The early NZ [Geekzone *VDSL Performance & Tuning* guide](https://www.geekzone.c
 
 The numbers don't form a simple latency ladder. **DLM-3 → DLM-4** meant *less* nominal delay but *more* required impulse protection in that table. If both directions actually changed from 8 ms to 1 ms, the DSL component of a round trip would fall by about `2 × (8 − 1) = 14 ms`. Real framing delays, direction-specific settings, queues and routing determine the observed ping.
 
-The same early guides described an initial **roughly ten-day** period of more active evaluation followed by ongoing monitoring. It wasn't ten days of physical-layer handshake, or a promise that settings froze on day eleven. Don't assume later diagnosis-driven policies used the same timers or settings.
+A question in the later FAQ refers to *nine* VDSL DLM profiles. It doesn't identify a ninth setting or validate this eight-entry community table. Don't use the table to decode a diagnosis-driven line.
 
 ### Why speed can change without a new band plan
 
@@ -97,7 +115,7 @@ for target in (12, 9, 6):
     print(target, tone_bits(40, margin_db=target))
 ```
 
-This example gives 6, 7 and 8 bits on a 40 dB tone. Those are **example targets**, not a recovered Chorus policy. The margin shown on a modem after a noisy evening isn't necessarily the target used at training. A higher rate or lower margin reading on its own doesn't identify a DLM change.
+This example gives 6, 7 and 8 bits on a 40 dB tone. These examples span the FAQ's range; they don't establish a three-step switching policy. The margin shown on a modem after a noisy evening isn't necessarily the target used at training. A higher rate or lower margin reading on its own doesn't identify a DLM change.
 
 ## Reading an old modem screenshot
 

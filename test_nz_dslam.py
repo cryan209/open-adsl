@@ -5,7 +5,7 @@ import unittest
 import g9961
 import phy
 import vdsl2_link as vdsl
-from tools import nz_dslam as nz
+from tools import nz_dslam as nz, nz_vectoring as vector
 
 
 def copper(length):
@@ -34,6 +34,80 @@ class PlanTests(unittest.TestCase):
             self.assertIn(top, r.loaded)
             self.assertEqual(r.bit_errors, 0)
             self.assertEqual(r.packets, packets)
+
+
+class VectorTests(unittest.TestCase):
+    def test_power_partition(self):
+        cases = vector.residuals(10, 1, 20)
+        self.assertAlmostEqual(cases['foreign'][0], .109)
+        self.assertEqual(cases['full'], (.01, .01))
+        self.assertEqual(cases['down-help'], (.01, cases['foreign'][1]))
+        for inputs in [(0, 0, 20), (10, 3, 0)]:
+            self.assertEqual(set(vector.residuals(*inputs).values()), {(1, 1)})
+        for inputs in [(1, 2, 3), (50, 1, 2), (10, -1, 1), (10, 1, -1), (10, 1, math.nan)]:
+            with self.assertRaises(ValueError):
+                vector.residuals(*inputs)
+
+    def test_directional_gain_and_clipping(self):
+        rows = {k: nz.line(copper(100), '17a-998', nz=True, neighbours=10,
+                           residual=r, framed=True)
+                for k, r in vector.residuals(10, 1, 20).items()}
+        self.assertEqual(rows['foreign'][1], rows['down-help'][1])
+        self.assertEqual(rows['down-help'][0], rows['full'][0])
+        self.assertGreater(rows['full'][1].net, rows['down-help'][1].net)
+        self.assertEqual(vector.capped(rows['down-help']), (120e6, 30e6))
+        self.assertEqual(vector.capped(rows['down-help']), vector.capped(rows['full']))
+        self.assertEqual(vector.capped(rows['off']), tuple(x.net for x in rows['off']))
+
+    def test_cancellation_leaves_background(self):
+        loop = copper(800)
+        quiet = nz.line(loop, '17a-998', nz=True)
+        self.assertEqual(nz.line(loop, '17a-998', nz=True, neighbours=49, residual=(0, 0)), quiet)
+        self.assertEqual(vector.capped(quiet), (None, None))
+        with self.assertRaises(ValueError):
+            nz.budget(loop, '17a-998', 'down', residual=1.1)
+
+
+class TemplateTests(unittest.TestCase):
+    def test_in_band_only(self):
+        self.assertEqual(nz.mask('997', 'up', 14000), -56.5)
+        self.assertAlmostEqual(nz.mask('998', 'down', 1363), -41.5)
+        self.assertAlmostEqual(nz.mask('998', 'up', 4475), -51.95)
+        with self.assertRaises(ValueError):
+            nz.mask('998', 'up', 3450)
+        with self.assertRaises(ValueError):
+            nz.budget(copper(100), '8b-998', 'up', nz=True, aggregate=True)
+
+    def test_template_power_and_shape(self):
+        for mode, profile in nz.MODES.items():
+            if '-' not in mode:
+                continue
+            limits = vdsl.vdsl2_profile(profile)
+            for direction, ceiling in [('down', limits.max_down), ('up', limits.max_up)]:
+                levels = nz.template(mode, direction)
+                power = sum(map(g9961.dbm_to_w, levels.values())) * profile.spacing
+                self.assertLessEqual(g9961.w_to_dbm(power), ceiling + 1e-8)
+                for k, level in levels.items():
+                    limit = nz.mask(mode[-3:], direction, k * profile.spacing / 1000)
+                    self.assertLessEqual(level, limit - 3.5 + 1e-8)
+        self.assertAlmostEqual(nz.template('8b-998', 'up')[10], -38)
+
+    def test_screen_and_upload_cap(self):
+        for length, screens in [(800, (True, True)), (1000, (False, True)), (1500, (False, False))]:
+            self.assertEqual(nz.prequal(copper(length))[1:], screens)
+        for length in (100, 800):
+            old, new = [nz.line(copper(length), '17a-' + plan, nz=True, neighbours=10,
+                                framed=True)[1] for plan in ('997', '998')]
+            self.assertGreater(old.net, new.net)
+            before, after = nz.migration(old, new)
+            self.assertEqual(before, min(10_000_000, old.net))
+            self.assertEqual(after > before, length == 100)
+
+    def test_independent_margin(self):
+        a, b = [nz.line(copper(800), '8b-998', margin=m, up_margin=9, neighbours=10,
+                        nz=True, framed=True) for m in (6, 12)]
+        self.assertGreater(a[0].net, b[0].net)
+        self.assertEqual(a[1], b[1])
 
 
 class BudgetTests(unittest.TestCase):

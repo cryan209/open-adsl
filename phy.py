@@ -89,6 +89,16 @@ G992_1_C = PhyProfile(
     downstream=G992_1_A.downstream, overlap_low=G992_1_A.overlap_low,
     cutback=G992_1_A.cutback)
 
+# G.992.3 Annex A and Annex L Table L.11, split passbands only. NSCus
+# stays 32 even when the mask stops below tone 31. Pilot 64 is nominal;
+# initialization measures C-COMB2 and signals its own choice in R-MSG-PCB.
+G992_3_A = PhyProfile('G.992.3 Annex A', 2_208_000, 512, 32, 64,
+                      tuple(range(7, 32)), tuple(range(33, 256)), 7)
+G992_3_L1 = PhyProfile('G.992.3 Annex L Mode 1', 2_208_000, 512, 32, 64,
+                       tuple(range(7, 25)), tuple(range(33, 129)), 7)
+G992_3_L2 = PhyProfile('G.992.3 Annex L Mode 2', 2_208_000, 512, 32, 64,
+                       tuple(range(7, 15)), tuple(range(33, 129)), 7)
+
 # G.992.5 Annex A, ADSL2+ over POTS: NSCds = 512 and NSCus = 32 (Tables A.1,
 # A.2), a 2 x NSC = 1024-point IDFT at 1024 x 4.3125 kHz, and a cyclic prefix
 # of NSC/8 = 64 samples (8.8.3). Upstream shares the clock with ideal

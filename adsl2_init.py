@@ -1,4 +1,4 @@
-"""G.992.5 Annex A initialization: channel analysis, exchange and SHOWTIME.
+"""G.992.5 Annex A and split-band G.992.3 initialization through SHOWTIME.
 
 An ATU-C and an ATU-R run as independent state machines joined only by two
 sampled lines. Each transmitter emits one symbol at a time; each receiver
@@ -45,6 +45,7 @@ number of symbols inside their allowed windows. SHOWTIME sends no sync
 symbols. The line model is adsl2plus_link's.
 """
 from dataclasses import dataclass, field
+from typing import Callable
 import math
 import random
 
@@ -88,8 +89,16 @@ class InitError(RuntimeError):
 class StreamLine(link.Line):
     """adsl2plus_link.Line with noise added as samples are sent."""
 
-    def __init__(self, direction, loop, delay, noise_psd, seed):
-        super().__init__(direction, loop, delay, noise_psd, seed)
+    def __init__(self, direction, loop, delay, noise_psd, seed, psd=None, profile=PROFILE):
+        levels = psd if isinstance(psd, dict) else None
+        reference = max(levels.values()) if levels else psd
+        super().__init__(direction, loop, delay, noise_psd, seed, profile=profile, psd=reference)
+        if levels is not None:
+            if levels.keys() != self.gain.keys():
+                raise ValueError('launch PSD must cover exactly the transmit tones')
+            # Leave receiver noise referenced to the peak; shape voltage before the channel.
+            for k in self.gain:
+                self.gain[k] *= 10 ** ((levels[k] - reference) / 20)
         self.samples = [self.rng.gauss(0.0, self.sigma) for _ in range(delay)]
 
     def send(self, bins, prefixed):
@@ -113,15 +122,22 @@ class Config:
     c_tref2: bool = True                # ATU-R: C-TREF (not C-QUIET5) during R-ECT.
     r_quiet4: int = 0                   # ATU-C: FMT_R-QUIET4, LEN_R-QUIET4 = 512 x this.
     long_reverb: bool = False           # Ask for the extended R-REVERB1 and C-REVERB4.
+    tx_psd: object = None               # Flat dBm/Hz or {tone: dBm/Hz}.
+    vci: int = link.VCI                 # VPI 0, same circuit for transmit and receive.
+    choose_params: Callable = None      # Optional receiver policy(direction, SNR, table, coded) -> Params.
+    one_bit: bool = False               # Uncoded G.992.3 Figure 8-15, not trellis pairing.
 
 
-def receiver_tables(snr_db, tones, nsc, margin_db, bimax, coded, pilot=None):
+def receiver_tables(snr_db, tones, nsc, margin_db, bimax, coded, pilot=None, *, one_bit=False):
     """Bench receiver policy: bits at the target margin, unity gains, zero-bit
     tones first in the ordering, then loaded tones by ascending index."""
+    if one_bit and coded:
+        raise ValueError('one-bit tones require uncoded initialization in this bench')
     gap = bitloading.GAP_DB - (bitloading.TRELLIS_GAIN_DB if coded else 0.0)
     table = []
     for k in range(1, nsc):
-        b = 0 if k == pilot or k not in tones else bitloading.tone_bits(snr_db[k], margin_db, gap, bimax)
+        b = 0 if k == pilot or k not in tones else bitloading.tone_bits(
+            snr_db[k], margin_db, gap, bimax, min_bits=1 if one_bit else 2)
         table.append(bitloading.Entry(b, bitloading.UNITY if b else 0))
     loaded = [k for k in range(1, nsc) if table[k - 1].bits]
     order = tuple([k for k in range(1, nsc) if not table[k - 1].bits] + loaded)
@@ -137,8 +153,12 @@ class Endpoint:
         self.config = config
         self.line_out, self.line_in = line_out, line_in
         self.tx_dir, self.rx_dir = TX[self.side], RX[self.side]
-        self.tx_tones = link.tones_of(self.tx_dir)       # Less the far BLACKOUTset from training on.
-        self.rx_tones = tuple(k for k in link.tones_of(self.rx_dir) if k not in config.blackout)
+        self.profile = line_out.profile
+        self.n = self.profile.size
+        self.nscds = self.profile.tones
+        self.plus = self.nscds == 512
+        self.tx_tones = link.tones_of(self.tx_dir, self.profile)
+        self.rx_tones = tuple(k for k in link.tones_of(self.rx_dir, self.profile) if k not in config.blackout)
         self.pilot = None                 # The C-TREF pilot, once the ATU-R has chosen it.
         self.fixed_pilot = False          # Whether the ATU-C sends {0,0} on it.
         self.pos = 0                      # Next far sample this receiver windows.
@@ -160,7 +180,7 @@ class Endpoint:
         if not self.states or self.states[-1][0] != state:
             self.states.append((state, self.tx_count, self.tx_time))
         self.line_out.send(bins, prefixed)
-        self.tx_time += SYMBOL if prefixed else N
+        self.tx_time += self.profile.symbol if prefixed else self.n
         self.tx_count += 1
 
     def pump(self):
@@ -258,7 +278,7 @@ class Endpoint:
                 yield {}, True, f"{prefix}-SILENT"
         cells = atm.CellSource(lead_in=link.LEAD_IN)
         for packet in self.config.packets:
-            for head, body in aal5.segment(packet, link.VCI):
+            for head, body in aal5.segment(packet, self.config.vci):
                 cells.submit(head, body)
         framer = pmstc.Transmitter(params.framing, {0: cells.take})
         mapper = trellis.encode_bits if params.trellis else gdmt_data.map_bits
@@ -272,24 +292,32 @@ class Endpoint:
     # Receiver helpers: channel discovery and training -------------------------
     def _window(self):
         """Spectrum of the next unprefixed far window on this receiver's grid."""
-        samples = yield (self.pos, N)
-        self.pos += N
+        samples = yield (self.pos, self.n)
+        self.pos += self.n
         return dmt.spectrum(samples)
 
     def _onset(self, name, maximum):
         """Quiet-line noise floor, then the first windows of far COMB."""
-        tones = [k for k in msg.COMB_TONES[self.rx_dir] if k in link.tones_of(self.rx_dir)]
+        tones = [k for k in msg.COMB_TONES[self.rx_dir] if k in link.tones_of(self.rx_dir, self.profile)]
         energy = lambda c: sum(abs(c[k]) ** 2 for k in tones)
         floor = 0.0
         for _ in range(FLOOR):
             floor += energy((yield from self._window())) / FLOOR
         self.floor = floor
-        for _ in range(maximum):
-            if energy((yield from self._window())) > 10 * floor:
+        # The narrow Annex L passband leaves only R-COMB bin 12. A single
+        # noise peak there can otherwise trigger well before the transmitter.
+        # Confirm on the window normally discarded after a possible straddle.
+        confirm = len(tones) == 1
+        previous = False
+        for _ in range(maximum + int(confirm)):
+            loud = energy((yield from self._window())) > 10 * floor
+            if loud and (previous or not confirm):
                 break
+            previous = loud
         else:
             raise InitError(f"{self.side}: no far {name}")
-        yield from self._window()                  # The first may straddle the onset.
+        if not confirm:
+            yield from self._window()
         total = {k: 0j for k in tones}
         for _ in range(COMB_AVERAGE):
             c = yield from self._window()
@@ -324,7 +352,7 @@ class Endpoint:
     def _messages(self, marker, lengths):
         """Read discovery messages after the 10-symbol ICOMB2 starting at `marker`.
         `lengths` yields each message's symbol count from the ones before."""
-        self.pos = marker + 10 * N
+        self.pos = marker + 10 * self.n
         out = []
         for parse in lengths:
             count, cls, name, args = parse(out)
@@ -351,13 +379,13 @@ class Endpoint:
         mean = {k: sum(b[k] for b in blocks) / len(blocks) for k in self.rx_tones}
         q = {k: mean[k] / reverb[k] for k in self.rx_tones}
         lag = sum(q[k + 1] * q[k].conjugate() for k in self.rx_tones if k + 1 in q)
-        boundary = round(-math.atan2(lag.imag, lag.real) * N / (2 * math.pi)) % N
-        gain = {k: q[k] * dmt.rotation(k, boundary, N) for k in self.rx_tones}
+        boundary = round(-math.atan2(lag.imag, lag.real) * self.n / (2 * math.pi)) % self.n
+        gain = {k: q[k] * dmt.rotation(k, boundary, self.n) for k in self.rx_tones}
         # The pilot (in C-TREF) is left out so it cannot pass for REVERB.
         tones = [k for k in self.rx_tones if k != self.pilot]
-        self.template = dmt.synthesize({k: gain[k] * reverb[k] for k in tones}, 1.0, N)
+        self.template = dmt.synthesize({k: gain[k] * reverb[k] for k in tones}, 1.0, self.n)
         self.template_energy = sum(v * v for v in self.template)
-        self.inverse = {k: 1 / (g * dmt.rotation(k, PROFILE.window - PROFILE.prefix, N))
+        self.inverse = {k: 1 / (g * dmt.rotation(k, self.profile.window - self.profile.prefix, self.n))
                         for k, g in gain.items()}
         self.weight = {k: abs(g) ** 2 for k, g in gain.items()}   # For maximum-ratio combining.
         self.reverb_rx = reverb
@@ -365,21 +393,21 @@ class Endpoint:
 
     def _aligned_score(self):
         """Unprefixed far window against the REVERB template: +1, -1 or 0."""
-        block = yield (self.pos, N)
-        self.pos += N
+        block = yield (self.pos, self.n)
+        self.pos += self.n
         return sum(a * b for a, b in zip(block, self.template)) / self.template_energy
 
     def _segue1(self, maximum):
         """The far SEGUE1, after which the far symbols carry the cyclic prefix."""
         start = yield from self._await(-1, "SEGUE1", maximum, self._aligned_score, run=1)
-        self.pos = start + SEGUE1 * N
+        self.pos = start + SEGUE1 * self.n
 
     def _symbol(self):
         """Equalized subcarriers of the next prefixed far symbol."""
-        samples = yield (self.pos, SYMBOL)
-        self.pos += SYMBOL
-        w = PROFILE.window
-        c = dmt.spectrum(samples[w:w + N])
+        samples = yield (self.pos, self.profile.symbol)
+        self.pos += self.profile.symbol
+        w = self.profile.window
+        c = dmt.spectrum(samples[w:w + self.n])
         return {k: c[k] * self.inverse[k] for k in self.rx_tones}
 
     def _score(self, z):
@@ -407,7 +435,7 @@ class Endpoint:
     def _medley(self, length):
         errors = {k: 0.0 for k in self.rx_tones}
         for i in range(length):
-            sent = msg.medley(self.rx_dir, i, self.rx_tones)
+            sent = msg.medley(self.rx_dir, i, self.rx_tones, nsc=self.nscds if self.rx_dir == 'down' else 32)
             if self.rx_dir == "down" and self.fixed_pilot:
                 sent[self.pilot] = complex(1, 1)
             for k, z in (yield from self._symbol()).items():
@@ -418,14 +446,19 @@ class Endpoint:
     def params_tones(self):
         """Subcarriers good enough for 4-QAM PARAMS (named in our MSG2)."""
         pilot = self.pilot if self.rx_dir == "down" else None
-        return tuple(k for k in self.rx_tones if k != pilot and self.snr.get(k, -99) >= PARAMS_SNR_DB)
+        tones = tuple(k for k in self.rx_tones if k != pilot and self.snr.get(k, -99) >= PARAMS_SNR_DB)
+        if len(tones) < 4:
+            raise InitError(f'{self.side}: fewer than four usable PARAMS tones')
+        return tones
 
     def _choose(self, margin_db, bimax):
-        nsc = msg.NSC[self.rx_dir]
+        nsc = self.nscds if self.rx_dir == 'down' else msg.NSC['up']
         pilot = self.pilot if self.rx_dir == "down" else None
         coded = self.config.trellis
         table, order, snrm = receiver_tables(self.snr, set(self.rx_tones), nsc, margin_db, bimax,
-                                             coded, pilot)
+                                             coded, pilot, one_bit=self.config.one_bit)
+        if self.config.choose_params is not None:
+            return self.config.choose_params(self.rx_dir, self.snr, table, coded)
         bits = {i: e.bits for i, e in enumerate(table, 1)}
         try:
             l = trellis.data_bits(bits, order) if coded else sum(bits.values())
@@ -438,7 +471,7 @@ class Endpoint:
         if params.success != msg.SUCCESS:
             return
         delineator = atm.Delineator()
-        reassembler = aal5.Reassembler(link.VCI)
+        reassembler = aal5.Reassembler(self.config.vci)
 
         def on_cell(cell):
             packet = reassembler.push(cell)
@@ -476,7 +509,7 @@ class Central(Endpoint):
         yield from self._comb("C-ICOMB2", 10, invert=True)
         yield from self._comb_bits("C-MSG-FMT", msg.discovery_bits(self.c_fmt.bits()))
         yield from self._comb_bits("C-MSG-PCB", msg.discovery_bits(self.c_pcb.bits(self.c_fmt.blackout)))
-        yield from self._wait("C-QUIET4", quiet, "r_reverb1", HANDOVER, 314, 474 + 3 * msg.NSC["down"])
+        yield from self._wait("C-QUIET4", quiet, "r_reverb1", HANDOVER, 314, 474 + 3 * self.nscds)
 
     def training(self):
         r_fmt, r_pcb = self.far["r_fmt"][0], self.far["r_pcb"][0]
@@ -509,7 +542,7 @@ class Central(Endpoint):
         yield from self._symbols("C-SEGUE2", SEGUE, segue=True)
         length = msg.len_medley(self.c_msg1, self.far["r_msg1"][0])
         for i in range(length):
-            yield self._with_pilot(msg.medley("down", i, self.tx_tones)), True, "C-MEDLEY"
+            yield self._with_pilot(msg.medley("down", i, self.tx_tones, nsc=self.nscds)), True, "C-MEDLEY"
         yield from self._symbols("C-EXCHMARKER", EXCHMARKER)
         if "up_params" not in self.far:
             raise InitError("C: upstream MEDLEY not measured before C-MSG2")
@@ -524,7 +557,7 @@ class Central(Endpoint):
         yield from self._symbols("C-SEGUE3", SEGUE, segue=True)
         tones = self.far["r_msg2"][0]
         up = self.far["up_params"][0]
-        for bins in msg.params_symbols(up.bits(msg.NSC["up"]), tones):
+        for bins in msg.params_symbols(up.bits(msg.NSC["up"], plus=self.plus), tones):
             if self.pilot not in tones:
                 bins[self.pilot] = complex(1, 1)             # Fixed {0,0} on C-TREF.
             yield bins, True, "C-PARAMS"
@@ -541,10 +574,10 @@ class Central(Endpoint):
         self.learnt("r_quiet3")
         yield from self._await(1, "R-COMB3", 410 + 3 * msg.NSC["up"] + 128)
         marker = yield from self._await(-1, "R-ICOMB2", 64 + 16)
-        nscds = msg.NSC["down"]
+        nscds = self.nscds
         r_fmt, r_pcb = yield from self._messages(marker, (
             lambda _: (msg.fmt_length(), msg.RMsgFmt, "R-MSG-FMT", ()),
-            lambda m: (msg.r_pcb_length(m[0].blackout), msg.RMsgPcb, "R-MSG-PCB", (m[0].blackout,))))
+            lambda m: (msg.r_pcb_length(m[0].blackout, nscds), msg.RMsgPcb, "R-MSG-PCB", (m[0].blackout,))))
         if not 0 < r_pcb.c_pilot < nscds:
             raise InitError(f"C: R-MSG-PCB names C-PILOT {r_pcb.c_pilot}")
         self.learnt("r_fmt", r_fmt)
@@ -554,11 +587,11 @@ class Central(Endpoint):
         # last 512 symbols of LEN_C-TREF1 (8.13.4.1.2). Receive and transmit
         # samples share this ATU's clock.
         long_r1 = self.c_fmt.r_reverb1 or r_fmt.r_reverb1
-        r_reverb2 = self.pos + ((592 if long_r1 else 272) + 512 * self.c_fmt.r_quiet4) * N
+        r_reverb2 = self.pos + ((592 if long_r1 else 272) + 512 * self.c_fmt.r_quiet4) * self.n
         while self.state != "C-TREF1":
             yield from self._window()
         tref1 = self.states[-1][2]
-        yield from self._estimate(max(r_reverb2 + SETTLE * N, tref1 + 512 * (r_fmt.c_tref1 - 1) * N))
+        yield from self._estimate(max(r_reverb2 + SETTLE * self.n, tref1 + 512 * (r_fmt.c_tref1 - 1) * self.n))
         self.learnt("up_estimate")
         yield from self._await(0, "R-QUIET5", 15888 + 64, self._aligned_score)
         yield from self._await(1, "R-REVERB3", 16384 + 64, self._aligned_score)
@@ -574,16 +607,16 @@ class Central(Endpoint):
         self.learnt("up_params", self._choose(self.config.up_margin_db, r_msg1.bimax))
         for _ in range(EXCHMARKER):
             yield from self._symbol()
-        r_msg2 = msg.parse_msg2((yield from self._read_bits(msg.NSC["down"] + 16)), "R-MSG2")
+        r_msg2 = msg.parse_msg2((yield from self._read_bits(self.nscds + 16)), "R-MSG2")
         self.learnt("r_msg2", r_msg2)
         self.learnt("r_reverb6")
         yield from self._hunt("R-SEGUE3", 2000 + 1)
         tones = self.far["msg2_up"][0]
-        count = msg.params_length(msg.NSC["down"], tones)
+        count = msg.params_length(self.nscds, tones, plus=self.plus)
         points = []
         for _ in range(count):
             points.append((yield from self._symbol()))
-        self.learnt("r_params", msg.parse_params(points, tones, msg.NSC["down"], "R-PARAMS"))
+        self.learnt("r_params", msg.parse_params(points, tones, self.nscds, "R-PARAMS", plus=self.plus))
         self.learnt("r_reverb7")
         yield from self._hunt("R-SEGUE4", 4096)
         yield from self._showtime_rx(self.far["up_params"][0])
@@ -614,7 +647,7 @@ class Remote(Endpoint):
                             blackout=frozenset(self.config.blackout))
         self.r_pcb = r_pcb
         yield from self._comb_bits("R-MSG-FMT", msg.discovery_bits(self.r_fmt.bits()))
-        yield from self._comb_bits("R-MSG-PCB", msg.discovery_bits(r_pcb.bits(self.r_fmt.blackout)))
+        yield from self._comb_bits("R-MSG-PCB", msg.discovery_bits(r_pcb.bits(self.r_fmt.blackout, self.nscds)))
 
     def training(self):
         c_fmt, c_pcb = self.far["c_fmt"][0], self.far["c_pcb"][0]
@@ -641,7 +674,7 @@ class Remote(Endpoint):
             yield msg.medley("up", i, self.tx_tones), True, "R-MEDLEY"
         yield from self._symbols("R-EXCHMARKER", EXCHMARKER)
         tones = self.params_tones()
-        yield from self._bits("R-MSG2", msg.msg2_bits("down", tones))
+        yield from self._bits("R-MSG2", msg.msg2_bits("down", tones, nsc=self.nscds))
         self.msg2_down = tones
         sent = 0
         while sent < R_REVERB6_MIN or "c_msg2" not in self.far or "down_params" not in self.far:
@@ -651,7 +684,7 @@ class Remote(Endpoint):
                 raise InitError("R: R-REVERB6 timed out")
         yield from self._symbols("R-SEGUE3", SEGUE, segue=True)
         down = self.far["down_params"][0]
-        for bins in msg.params_symbols(down.bits(msg.NSC["down"]), self.far["c_msg2"][0]):
+        for bins in msg.params_symbols(down.bits(self.nscds, plus=self.plus), self.far["c_msg2"][0]):
             yield bins, True, "R-PARAMS"
         yield from self._until("R-REVERB7", "c_reverb7", REVERB7_TAIL)
         yield from self._symbols("R-SEGUE4", SEGUE, segue=True)
@@ -689,12 +722,12 @@ class Remote(Endpoint):
         self.learnt("c_pcb", c_pcb)
         self.learnt("c_quiet4")
         # Transceiver training: C-REVERB1, C-TREF1, then C-REVERB2 marks C-ECT.
-        yield from self._await(1, "C-REVERB1", 474 + 3 * msg.NSC["down"] + 64)
+        yield from self._await(1, "C-REVERB1", 474 + 3 * self.nscds + 64)
         yield from self._await(0, "C-TREF1", 592 + 512 * 31)
         start = yield from self._await(1, "C-REVERB2", 15872 + 64)
         self.learnt("c_reverb2")
         self.fixed_pilot = self.r_fmt.c_pilot
-        yield from self._estimate(start + (64 + 512 + SETTLE) * N)        # C-REVERB3.
+        yield from self._estimate(start + (64 + 512 + SETTLE) * self.n)        # C-REVERB3.
         self.learnt("down_estimate")
         long_c4 = c_fmt.c_reverb4 or self.r_fmt.c_reverb4
         yield from self._segue1(15936 + 576 + (1024 if long_c4 else 256) + 64)
@@ -712,11 +745,11 @@ class Remote(Endpoint):
         if not hasattr(self, "msg2_down"):
             raise InitError("R: C-PARAMS arrived before R-MSG2 was sent")
         tones = self.msg2_down
-        count = msg.params_length(msg.NSC["up"], tones)
+        count = msg.params_length(msg.NSC["up"], tones, plus=self.plus)
         points = []
         for _ in range(count):
             points.append((yield from self._symbol()))
-        self.learnt("c_params", msg.parse_params(points, tones, msg.NSC["up"], "C-PARAMS"))
+        self.learnt("c_params", msg.parse_params(points, tones, msg.NSC["up"], "C-PARAMS", plus=self.plus))
         self.learnt("c_reverb7")
         yield from self._hunt("C-SEGUE4", 4096)
         yield from self._showtime_rx(self.far["down_params"][0])
@@ -734,14 +767,20 @@ class Result:
 
 
 def initialize(*, metres=1500, gauge=26, noise_psd=-125.0, delay=1500, reverse_delay=None,
-               central=None, remote=None, seed=1, showtime_symbols=400, limit=30000):
+               central=None, remote=None, seed=1, showtime_symbols=400, limit=30000, profile=PROFILE):
     """Run both ATUs until each has decoded `showtime_symbols` of far SHOWTIME
     (or delivered all far packets), or `limit` symbols pass."""
     loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
-    down = StreamLine("down", loop, delay, noise_psd, seed)
-    up = StreamLine("up", loop, delay if reverse_delay is None else reverse_delay, noise_psd, seed + 1)
-    c = Central(central or Config(), down, up)
-    r = Remote(remote or Config(), up, down)
+    central, remote = central or Config(), remote or Config()
+    if (profile.tones not in (256, 512) or profile.spacing != 4312.5 or profile.prefix != profile.tones//8
+            or not profile.upstream or max(profile.upstream) >= 32 or not profile.downstream
+            or min(profile.downstream) < 32):
+        raise ValueError('expected ADSL2 or ADSL2+ split-band POTS grid')
+    down = StreamLine("down", loop, delay, noise_psd, seed, central.tx_psd, profile)
+    up = StreamLine("up", loop, delay if reverse_delay is None else reverse_delay, noise_psd,
+                    seed + 1, remote.tx_psd, profile)
+    c = Central(central, down, up)
+    r = Remote(remote, up, down)
     symbols = 0
     while symbols < limit and not (_finished(c, r, showtime_symbols) and _finished(r, c, showtime_symbols)):
         e = min((c, r), key=lambda x: x.tx_time)

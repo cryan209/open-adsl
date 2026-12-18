@@ -79,6 +79,8 @@ In the downstream sequence in §10.1, `O-P-VECTOR 1` lets the VCE estimate inter
 
 ## Does “vectoring-friendly” mean vectored?
 
+See the [Chorus NZ diagnostic examples and mixed-binder experiment](chorus-nz-vectoring.md) for a line reporting “Other lines protected” upstream but gain only downstream.
+
 No. [G.993.2 (02/2019)](https://www.itu.int/rec/T-REC-G.993.2-201902-I/en) defines two ways to help protect **other** subscribers:
 
 - **Annex X**, downstream friendly: the cabinet can send probe patterns on this line and its receiver must tolerate them. This lets the group cancel downstream leakage **from** the friendly line **into** vectored lines.

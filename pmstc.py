@@ -127,8 +127,8 @@ class Config:
         """Bits per DMT symbol across the paths."""
         return sum(path.l for path in self.paths if path)
 
-    def problems(self, direction, nsc, *, msg_min=4000, at_init=True):
-        """Every Table 7-8 condition the configuration breaks."""
+    def problems(self, direction, nsc, *, msg_min=4000, at_init=True, interleaver_24k=False):
+        """Table 7-8 checks; opt in to G.992.5's 24000-byte capability only if supported."""
         out = []
         active = [p for p, path in enumerate(self.paths) if path]
         if not 1 <= len(active) <= 4 or len(self.paths) > 4:
@@ -159,6 +159,8 @@ class Config:
                 out.append(f"{name}: optional Dp must be co-prime with NFEC")
             if p == 0:
                 limit = 16002 if direction == "down" else 1778
+                if interleaver_24k and down0 and nsc == 512:
+                    limit = 24000
                 if (path.nfec - 1) * (path.d - 1) > limit:
                     out.append(f"{name}: (NFEC - 1)(D - 1) above {limit}")
             if path.nfec > 255:

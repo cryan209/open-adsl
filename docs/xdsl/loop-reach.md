@@ -20,6 +20,8 @@ There isn't a standard maximum in metres. On clean, thicker cable a modem can go
 
 That last row explains why **18,000 feet** is a useful reference but not a physical cliff. A requirement for 4 Mbit/s would put the practical boundary much closer. A few surviving tones are not enough to provide even the slowest service if the modems can't train, agree on framing and stay synchronized.
 
+For a selected-mode handoff between sampled handshake and training, see [ADSL2 and Annex L mode trials](nz-mode-trials.md). The older reach sweep below intentionally tests acquisition and training separately.
+
 ## Three separate experiments, not one continuous call
 
 [tools/loop_reach.py](../../tools/loop_reach.py) asks three questions about the same straight G.996.1 PIC cable. Run it from the repository root:

@@ -27,6 +27,8 @@ The subscriber modem must support modes 3 and 4 together if it supports either. 
 
 The templates describe nominal spectral shapes for spectrum management. The mask figures specify limits. A passband edge isn't a brick wall on a real modem.
 
+A real regional choice: [Telecom NZ's 2012 ADSL test profile](telecom-nz-adsl-profile.md) changed from Mode 1 to Mode 2 to reduce interference with Basic Rate ISDN. Tone 20 is one of the upstream tones it gave up.
+
 ## Follow tone 20 through six kilometres of copper
 
 Take the [G.996.1 cable model](../../g9961.py), one straight 6 km section of 26 AWG PIC cable, 100 Ω terminations and mode 3. The model gives these insertion losses:
@@ -92,7 +94,7 @@ python3 -m tools.annex_l_budget --gauge 24
 python3 -m tools.annex_l_budget --metres 7500
 ```
 
-At 6 km the thicker 24 AWG pair loses 44.1 dB at tone 20 instead of 63.9 dB. That's nearly **20 dB** back in the echo budget without changing either modem. At 7.5 km on 26 AWG the split calculation runs out of downstream bits while the ideal overlap case still finds some. Neither result establishes a maximum sync distance. For published G.dmt reach targets and ADSL2+ runs that actually transfer packets, see [How far can ADSL go?](loop-reach.md).
+At 6 km the thicker 24 AWG pair loses 44.1 dB at tone 20 instead of 63.9 dB. That's nearly **20 dB** back in the echo budget without changing either modem. At 7.5 km on 26 AWG the split calculation runs out of downstream bits while the ideal overlap case still finds some. Neither result establishes a maximum sync distance. For [sampled split Annex L packet delivery](nz-mode-trials.md), see how a second handshake recovered a 6.1 km call. For published G.dmt reach targets and ADSL2+ runs, see [How far can ADSL go?](loop-reach.md).
 
 ## How a modem chooses a mode
 
@@ -102,7 +104,7 @@ The Annex A/L decision is controlled by the network end during G.hs. In a trace,
 2. The network indicates its choice in `CL`. In the first mask octet, bits 1 and 2 select wide or narrow upstream. In the second, bits 1 and 2 select split or overlapping downstream. For example, bit 2 in both selects mode 4.
 3. In `MS`, an absent mask block or all-zero mask bits means Annex A. If the subscriber initially proposed shaping for a different upstream mask, the standard permits another `CLR`/`CL` exchange or a new session after recalculation. A repeated handshake needn't mean that the line went noisy.
 
-An unexpected detail: the *informative* automode example in Appendix VII compares ADSL2+ Annex A, ADSL2 Annex A and **Annex L mode 1**. It maximizes **downstream plus upstream net rate**, subject to minima and margins. It neither selects the newest standard automatically nor tries all four reach modes. The gross sums above aren't a substitute for that policy.
+An unexpected detail: the *informative* automode example in Appendix VII compares ADSL2+ Annex A, ADSL2 Annex A and **Annex L mode 1**. It maximizes **downstream plus upstream net rate**, subject to minima and margins. It neither selects the newest standard automatically nor tries all four reach modes. The gross sums above aren't a substitute for that policy. [Run the net-rate comparison and sampled G.hs exchange](nz-automode.md) to see why changing the permitted upstream mask can change the winner on identical copper.
 
 ## What the calculator models
 

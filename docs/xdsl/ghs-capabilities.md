@@ -67,6 +67,8 @@ The first three `SPar(2)` octets point to these child blocks. DS and US mean dow
 
 For example, `0C` in **octet 3 of `SPar(2)`** points to both ATM #0 blocks. That is not the same as putting `0C` in `NPar(2)` or reusing G.dmt's `10` ATM mask. Later `SPar(2)` octets describe latency paths and additional transport or PHY features; use the corresponding annex tables rather than applying the Annex A/L rows to every mode.
 
+For a downstream path 0 example, [decode `2e 38 0f 10 00 60`](nz-training.md). This child of G.992.5 Annex A `SPar(2)` octet 4 bit 1 advertises a rate limit, minimum S, optional depth 224 and the larger interleaver. This isn't a full handshake message. [The NZ automode bench](nz-automode.md) carries it in a segmented CLR, negotiates with CL and MR/MS, and hands the decoded constraints to sampled ADSL2+ initialization.
+
 ## VDSL2 (`G.993.2`)
 
 VDSL2 is `SPar(1)` octet 5 mask `20`. If it's the only mode listed, the bitmap is `00 00 00 00 A0`. Profile, band limits and vectoring are separate children of the VDSL2 block, not independent bits alongside G.dmt or ADSL2+.

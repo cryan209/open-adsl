@@ -67,11 +67,11 @@ class _Prbs23:
         return cls.bits[start:start + count]
 
 
-def medley(direction, index, tones):
+def medley(direction, index, tones, *, nsc=None):
     """MEDLEY symbol `index`: 2 x NSC PRBS bits, the first pair on subcarrier 0
     (G.992.5 widens C-MEDLEY from 512 bits). The optional 14th-order C-MEDLEY
     PRBS (FMT-C-MEDLEYPRBS) is not used."""
-    width = 2 * NSC[direction]
+    width = 2 * (NSC[direction] if nsc is None else nsc)
     if direction == "down":
         seq, start = _prbs9(), width * index
         bits = [seq[(start + i) % 511] for i in range(width)]
@@ -184,13 +184,14 @@ class RMsgPcb:
     hook: int = HOOK_UNKNOWN
     blackout: frozenset = frozenset()    # Downstream subcarriers the ATU-C shall not send.
 
-    def bits(self, with_blackout):
+    def bits(self, with_blackout, nsc=512):
         if self.blackout and not with_blackout:
             raise ValueError("R-BLACKOUT needs FMT-R-MSG-PCB")
+        width = 8 if nsc == 256 else 11
         m = (_field(self.min_pcb_ds, 6, "R-MIN_PCB_DS") + _field(self.min_pcb_us, 6, "R-MIN_PCB_US")
-             + _field(self.hook, 2, "HOOK_STATUS") + [0, 0] + _field(self.c_pilot, 11, "C-PILOT")
-             + [0] * 5)
-        return m + (_blackout(self.blackout, NSC["down"]) if with_blackout else [])
+             + _field(self.hook, 2, "HOOK_STATUS") + [0, 0] + _field(self.c_pilot, width, "C-PILOT")
+             + [0] * (16-width))
+        return m + (_blackout(self.blackout, nsc) if with_blackout else [])
 
     @classmethod
     def parse(cls, m, with_blackout):
@@ -212,9 +213,9 @@ def c_pcb_length(with_blackout):
     return SYMBOLS_PER_BIT * (16 + 16 + (NSC["up"] if with_blackout else 0))
 
 
-def r_pcb_length(with_blackout):
+def r_pcb_length(with_blackout, nsc=512):
     """144 or 144 + 3 x NSCds symbols (8.13.3.2.11)."""
-    return SYMBOLS_PER_BIT * (32 + 16 + (NSC["down"] if with_blackout else 0))
+    return SYMBOLS_PER_BIT * (32 + 16 + (nsc if with_blackout else 0))
 
 
 def parse_discovery(cls, scores, name, *args):
@@ -289,11 +290,11 @@ def len_medley(c_msg1, r_msg1):
 
 # --- MSG2 -----------------------------------------------------------------------
 
-def msg2_bits(direction, tones):
+def msg2_bits(direction, tones, *, nsc=None):
     """C-MSG2 (upstream tones for R-PARAMS) or R-MSG2 (downstream tones for C-PARAMS)."""
     if len(tones) < 4:
         raise ValueError("PARAMS needs at least four subcarriers")
-    return with_crc([int(k in tones) for k in range(NSC[direction])])
+    return with_crc([int(k in tones) for k in range(NSC[direction] if nsc is None else nsc)])
 
 
 def parse_msg2(bits, name):
@@ -316,7 +317,7 @@ class Params:
     success: int = SUCCESS
     erasure: bool = False
 
-    def pmd(self, nsc):
+    def pmd(self, nsc, *, plus=True):
         if len(self.table) != nsc - 1 or len(self.order) != nsc - 1:
             raise ValueError("bits, gains and ordering need NSC - 1 entries")
         out = [0] * 4                                       # LATN, SATN.
@@ -325,9 +326,12 @@ class Params:
         out += [int(self.trellis), 0]
         for e in self.table:
             out += _le(e.bits | e.gain << 4, 2)
-        out += [0, 0]                                       # Reserved (G.992.5).
+        # G.992.3 Tables 8-15/16: one reserved octet and one per index.
+        # G.992.5 widens both, even for the unchanged upstream grid.
+        width = 2 if plus else 1
+        out += [0] * width
         for k in self.order:
-            out += _le(k, 2)
+            out += _le(k, width)
         return bytes(out)
 
     def pms(self):
@@ -360,20 +364,22 @@ class Params:
             out[base + 3:base + 5] = _le(path.l, 2)
         return bytes(out)
 
-    def bits(self, nsc):
-        return with_crc(bytes_to_bits(self.pmd(nsc) + self.pms()))
+    def bits(self, nsc, *, plus=True):
+        return with_crc(bytes_to_bits(self.pmd(nsc, plus=plus) + self.pms()))
 
     @classmethod
-    def parse(cls, data, nsc):
+    def parse(cls, data, nsc, *, plus=True):
         n = nsc - 1
-        if len(data) != 12 + 4 * nsc + 28:
+        width = 2 if plus else 1
+        end = 12 + (2 + width) * nsc
+        if len(data) != end + 28:
             raise MessageError("PARAMS length")
         snrm = int.from_bytes(data[4:6], "little", signed=True)
         words = [data[14 + 2 * i] | data[15 + 2 * i] << 8 for i in range(n)]
         table = tuple(bitloading.Entry(w & 15, w >> 4) for w in words)
-        start = 14 + 2 * n + 2
-        order = tuple((data[start + 2 * i] | data[start + 2 * i + 1] << 8) & 0x7FF for i in range(n))
-        pms = data[12 + 4 * nsc:]
+        start = 14 + 2 * n + width
+        order = tuple(int.from_bytes(data[i:i+width], 'little') & 0x7FF for i in range(start, end, width))
+        pms = data[end:]
         success = pms[0] >> 4 & 7
         if success:
             return cls(table, order, bool(data[12] & 1), None, snrm, success)
@@ -431,12 +437,12 @@ def params_symbols(message_bits, tones):
              for j, k in enumerate(tones)} for i in range(count)]
 
 
-def params_length(nsc, tones):
-    """LEN_x-PARAMS: (336 + 32 x NSC) bits over 2 bits per subcarrier."""
-    return -(-(336 + 32 * nsc) // (2 * len(tones)))
+def params_length(nsc, tones, *, plus=True):
+    """LEN_x-PARAMS: (336 + 24 or 32 x NSC) bits over 2 bits per subcarrier."""
+    return -(-(336 + (32 if plus else 24) * nsc) // (2 * len(tones)))
 
 
-def parse_params(points, tones, nsc, name):
+def parse_params(points, tones, nsc, name, *, plus=True):
     """Decide, descramble and check equalized PARAMS symbols."""
     tones = sorted(tones)
     bits = []
@@ -444,5 +450,5 @@ def parse_params(points, tones, nsc, name):
         for k in tones:
             z = symbol[k]
             bits += [int(z.real < 0), int(z.imag < 0)]
-    bits = descramble_params(bits)[:8 * (12 + 4 * nsc + 28) + 16]
-    return Params.parse(bits_to_bytes(check_crc(bits, name)), nsc)
+    bits = descramble_params(bits)[:336 + (32 if plus else 24) * nsc]
+    return Params.parse(bits_to_bytes(check_crc(bits, name)), nsc, plus=plus)

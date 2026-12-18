@@ -14,6 +14,8 @@ These are common pairings and the examples used here, not definitions of ADSL an
 
 ## ATM: count whole cells
 
+For an operator example, [Telecom NZ and Chorus UBA](nz-uba.md) carried PPPoA on 0/100 and bridged Ethernet on 0/110. The experiment multiplexes both on one bearer and shows how upstream TCP ACK cells can limit downloads.
+
 **Asynchronous Transfer Mode** uses 53-byte cells, each with a 5-byte header and 48 bytes of payload. A virtual path and channel identifier (**VPI/VCI**) selects the connection. **AAL5** adapts variable-length packets to the cells. It adds padding and an 8-byte trailer that includes the length and a CRC.
 
 For an input of `n` bytes handed directly to AAL5:

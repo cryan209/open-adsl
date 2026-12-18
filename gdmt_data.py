@@ -51,7 +51,8 @@ def point(label, b):
 
     b = 1 is VDSL2's (G.993.2 10.3.3.2.2.1): label v0 takes the 4-QAM point
     labelled v0v0, the labelling G.993.2 uses when trellis pairs two such
-    subcarriers. ADSL tables never load one bit.
+    subcarriers. G.992.3 Figure 8-15 uses the same two points without
+    trellis. G.992.1 tables never load one bit.
     """
     if b == 1 and label in (0, 1):
         return point(label * 3, 2)

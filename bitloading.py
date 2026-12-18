@@ -180,6 +180,11 @@ def fit(sender, snr_db, target_bits, *, margin_db=6.0, gap_db=GAP_DB, max_bits=1
     """
     rows = list(allocate(sender, snr_db, margin_db=margin_db, gap_db=gap_db,
                          max_bits=max_bits, masked=masked, pilots=pilots, annex=annex))
+    return trim(rows, snr_db, target_bits, gap_db, margin_db, trellis, pilots, keep)
+
+
+def trim(rows, snr_db, target_bits, gap_db, margin_db, trellis, pilots, keep):
+    """Reduce an initial allocation to the negotiated payload size."""
     pilots = dict(pilots or {})
     bits = {k: rows[k - 1].bits for k in range(1, len(rows) + 1) if k not in pilots}
 

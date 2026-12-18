@@ -32,6 +32,14 @@ def handshake(loop, noise, seed=1):
     G.994.1 (1999) Table 1 maximum power per carrier. Apply the complex
     response to each steady tone, not the transients at phase reversals.
     """
+    r = ghs_pcm.Modem('r', ghs_pcm.DEFAULT_CAPABILITIES)
+    c = ghs_pcm.Modem('c', ghs_pcm.DEFAULT_CAPABILITIES)
+    elapsed = exchange(loop, noise, seed, r, c)
+    return bool(elapsed and r.mode and r.mode == c.mode and r.negotiation.selection == c.negotiation.selection)
+
+
+def exchange(loop, noise, seed, r, c, seconds=5):
+    """Run supplied A43 modems over the same tone paths; return elapsed samples or None."""
     def path(modem, side, dbm, rng_seed):
         peaks = [math.sqrt(2 * g9961.dbm_to_w(dbm)) * loop.gain(f) for f in ghs.tones(side)]
         scale = sum(map(abs, peaks))  # Fixed AGC, common to signal and noise.
@@ -46,14 +54,12 @@ def handshake(loop, noise, seed=1):
         sigma = math.sqrt(g9961.dbm_to_w(noise) * ghs.FS / 2) / scale
         return ghs_pcm.Pair(ghs_pcm.BLOCK, 1, sigma, rng_seed)
 
-    r = ghs_pcm.Modem('r', ghs_pcm.DEFAULT_CAPABILITIES)
-    c = ghs_pcm.Modem('c', ghs_pcm.DEFAULT_CAPABILITIES)
     up = path(r, 'r', -1.65, seed)
     down = path(c, 'c', -3.65, seed + 1)
-    for _ in ghs_pcm._nominal_exchange(r, c, up, down, True, 5 * ghs.FS):
+    for elapsed in ghs_pcm._nominal_exchange(r, c, up, down, True, seconds * ghs.FS):
         if r.done and c.done:
-            return bool(r.mode and r.mode == c.mode and r.negotiation.selection == c.negotiation.selection)
-    return False
+            return elapsed
+    return None
 
 
 def trial(metres, gauge, noise, seed):

@@ -67,6 +67,8 @@ The informative Appendix V in each of G.992.3 and G.992.5 gives configuration ru
 
 These aren't universal caps. The upstream column alone exceeds the entire Annex A upstream grid. Conversely, other framing choices can exceed those table entries. Always check the annex, delay, protection and number of bits the endpoints support.
 
+For a real profile requiring **two symbols of INP at no more than 8 ms delay**, see [Telecom NZ's 2012 test configuration](telecom-nz-adsl-profile.md). The optional ADSL2+ 24,000-byte interleaver capability changes what fits even when the copper and bit budget stay the same.
+
 ## Reproduce a result above 24 Mbit/s
 
 Run from the repository root:
