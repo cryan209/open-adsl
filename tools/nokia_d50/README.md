@@ -314,6 +314,25 @@ Other code uses shared registers at `0x00401000`–`0x00401c00` and `0x0040015c`
   - It calls the per-line symbol routine `0x143f8` for two lines per tick (`0x1991c`–`0x199d0`). `0x143f8` calls the receive routine and the FFT.
 - **Consequence.** The FFT and the state handlers run inside this interrupt, not in a main loop.
 
+**Acknowledging the tick.** No code writes to the device to acknowledge the interrupt.
+- **Edge-triggered, so nothing needs clearing.** The external polarity register is 0, so `EXT_INT4` interrupts on a rising edge. The CPU latches the edge in IFR bit 5 and clears it when it takes the interrupt. The device just pulses the pin once per tick.
+- **Start-up waits for one pulse.** It clears IFR bit 5 (ICR `0x20`), spins until the next edge sets it, then clears it again (`0x19170`–`0x1919c`). Only then does it enable interrupts: IER `0xe2`, or `0xf2` with INT4. It also sets the INT6/INT7 flags by hand (ISR `0xc0`) to start the serial transmit handlers. It does not access the device between these steps.
+- **Masking while the handler runs.** The dispatcher clears the entry's mask (`0x20`) from IER while the handler runs. It then restores IER. The handler turns INT5 back on early so ticks can nest, guarded by a busy flag at `b14 + 0x222`. It turns INT5 off again before returning (`0x199ec`).
+- **The first thing the handler calls (`0x8154`)** does three things:
+  - **Ends the last DMA chain.** It clears bit 1 of `0x019c0200` and reads channel 3's status (PRICTL3 bits 3–2). If the chain is still running, it counts an overrun in the line table (word 12) and stops channels 3 and 2. It also points DST3 back at `0x01840024`. It then clears the channel-3 interrupt flag (ICR `0x10`).
+  - **Reads device register `0x00400000` (16-bit).** This is a slot number, not an acknowledgement. A value of 8 or more means skip. Otherwise the tick serves lines v − 1 and v + 3 (`0x8250`–`0x8c48`). So the four line pairs take turns, one pair per tick. Whether reading this register also clears anything in the device can't be told from the DSP code.
+  - **Re-initialises flagged lines.** Where a line's table word 13 is set, it rewrites that line's device registers at window `+0x80`: `[0]` = 2, `[7]` = `0x6c`, with others cleared.
+- **`0x019c0200` is a flag register, not an acknowledgement.** It sits in the interrupt-selector block but is not part of the C6201 map. The bit assignments come from which code sets and clears them:
+
+| Bit | Set by | Cleared by | Meaning (inferred) |
+| --- | --- | --- | --- |
+| 1 | INT4 handler `0x1b40` (DMA channel 3 done) | tick start `0x8154` | DMA chain finished |
+| 2 | `0x195d0` | `0x18f48`, when McBSP0 SPCR bit 17 (XRDY) is checked | McBSP0 transmit pending |
+| 3 | `0x19564` | `0x90cc`, together with masking INT7 | McBSP1 transmit pending |
+| 4 | start-up `0x19374` | — | set once after device init |
+
+The bits likely drive output pins that signal the host or the device. Nothing in the image says which.
+
 **Linked-list DMA.** Channel 3 writes each five-word record into channel 2's registers.
 - **Boot settings (loaded registers):**
   - DST3 = `0x01840024` (XFRCNT2);
@@ -362,7 +381,7 @@ samples → `0x141c0` → FFT `0x1cae0`/`0x19aa0` → bins → `0xc8a8` coherent
 
 **Other energy routines.** Two other energy routines are separate from this path:
 
-- `0x504` is a sum of squares of 16-bit time samples. The AGC at `0xc140`–`0xc240` sums four 128-sample blocks from the receive ring buffer with it, takes `0x1b6e8`'s log, and derives a gain step `(0x2700 − log) · 3 >> 8`. That is probably the source of LUP's gain `g`, but the store into line-state byte +5 has not been followed.
+- `0x504` sums squares of signed 16-bit samples for the later REVERB gain controller. See the gain trace below.
 - `0x5684` is a sliding-window energy over a circular sample buffer: it adds each new sample's square and subtracts the oldest. It is a time-domain signal detector.
 
 `0x17514` (state `PARAMEAS`, a diagnostic mode with `TxREVERB`, `TxMEDLEY`, `PARAMTST` and `LOOPBACK`) computes the same per-tone |X|² for 64 tones and keeps 64-bit totals and per-tone peaks. It is not the activation path.
@@ -371,6 +390,100 @@ samples → `0x141c0` → FFT `0x1cae0`/`0x19aa0` → bins → `0xc8a8` coherent
 
 Capstone 5.0.7's TMS320C64x decoder ignores the `y` bit (bit 7) of basic-format loads and stores. It prints every one as `.D1` with A-side base and offset registers, so `stw b10, *b15--[4]` came out as `*a15--[4]`. That affected 4105 of 7474 such instructions in `dmt8a4co.stm`. `ti_stm.py` now corrects the unit and the memory operand (`_fix_d_unit`). Notes written before the fix were rechecked for the detector path. The block assignment in [The tone accumulator](#the-tone-accumulator) changed as a result: the sums and powers are in the detector block, not the receiver block.
 
+### Gain during activation and REVERB
+
+In the 14-POTS 3 50 0 image the **activation gain starts at 18 dB**.
+The state records are 32 bytes each, with a routine pointer at +24.
+
+- `C_ACTMON` and `C_ACTadi` enter `0xdc88`. Substate zero branches at
+  `0xdd78` to `0xdfac`. Its delay slots load 18 into a4 and 3 into a0.
+  The routine calls `0x80e4` with 18 and saves 3 in receiver halfword 9.
+  At `0xdfbc`–`0xdfe4` it loads that index, multiplies by six and
+  writes line-state byte +5. The line pointer comes from b6 via b12.
+- `C_T1ACT` at `0xd548` keeps b6 in a12. For substate 3 the branch at
+  `0xd654` tests tone-8 power **strictly above** `0x9c4000`.
+  The strong branch calls `0x80e4` with zero and clears byte +5 at
+  `0xd93c`. A weaker tone leaves the byte alone. The loop estimator
+  reads this signed byte at `0x9f9c`. Its value describes the requested
+  gain before board compensation. The setter adds 0 or 5 from
+  `0x8000aa78` and limits the device setting to 42.
+- `CQUIET3A` runs the loop estimator before `CREVERB1` and `CQUIET4B`
+  call `0xbd78` (pointers at `0x80018140` and `0x80018180`). This
+  later controller starts at 6 dB. It sums four 128-sample energies,
+  computes `step = ((0x2700 - log2q8(energy)) * 3) >> 8` and normally
+  requests `clamp(gain + step - 17, 0, 37)`. The setter call at
+  `0xc310` and byte store at `0xc328` are gated by b13.
+
+Run `python3 -m tools.nokia_d50.activation capture.s16le --gain 18`
+on aligned, fixed-gain, signed little-endian mono PCM. Use `--size 128`
+for the longer transform. The first block reports the substate-3 decision
+separately. Supply the actual gain for the measured interval, splitting
+captures at gain changes. The tool cannot model a new analog gain from
+samples already acquired. It uses a normalized single-bin DFT, one block
+per measurement, zero initial average and the firmware's integer power,
+smoothing and length formulas. The FFT scaling, hardware settling,
+neighbour-tone checks and activation timing remain unverified. A length
+estimate alone does not confirm activation.
+
 ### Provenance limits
 
 The archive's install scripts load from an FTP path `/Speedlink/` and call the card a "Hitchhiker card", which is evidence of the product line's internal naming only. No archive here is tied to Telecom New Zealand's V3 or V5 cards; see [Early ADSL in New Zealand](../../docs/xdsl/new-zealand-adsl.md#nokia-d50-exchange-firmware).
+
+### M1122 upstream PCM experiment
+
+With Unicorn and the archived 2230 image, run
+
+```sh
+python3 -m tools.nokia_d50.m1122 "$NOKIA_ROM_DIR/Gx1x2230.R04"
+```
+
+The detector receives the same upstream samples as the simulated central
+receiver, after 387 samples of delay, gain −0.7 and noise σ = 0.002.
+It sees no transmitter labels or decoded messages. The M1122 ROM supplies
+message and framing operations. The G.hs bench generates startup timing
+and waveforms. The D50 model alone triggers C-TONES in this experiment.
+While waiting for the request, the central modem ignores its usual
+request classification. Its receiver continues tracking the waveform
+and handles subsequent events and messages.
+
+The A43 signal fits below bin 32. Taking every fourth sample of a 256-point
+period gives a 64-point period at 276 kHz. This simple sampling also folds
+wideband noise into the band. The assumed ADC scale is 8192 counts per
+unit. The same reference DFT and integer power calculation as the tone-8
+experiment apply. Neither ADC nor FFT scaling is calibrated to hardware.
+
+The monitor tries the three centre settings from `0x156a0` in parallel.
+It models the `R-TONE1` test at `0xcca4`–`0xcd2c` as nine consecutive
+blocks with power above 10000 and power shifted right two bits greater
+than the summed powers two bins either side. The latter models detector
+words 30/31 from `0xcb68`–`0xcb84`. Bin 8 uses the same test as a
+comparison only. The model combines those energy tests with a bench timing rule.
+Three tone-17 phase reversals about 16 ms apart trigger C-TONES.
+The monitor also records 50 ms of quiet and the return of all three
+carriers. These latter observations do not drive the exchange.
+
+| Observation on R04 | End of observation from bench start |
+| --- | ---: |
+| Bins 9, 17 and 25 each pass nine blocks | 2.319 ms |
+| Three reversals, each interval 69 blocks | 50.551 ms |
+| 50 ms quiet | 158.609 ms |
+| All three bins pass again during R-TONE1 | 174.377 ms |
+| Bin 8 passes nine blocks | Never |
+
+The R04 bench selected G.dmt Annex A (R-ACK2 and ATM), received
+ACK1 at 1446 ms and completed remote cleardown at 1553 ms.
+Suppressing the normal receiver's request event still allows negotiation.
+Muting only the D50 input leaves the central modem in `wait_request`.
+
+To continue into M1122 training with this trigger, run
+
+```sh
+python3 -m tools.nokia.training "$NOKIA_ROM_DIR/Gx1x2230.R04" --d50-activation --native-dispatch --rms-pilot
+```
+
+Both endpoints reached simulated SHOWTIME at 7616/512 kbit/s under
+strict validation with the [sender correction](../nokia/README.md#strict-validation-with-a-corrected-sender).
+Omitting `--rms-pilot` leaves the firmware reply unchanged. G.hs still
+completes but training stops after R-B&G (pilot gain 483, RMS data gain 528).
+The central endpoint after activation is the Python bench. This experiment
+does not run the full D50 DSP or establish interoperability over copper.
