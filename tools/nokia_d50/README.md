@@ -392,8 +392,32 @@ The bits likely drive output pins that signal the host or the device. Nothing in
 
 `C_ECT` is a vendor-defined echo-canceller training signal in T1.413 (from memory, not checked against the standard). If the exchange repeats the same symbol in `C_ECTB` and `REVERB3B`, the subtraction removes the time-domain echo before the FFT. That relies on the transmit pattern being identical, which hasn't been confirmed. Two other things are unconfirmed:
 
-- **Nothing in between overwrites it.** The functions of the states between (`0x74dc` for `REVERB2B`, `C_QUIET5` and `REVERB3A`) use the same block at `+0x100` and `+0x700`. Whether they change the reference hasn't been checked.
+- **Nothing in between overwrites it.** This now looks likely; see [What `0x74dc` does with the block](#what-0x74dc-does-with-the-block) below.
 - **Lines don't collide.** Four lines share one detector block, so two lines training at once would overwrite each other's reference.
+
+#### What `0x74dc` does with the block
+
+`0x74dc` is the per-symbol function of `REVERB2B`, `C_QUIET5` and `REVERB3A`, the states between `C_ECTB` and `REVERB3B` (and of `REVERB3C`). It uses the detector block only from `+0x100` up, so the 128-halfword reference at `+0x000`–`+0x0ff` survives. It does overwrite the 32-bit accumulators behind it, which `REVERB3B` doesn't need.
+
+- **Pointers it sets up** (`0x7524`–`0x75a0`):
+  - `b15[2]` = block + `0x700`;
+  - `b15[3]` = block + `0x100`;
+  - `b15[4]` = `*(port + 0x84)`, the averaged received symbol from `0x18290`/`0x182c8`.
+
+  It runs a sub-state machine on the halfword at `port + 0x100`.
+- **Callees that write the block:**
+
+| Callee | Block argument | What it writes there |
+| --- | --- | --- |
+| `0x5430` | `+0x100` | 48 values, then a 64-point FFT. The values are a default table (`0x8000ab1c`, via the copy `0x24c`), or the averaged received symbol from `*(port + 0x84)`, read backwards and shifted left 14. The remaining words are zeroed. The FFT output starts at `+0x300`. `0x304` then writes from `+0x500`. The pointers are saved in line-state words 3, 4 and 6. |
+| `0x52ac` | `+0x100` | The same with 96 values (default table `0x8000abdc`) and a 128-point FFT |
+| `0x57f4` | `+0x100` and `+0x700` | A byte table from `+0x700` upward, and a 128-point FFT of the FFT buffer into `+0x100`. Its other stores go to the FFT buffer (`b12`), not the block. |
+
+So in these states the block is workspace for frequency responses of 48- or 96-sample time-domain responses. That fits TEQ or channel estimation, but this is a reading of the data flow, not confirmed.
+
+**Not checked:**
+- `0x63c8`, `0x71b8` and `0x1b830`, which take line-state words that may point into the block at `+0x100` or above;
+- the 0x60-word zero-fill at `0x7988` of `*(port + 0x98)`, whose target is unknown.
 
 **The other averaging functions.** The same per-symbol hook averages the received block in other states, using `0x1c640`, the 32-bit-input version (output `>> 8`):
 
