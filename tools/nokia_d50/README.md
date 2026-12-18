@@ -125,7 +125,7 @@ All six sets are byte-identical in R5.1 and R5.1.2, even though the host code ar
 
 | Opcode | Handler | Opcode | Handler |
 | ---: | --- | ---: | --- |
-| 0 | `0x343d0`, not traced | 11 | `ParseHOSTL` |
+| 0 | control (`0x343d0`), below | 11 | `ParseHOSTL` |
 | 1–3, 18 | `ParseREGR` | 12 | `ParseIMML` |
 | 4 | `ParseREGL` | 13 | `ParseIMMR` |
 | 5 | `ParseMEMR` | 14 | `ParseREGInd` |
@@ -152,11 +152,47 @@ Two checks confirm this decoding:
 
 The IPU and TR code is therefore made of 16-bit words, and the AVM and BE code of 48-bit words. Which processor runs them has not been identified.
 
-### How the chip picks the next set
+Opcode 0 is control. An argument up to `0xefff` is the row to jump to; scripts use it for short forward skips. From `0xf000` to `0xffef` the row is read from a 16-bit port variable instead. From `0xfff3` up, the argument picks a table action at `0x34460`. `0xffff` steps to the next row, and the others select a Starlet, through port bytes +140 to +144 or a constant, or wait for the IPU.
 
-`GetNextState` (`0x359d8`) writes 121 to register 4 and 133 to register 5, then reads a state word back from the Starlet. If the command's argument is `0xfff4` or `0xfff3`, the host looks the state up in an 8-byte-per-entry table whose pointer is at port+44. It loads the set number from byte 4 of that entry with `InitPointers`. `ParseCONTEX` makes the same lookup using the command's own index. Sets b, c and f contain `CONTEX` commands; set a has none. So the transceiver's own state reports decide when the host swaps microcode. Two things are still open:
-- where the +44 table is built;
-- which of sets a, b, c and f goes with which symbol rate or mode.
+### Symbol rate selects the set
+
+`InitXCVR` (`0x320b4`) stores two static 8-byte-per-entry tables, each entry a start row and a set number. `CmdPnt_tbl`, at port+40, has 47 command entries. `YAT_tbl`, at port+44, has 14 state entries.
+
+`ParamXCVR` (`0x32ab8`) turns an AT&T request into a `CmdPnt_tbl` number. The jump table at `0x32b7c` is indexed by the request code from the host's own list: 0 startup, 2 abort, 3 disconnect, 5 spectrum, 6 and 7 loopbacks, 8 download, 19 and 20 BERT. Two arguments matter here:
+- the first byte of the parameter record, which has no debug label;
+- byte 4, which the debug listing calls `4 - BaudRateToUse`.
+
+A spectrum request with the first byte clear goes through the table at `0x32d88`. That ties each symbol rate to a set:
+
+| Symbol rate | Code | `CmdPnt` | Starts at |
+| ---: | --- | ---: | --- |
+| 340 kbaud | `0x00` | 2 | set a, row 0 |
+| 680 kbaud | `0x01` | 11 | set b, row 144 |
+| 952 kbaud | `0x03` | 12 | set c, row 158 |
+| 136 kbaud | `0x06` | 13 | set f, row 271 |
+
+With the first byte set, every rate goes to `CmdPnt` 3 or 17, both in set a. Sets b, c and f are therefore the 680, 952 and 136 kbaud microcode. Set a holds the 340 kbaud code together with the shared control script, which fits its larger size. The other `CmdPnt` entries all start in set a. Startup is request 0: `CmdPnt` 0 starts at a:188 and `CmdPnt` 1 at a:562, depending on the unlabelled first byte.
+
+### Startup hands over between sets on the chip's report
+
+`GetNextState` (`0x359d8`) writes 121 to register 4 and 133 to register 5, then reads a state word back from the Starlet. If the current row's argument is `0xfff4` or `0xfff3`, the host uses that word to index `YAT_tbl`. It loads the entry's set with `InitPointers` and continues at the entry's row. Set a has exactly two such rows, a:269 and a:638. Both are `IMML` commands immediately after a `MEMLoad`. Between each startup entry and its branch row there are only short forward jumps:
+
+| Startup entry | Branch row | Continue in set a | 952 kbaud (c) | 680 kbaud (b) | 136 kbaud (f) |
+| --- | --- | --- | --- | --- | --- |
+| a:188 | a:269 | `YAT` 0 → a:270 | `YAT` 7 → c:0 | `YAT` 9 → b:0 | `YAT` 12 → f:0 |
+| a:562 | a:638 | `YAT` 1 → a:639 | `YAT` 8 → c:206 | `YAT` 10 → b:192 | `YAT` 13 → f:319 |
+
+`ParseCONTEX` makes the same lookup with the command's index. Sets b, c and f always use it to go back to set a:
+
+| From | `CONTEX` rows | Back to |
+| --- | --- | --- |
+| b | 137, 351, 380 | a:189, a:564, a:1126 |
+| c | 151, 365, 393 | a:189, a:564, a:1126 |
+| f | 263, 609 | a:189, a:564 |
+
+a:189 and a:564 are the rows just after the two startup entries. So the transceiver's own state report at a:269 or a:638 decides whether startup carries on in set a, the 340 kbaud code, or switches to the 680, 952 or 136 kbaud set. After loading the other rate's code, the host rejoins the startup script just past its entry. That would rerun the start-up with the new microcode in place, matching the "Try Next Baud Rate" messages. This last step is inferred from the row numbers; `IF` commands on the path have not been traced. Also still open:
+- what the unlabelled first record byte means;
+- what `YAT_tbl` entries 4–6 (a:493, a:894, a:498) and 11 (a:1126) are for.
 
 ## DMT8A4 modem and diagnostics: C6000 disassembly
 

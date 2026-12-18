@@ -66,6 +66,25 @@ class Cap4Tests(unittest.TestCase):
         self.assertEqual(name, "./Cap4.o")
         self.assertTrue(cap4.placeholder(sets["d"]))
 
+    def test_entry_and_command_tables(self):
+        table = pack(">IB3x", 188, 0) + pack(">IB3x", 0xffff, 255) + pack(">IB3x", 0, 5)
+        self.assertEqual(cap4.entries(table), [(188, "a"), (None, None), (0, "f")])
+        self.assertEqual(cap4.commands(bytes((17, 0, 0, 0)) + pack(">II", 2, 0xffff)), [(17, 2, 0xffff)])
+        with self.assertRaises(ValueError):
+            cap4.entries(bytes(7))
+        with self.assertRaises(ValueError):
+            cap4.commands(bytes(11))
+
+    def test_transfers_follow_branch_rows_and_contex(self):
+        symbols = elf_symbols(synthetic())
+        symbols.update({f"CmdTable_{s}": b"" for s in cap4.SETS})
+        symbols["YAT_tbl"] = pack(">IB3x", 2, 0) + pack(">IB3x", 0, 1)
+        symbols["CmdTable_a"] = (bytes(4) + pack(">II", 0, 0xffff)
+                                 + bytes((12, 0, 0, 0)) + pack(">II", 7, 0xfff4))
+        symbols["CmdTable_b"] = bytes((17, 0, 0, 0)) + pack(">II", 0, 0xffff)
+        self.assertEqual(cap4.transfers(symbols), [("a", 1, "branch", 0, "a"), ("a", 1, "branch", 1, "b"),
+                                                   ("b", 0, "CONTEX", 0, "a")])
+
 
 @unittest.skipUnless((ARCHIVES / "d50-fw-r5.1.tar.bz2").exists(),
                      "needs local specs/pdfs/dsl-co/local/nokia-d50 archives")
@@ -83,6 +102,26 @@ class Cap4ArchiveTests(unittest.TestCase):
                               for t in (sets[s]["CmdTable"] for s in "abcf")], [268, 85, 96, 93])
             self.assertTrue(cap4.placeholder(sets["d"]) and cap4.placeholder(sets["e"]))
         self.assertEqual(found["r5.1"], found["r5.1.2"])
+
+    def test_symbol_rate_sets_and_chip_state_branches(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.tar.bz2")
+        cmdpnt = cap4.entries(symbols["CmdPnt_tbl"])
+        self.assertEqual({baud: cmdpnt[n][1] for baud, n in cap4.SPECTRUM_CMDPNT.items()},
+                         {340: "a", 680: "b", 952: "c", 136: "f"})
+        self.assertEqual([cmdpnt[n] for n in cap4.STARTUP_CMDPNT], [(188, "a"), (562, "a")])
+        yat = cap4.entries(symbols["YAT_tbl"])
+        moves = cap4.transfers(symbols)
+        branches = sorted({(s, row) for s, row, kind, _, _ in moves if kind == "branch"})
+        self.assertEqual(branches, [("a", 269), ("a", 638)])
+        # YAT 0 and 1 continue on the row after each branch; 7-13 enter b, c and f.
+        self.assertEqual(yat[0], (270, "a"))
+        self.assertEqual(yat[1], (639, "a"))
+        self.assertEqual({yat[i] for i in (7, 9, 12)}, {(0, "c"), (0, "b"), (0, "f")})
+        # Every CONTEX returns to set a, after a startup entry or at row 1126.
+        returns = {(s, yat[i][0]) for s, _, kind, i, target in moves if kind == "CONTEX"}
+        self.assertTrue(all(target == "a" for _, _, kind, _, target in moves if kind == "CONTEX"))
+        self.assertEqual(returns, {("b", 189), ("b", 564), ("b", 1126), ("c", 189), ("c", 564),
+                                   ("c", 1126), ("f", 189), ("f", 564)})
 
 
 if __name__ == "__main__":
