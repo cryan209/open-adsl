@@ -159,18 +159,22 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
         native_rate_ra=False, native_rate1=False, shared_capabilities=False, mask_upstream=True,
-        **options):
+        central_request_detector=None, rms_pilot=False, handshake=None, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
     if native_dispatch:
         native_timers = native_reverb = native_rate1 = native_rate_ra = native_rate2 = True
         native_rbg = shared_capabilities = True
+    if rms_pilot and (not native_rbg or allow_nokia_pilot or options.get("down_pilot_tolerance_db")):
+        raise ValueError("RMS pilot correction requires native R-B&G and strict validation")
     if allow_nokia_pilot and not native_rbg:
         raise ValueError("Nokia pilot compatibility is only for unmodified native R-B&G")
     native_final |= native_rbg
-    handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
-                                noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
+    if handshake is None:
+        handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
+                                    central_request_detector=central_request_detector,
+                                    noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
     if native_timers:
         from .training_timers import TimedPilot
 
@@ -231,7 +235,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
     if native_bigi:
         from .training_bigi import NativeCapacity
 
-        detector.bigi = NativeCapacity(detector.messages, capture_rbg=native_final)
+        detector.bigi = NativeCapacity(detector.messages, capture_rbg=native_final, rms_pilot=rms_pilot)
         options["remote_down_capacity"] = detector.bigi
         if native_bits_gains:
             options["remote_down_allocate"] = detector.bigi.fit
@@ -304,7 +308,17 @@ def main():
     parser.add_argument("--native-rate-ra", action="store_true", help="transmit native R-MSG-RA/R-RATES-RA and both CRCs")
     parser.add_argument("--native-rate1", action="store_true", help="transmit native R-RATES1/R-MSG1 and both CRCs")
     parser.add_argument("--shared-capabilities", action="store_true", help="share the native capability container across training")
+    parser.add_argument("--rms-pilot", action="store_true",
+                        help="correct the sender's pilot gain before firmware R-CRC5 generation")
+    parser.add_argument("--d50-activation", action="store_true",
+                        help="use the D50 tone model to trigger G.hs C-TONES")
     args = parser.parse_args()
+    if args.rms_pilot and (args.allow_nokia_pilot or not (args.native_dispatch or args.native_rbg)):
+        parser.error("--rms-pilot requires --native-dispatch or --native-rbg without --allow-nokia-pilot")
+    request_detector = None
+    if args.d50_activation:
+        from tools.nokia_d50.m1122 import Monitor
+        request_detector = Monitor().detect_request
     if args.native_dispatch:
         args.native_timers = args.native_reverb = args.native_rbg = True
         args.native_rate1 = args.native_rate_ra = args.native_rate2 = True
@@ -314,7 +328,10 @@ def main():
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
                         native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1,
-                        shared_capabilities=args.shared_capabilities)
+                        shared_capabilities=args.shared_capabilities,
+                        central_request_detector=request_detector, rms_pilot=args.rms_pilot)
+    if args.d50_activation:
+        print("D50-triggered central startup", pilot.handshake[1].startup.trace)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")
     if not args.native_dispatch:
         print(f"Native monitor writes: {[hex(word) for word in pilot.monitor_writes]}")
@@ -364,7 +381,9 @@ def main():
         print(f"Native final training outcomes: {[c.outcome for c in pilot.final_messages.checks]}")
         for probe in pilot.bigi.probes.values():
             if probe.reply:
-                print(f"Native R-B&G: pilot gain {probe.reply.pilot_gain}, "
+                if args.rms_pilot:
+                    print(f"Sender pilot before correction: {probe.reply.original_pilot_gain}")
+                print(f"R-B&G: pilot gain {probe.reply.pilot_gain}, "
                       f"RMS data gain {probe.reply.rms_gain}; data tones match: {probe.reply.data_tones_match}")
     if args.native_rate1:
         print(f"Native R-MSG1: {[header for _, header in pilot.rate1_replies]}")

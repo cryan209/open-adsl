@@ -44,7 +44,7 @@ class BigiProbe:
     SACHEM data pump.
     """
 
-    def __init__(self, messages, margin=None, *, capture_rbg=False):
+    def __init__(self, messages, margin=None, *, capture_rbg=False, rms_pilot=False):
         from unicorn import UC_HOOK_CODE
         if not messages.checks or not messages.checks[-1].accepted:
             raise ValueError("need accepted native C-MESSAGES1 parameters")
@@ -79,6 +79,7 @@ class BigiProbe:
             raise ValueError("invalid G.dmt target margin")
         n.cpu.mem_write(self.channel + 0x5A, bytes([margin]))
         self.capture_rbg = capture_rbg
+        self.rms_pilot = rms_pilot
         self.reply = None
         self._used = False
         self.supported = None
@@ -258,16 +259,18 @@ class BigiProbe:
 class NativeCapacity:
     """Validate the native gross budget before the external framing step."""
 
-    def __init__(self, messages, *, capture_rbg=False):
+    def __init__(self, messages, *, capture_rbg=False, rms_pilot=False):
         self.messages = messages
         self.capture_rbg = capture_rbg
+        self.rms_pilot = rms_pilot
         self.results = {}
         self.probes = {}
 
     def __call__(self, snr, margin, coded):
         from bitloading import trellis_overhead
         if margin not in self.results:
-            self.probes[margin] = BigiProbe(self.messages, margin, capture_rbg=self.capture_rbg)
+            self.probes[margin] = BigiProbe(self.messages, margin, capture_rbg=self.capture_rbg,
+                                            rms_pilot=self.rms_pilot)
             self.results[margin] = self.probes[margin].probe(snr)
         result = self.results[margin]
         bits = result.supported_bits
@@ -281,7 +284,7 @@ class NativeCapacity:
 
 
     def wire_reply(self, margin):
-        """Return the firmware buffer untouched, including its CRC."""
+        """Return the FIFO payload including its firmware-generated CRC."""
         reply = self.probes[margin].reply
         if reply is None or not reply.data_tones_match:
             raise RuntimeError("native R-B&G did not match the selected data allocation")

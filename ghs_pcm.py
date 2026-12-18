@@ -34,6 +34,8 @@ WORDS = {octet: rotations(octet) for octet in (GALF, FLAG)}
 
 class Transmitter:
     def __init__(self, side, annex="A", *, phase_octet=None):
+        self.c_tones = None
+        self.modulator = None
         self.phase_octet = phase_octet
         self.phase_bits = 0
         self.positive = tuple(table(side, annex))
@@ -46,6 +48,14 @@ class Transmitter:
         self.stop_when_empty = False
         self.silent = False
 
+    def next_octet(self):
+        if self.pending:
+            return self.pending.popleft()
+        if self.stop_when_empty:
+            self.silent = True
+            return None
+        return OCTETS[self.signal]
+
     def emit(self, signal):
         if signal is not self.signal:
             self.signal, self.elapsed = signal, 0
@@ -53,19 +63,19 @@ class Transmitter:
         self.elapsed += 1
         if signal is Signal.SILENCE or self.silent:
             return ZERO
+        if signal is Signal.C_TONES and self.c_tones is not None:
+            return self.c_tones()
+        if signal in OCTETS and self.modulator is not None:
+            return self.modulator(self.next_octet)
         if signal is Signal.R_REQUEST:
             if n and n % FLIP == 0:
                 self.phase *= -1
         elif signal in OCTETS and n % BPS == 0:
             bit = (n // BPS) % 8
             if bit == 0:
-                if self.pending:
-                    self.octet = self.pending.popleft()
-                elif self.stop_when_empty:
-                    self.silent = True
+                self.octet = self.next_octet()
+                if self.octet is None:
                     return ZERO
-                else:
-                    self.octet = OCTETS[signal]
                 if self.phase_octet is not None:
                     self.phase_bits = self.phase_octet(self.octet, self.phase < 0)
             if self.phase_octet is not None:
@@ -97,6 +107,10 @@ class Receiver:
         self.valid = [0] * BPS
         self.found = None
         self.found_at = -1000
+        self.demodulator = None
+        self.frame_receiver = None
+        self.octet_lane = BitLane(decode_frame)
+        self.previous_octet = None
         self.frames = [BitLane(decode_frame) for _ in range(BPS)]
         self.segment = None
         self.last_segment = None
@@ -126,6 +140,26 @@ class Receiver:
             raise ValueError("expected one 256-sample block")
         self.n += 1
         n = self.n
+        if self.frame_receiver is not None or self.demodulator is not None:
+            # The DSP supplies aligned bytes, including flags and the FCS.
+            # Bypass all bench phase decisions and parallel bit lanes.
+            self.segment = self.wire = None
+            if self.frame_receiver is not None:
+                octet, self.segment = self.frame_receiver(samples)
+            else:
+                octet = self.demodulator(samples)
+                if octet is not None:
+                    for shift in range(8):
+                        segment = self.octet_lane.bit((octet >> shift) & 1)
+                        if segment is not None:
+                            self.segment = segment
+                            self.wire = self.octet_lane.wire
+            if octet is None:
+                return None
+            if octet == self.previous_octet == GALF:
+                self.galf_at = n
+            self.previous_octet = octet
+            return Signal.R_FLAG if octet == FLAG else None
         full = project(samples, 0, BLOCK, self.refs)
         if not self.heard or n - self.locked_at < BPS:
             # Settle on the sets heard over the first symbol after onset.
@@ -313,6 +347,10 @@ class Modem:
         self.clear_at = None
         self.done = False
         self.epoch_samples = 0
+        self.pcm_observer = None
+        self.request_detector = None
+        self.demodulator = None
+        self.frame_receiver = None
 
     @property
     def mode(self):
@@ -323,7 +361,16 @@ class Modem:
         return self.tx.emit(self.startup.tx)
 
     def observe(self, now, samples, negotiate):
+        if self.pcm_observer is not None:
+            self.pcm_observer(tuple(samples))
+        if self.startup.state == "wait_r_flag":
+            self.rx.frame_receiver = self.frame_receiver
+            self.rx.demodulator = self.demodulator
         peer_signal = self.rx.receive(samples)
+        if self.request_detector is not None:
+            detected = self.request_detector(tuple(samples))
+            if self.startup.state == "wait_request":
+                peer_signal = Signal.R_REQUEST if detected else None
         self.startup.step(now, peer_signal)
         if negotiate and self.startup.ready:
             self._negotiate(now, peer_signal)
@@ -391,12 +438,21 @@ def _nominal_exchange(r, c, up, down, negotiate, limit):
 
 def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilities=None,
               *, clock_ppm=0.0, recover_clock=True, mute_samples=None, annex="A",
-              remote_transaction=None):
+              remote_transaction=None, upstream_observer=None, central_request_detector=None,
+              central_tones=None, central_modulator=None, central_encoder=None, central_transaction=None, central_demodulator=None, central_frame_receiver=None):
     negotiate = capabilities is not None
     remote_caps, central_caps = capabilities or (DEFAULT_CAPABILITIES, DEFAULT_CAPABILITIES)
     track = bool(clock_ppm) and recover_clock
     r = Modem("r", remote_caps, track, annex, transaction=remote_transaction)
-    c = Modem("c", central_caps, track, annex)
+    c = Modem("c", central_caps, track, annex, transaction=central_transaction)
+    c.pcm_observer = upstream_observer
+    c.request_detector = central_request_detector
+    c.demodulator = central_demodulator
+    c.frame_receiver = central_frame_receiver
+    c.tx.c_tones = central_tones
+    c.tx.modulator = central_modulator
+    if central_encoder is not None:
+        c._encode = central_encoder
     up = Pair(delay_samples, gain, noise, 17)
     down = Pair(delay_samples if reverse_delay is None else reverse_delay,
                 gain if reverse_gain is None else reverse_gain, noise, 83)
@@ -438,19 +494,38 @@ def simulate(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_dela
 def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, reverse_delay=None,
                          *, remote_capabilities=DEFAULT_CAPABILITIES,
                          central_capabilities=DEFAULT_CAPABILITIES, clock_ppm=0.0, recover_clock=True,
-                         mute_samples=None, annex="A", remote_transaction=None):
+                         mute_samples=None, annex="A", remote_transaction=None,
+                         upstream_observer=None, central_request_detector=None, central_tones=None,
+                         central_modulator=None, central_encoder=None,
+                         central_transaction=None, central_demodulator=None, central_frame_receiver=None):
     """Run startup, mode negotiation and cleardown over PCM in both directions.
 
     Each capabilities argument is AnnexA options for `annex`, or an ordered
     {annex: options} of modes to offer. The remote selects the first of its
     modes that both ends offer and whose carrier set it heard. A supplied
     remote_transaction replaces that message layer and can provide a frame
-    codec; startup, alignment and PCM remain in the bench.
+    codec; startup, alignment and PCM remain in the bench. An optional
+    upstream_observer receives each central RX block after line effects.
+    central_request_detector receives the same blocks throughout the exchange.
+    Its boolean result exclusively controls the initial C-TONES transition.
+    central_tones optionally supplies each 256-sample C-TONES block.
+    central_transaction replaces the central message layer.
+    central_encoder converts each outgoing central segment into wire octets.
+    central_modulator receives a next-octet callback and emits one grid period.
+    central_frame_receiver returns (octet, segment) with None for missing events,
+    bypassing both bench demodulation and frame decoding from wait_r_flag.
+    central_demodulator replaces upstream DBPSK reception from wait_r_flag
+    onward, returning an aligned octet or None for each grid period.
     """
     return _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay,
                      (remote_capabilities, central_capabilities),
                      clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples,
-                     annex=annex, remote_transaction=remote_transaction)
+                     annex=annex, remote_transaction=remote_transaction,
+                     upstream_observer=upstream_observer,
+                     central_request_detector=central_request_detector, central_tones=central_tones,
+                     central_modulator=central_modulator, central_encoder=central_encoder,
+                     central_transaction=central_transaction, central_demodulator=central_demodulator,
+                     central_frame_receiver=central_frame_receiver)
 
 
 def parse_modes(text):

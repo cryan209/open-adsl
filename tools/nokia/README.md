@@ -422,7 +422,12 @@ modem task (`0x14a70`).
   state to select adaptive rates, second rates or bits and gains.
   It waits for a suspended guest callback before each reply.
   The final SEGUE waits for the TX completion mask to be armed.
-- **MEDLEY.** The transmit sequencer starts the 280-tick timer.
+- **MEDLEY.** After R-RATES1 the guest checks capability 30 at
+  `0xf9f8`, clears and enables the logger, selects pilot 64 and calls
+  `0x14ea4` to update the monitor. The bench maps those writes to
+  offsets `0x600/602/604`. The completion handler uses the same FEQ
+  descriptor to stop logging. Disabling capability 30 blocks this path.
+  The transmit sequencer starts the 280-tick timer.
   The logger arms at R-MEDLEY symbol 290. The receiver counts only
   samples taken while the logger is active, preserving the C-MEDLEY
   reference sequence index. The 512th sample completes the window and
@@ -601,6 +606,25 @@ other entries come from the CRC-validated wire payload. In dispatch mode
 only the native rows carry upstream data. Corrupting any of the three blocks on
 both banks in the waveform prevents Showtime.
 
+### Strict validation with a corrected sender
+
+```sh
+python3 -m tools.nokia.training "$ROM" --native-dispatch --d50-activation --rms-pilot
+```
+
+The optional `--rms-pilot` emulator hook runs at `0x2dd50` after the
+2230 builder packs 510 octets, one per halfword, at reply + 0x14.
+It computes the rounded RMS of the transmitted Q3.9 gains on loaded
+tones. It replaces only the dedicated pilot entry before the firmware
+calls its CRC routine at `0x2dd5e`. The guest generates R-CRC5, duplicates
+the banks and drains the FIFO. The ROM on disk is unchanged. The wire
+reply includes this sender-side correction.
+
+On the default D50-triggered R04 run, the gain changed from 483 to 528.
+Both ends reached SHOWTIME at 7616/512 kbit/s with strict pilot validation.
+The correction and `--allow-nokia-pilot` are mutually exclusive.
+Omit both for the stock strict control.
+
 ### Send the firmware’s R-B&G unchanged
 
 ```sh
@@ -705,7 +729,7 @@ details mattered:
   two data bits to the pilot and the peer rejects the reply.
 
 The shared path leaves all transmitted fields and CRCs untouched.
-The bench still has to allow the observed pilot-gain difference; the
+For an unchanged reply the bench still has to allow the observed pilot-gain difference; the
 shared container does not make that difference conformant.
 
 ### Upstream rate on the simulated line

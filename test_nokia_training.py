@@ -439,6 +439,36 @@ class NokiaTrainingTests(unittest.TestCase):
                 self.assertEqual(result.downstream["aal5_packets"], (down,))
                 self.assertEqual(result.upstream["aal5_packets"], (up,))
 
+    def test_d50_strict_pilot_and_crc(self):
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+        from tools.nokia_d50.m1122 import Monitor
+
+        down, up = bytes(range(256)), bytes(reversed(range(256)))
+
+        def exchange(correct, faults=()):
+            profile = Profile(aal5_down=(down,), aal5_up=(up,), faults=frozenset(faults))
+            result, pilot = run(self.image, native_dispatch=True, rms_pilot=correct,
+                                central_request_detector=Monitor().detect_request, profile=profile)
+            return result, pilot.bigi.probes[6].reply
+
+        raw, original = exchange(False)
+        self.assertFalse(raw.showtime)
+        self.assertEqual(raw.central_reason, "R-B&G pilot entry must be b=0, g=gsync")
+        link, reply = exchange(True)
+        self.assertTrue(link.link_up, link.trace[-20:])
+        self.assertEqual((reply.original_pilot_gain, reply.pilot_gain, reply.rms_gain), (483, 528, 528))
+        offset = (PILOT_BIN - 1) * 2
+        self.assertEqual(reply.wire[:offset], original.wire[:offset])
+        self.assertEqual(reply.wire[offset+2:-2], original.wire[offset+2:-2])
+        self.assertNotEqual(reply.wire[-2:], original.wire[-2:])
+        self.assertEqual(link.down_table, (reply.table, reply.table))
+        self.assertEqual(link.downstream["aal5_packets"], (down,))
+        self.assertEqual(link.upstream["aal5_packets"], (up,))
+        corrupt, _ = exchange(True, ("R-B&G",))
+        self.assertFalse(corrupt.showtime)
+        self.assertIn("R-CRC5", corrupt.central_reason)
+
     def test_dispatched_reverb_requires_broadband_tones(self):
         from gdmt_training import c_reverb
         from tools.nokia.ghs import NativeHandshake
@@ -501,6 +531,21 @@ class NokiaTrainingTests(unittest.TestCase):
 
         with patch.object(Interrupt, "rd", corrupt_count):
             with self.assertRaisesRegex(RuntimeError, "incompatible Nokia tx superframe count"):
+                run(self.image, native_dispatch=True, allow_nokia_pilot=True)
+
+    def test_medley_requires_guest_logger_enable(self):
+        from unittest.mock import patch
+        from tools.nokia.training import run
+        from tools.nokia.training_medley_irq import start_measurement
+
+        def disable_logger(exchange):
+            n = exchange.pilot.native
+            # Disable capability 30 with the guest's capability setter.
+            n._call(0xBDE4, n._r32(exchange.itf + 8) + 0x10 + 30 * 16, 0)
+            start_measurement(exchange)
+
+        with patch("tools.nokia.training_sachem.start_measurement", disable_logger):
+            with self.assertRaisesRegex(RuntimeError, "MEDLEY logger setup incomplete"):
                 run(self.image, native_dispatch=True, allow_nokia_pilot=True)
 
     def test_bad_runtime_mapper_tone_blocks_showtime(self):

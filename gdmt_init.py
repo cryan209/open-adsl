@@ -225,6 +225,7 @@ class Profile:
     atm_up_offset: int = 0           # Simulate loss of T-R byte alignment in framing mode 0.
     aal5_down: tuple = None          # Optional packets on the first downstream bearer (0/35).
     aal5_up: tuple = None            # Optional packets on the first upstream bearer (0/36).
+    aal5_vci: int = None             # Override both first-bearer packet VCIs; VPI stays zero.
 
 
 # --- Prefixed signals --------------------------------------------------------
@@ -886,7 +887,9 @@ class Endpoint:
         offset = self.profile.atm_up_offset if direction == "up" else 0
         packets = self.profile.aal5_down if direction == "down" else self.profile.aal5_up
         for n, (name, _, count) in enumerate(() if mux else streams(config)):
-            cells = traffic(vci + 2 * n, packets if n == 0 else None)
+            user = packets if n == 0 else None
+            channel = self.profile.aal5_vci if user is not None else None
+            cells = traffic(vci + 2 * n if channel is None else channel, user)
             sources.append((name, count, atm.CellSource(lead_in=8, bit_offset=offset), cells))
         frame = 0
         while True:
@@ -961,7 +964,8 @@ class Endpoint:
         packet_mode = (self.profile.aal5_down is not None if direction == "down"
                        else self.profile.aal5_up is not None)
         if packet_mode:
-            receiver = aal5.Reassembler(35 if direction == "down" else 36)
+            channel = self.profile.aal5_vci
+            receiver = aal5.Reassembler(channel if channel is not None else (35 if direction == "down" else 36))
             packets = []
 
             def receive_packet_cell(cell):
@@ -1108,6 +1112,7 @@ class Central(Endpoint):
 
     def __init__(self, selection, *args):
         super().__init__(*args)
+        self.training_dsp = None
         self.ack1 = bool(selection & AnnexA.R_ACK1)
         self.sync = self.n_pcb = self.upstream_dbm = None
         self.eq = None
@@ -1145,9 +1150,12 @@ class Central(Endpoint):
             signal = {"reverb": c_reverb(self.n_pcb, self.c_low, self.pilot),
                       "segue": c_segue(self.n_pcb, self.c_low, self.pilot),
                       "pilot": c_pilot(self.n_pcb, self.pilot), "quiet": SILENCE}[kind]
+            stage = name
             if name == "C-REVERB1":
                 name = f"C-REVERB1 (nPCB={self.n_pcb})"
             for i in range(start, end):
+                if self.training_dsp and kind in ("reverb", "segue") and stage != "C-ECT":
+                    signal = self.training_dsp.transmit(stage, i-start, self.n_pcb)
                 yield signal, name if i == start else None
 
         # Channel analysis (10.6), the first prefixed signals.
@@ -1158,13 +1166,20 @@ class Central(Endpoint):
                              ntr=int(p.ntr_ppm is not None),
                              echo_cancel=int(self.canceller is not None),
                              psd=7 - self.n_pcb, max_bits=p.n_down_max)
-        bits = (flipped(prefixed(encode_c_rates(p.c_rates1)), "C-RATES1", p.faults, 32)
-                + flipped(with_crc(msg1), "C-MSG1", p.faults))
+        rates = encode_c_rates(p.c_rates1)
+        if self.training_dsp:
+            symbols = self.training_dsp.messages1(rates, bits_to_bytes(msg1), self.n_pcb, p.faults)
+        else:
+            bits = (flipped(prefixed(rates), "C-RATES1", p.faults, 32)
+                    + flipped(with_crc(msg1), "C-MSG1", p.faults))
+            symbols = (segue if bit else reverb for bit in bits)
         labels = {0: "C-RATES1", 992: "C-CRC1", 1008: "C-MSG1", 1056: "C-CRC2"}
-        for i, bit in enumerate(bits):
-            yield segue if bit else reverb, labels.get(i)
-        for i in range(MEDLEY):
-            yield c_medley(i, self.n_pcb, self.c_low, self.annex), "C-MEDLEY" if i == 0 else None
+        for i, symbol in enumerate(symbols):
+            yield symbol, labels.get(i)
+        symbols = (self.training_dsp.medley(MEDLEY, self.n_pcb) if self.training_dsp else
+                   (c_medley(i, self.n_pcb, self.c_low, self.annex) for i in range(MEDLEY)))
+        for i, symbol in enumerate(symbols):
+            yield symbol, "C-MEDLEY" if i == 0 else None
 
         # Exchange (10.8).
         n = 0
@@ -1204,14 +1219,19 @@ class Central(Endpoint):
 
         down = self.r_msg2["option"]
         code = bitloading.coding(self.coded, self.profile.rs_coding_gain_db[1])
-        bmax, _, data = bitloading.loading(self.snr_up, margin_db=p.up_margin,
+        allocate = self.training_dsp.allocate if self.training_dsp else bitloading.loading
+        bmax, _, data = allocate(self.snr_up, margin_db=p.up_margin,
                                            max_bits=self.r_msg1["max_bits"], **code)
         up = best_option(self.c_rates_ra, "up", data, self.mode, self.r_msg1["dual_up"])
         pattern = select_pattern(down, up) if up else FAIL
         margin = 0
         if up:
             up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
-            margin = round(bitloading.margin_for(self.snr_up, up_bits,
+            if self.training_dsp:
+                self.up_table, margin = self.training_dsp.fit_upstream(
+                    up_bits, p.up_margin, self.r_msg1["max_bits"], **code)
+            else:
+                margin = round(bitloading.margin_for(self.snr_up, up_bits,
                                                  max_bits=self.r_msg1["max_bits"], **code))
         attenuation = (13.3 if self.isdn else UP_MAX_POWER) - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
         msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
@@ -1226,11 +1246,14 @@ class Central(Endpoint):
                               down_kbps=self.c_rates_ra[down - 1].kbps("down"),
                               up_kbps=self.c_rates_ra[up - 1].kbps("up"))
             self.rates.update(framing=self.mode, trellis=self.coded)
-            self.up_table = bitloading.fit(
-                "c", self.snr_up, up_bits, margin_db=p.up_margin, annex=self.annex,
-                max_bits=self.r_msg1["max_bits"], **code,
-                keep=[k for k, s in self.snr_up.items() if s is not None and s > IN_BAND_SNR])
-            bg = with_crc(bytes_to_bits(bitloading.encode("c", self.up_table, annex=self.annex)))
+            if not self.training_dsp:
+                keep = [k for k, s in self.snr_up.items() if s is not None and s > IN_BAND_SNR]
+                self.up_table = bitloading.fit(
+                    "c", self.snr_up, up_bits, margin_db=p.up_margin, annex=self.annex,
+                    max_bits=self.r_msg1["max_bits"], keep=keep, **code)
+            payload = (self.training_dsp.bg if self.training_dsp else
+                       bitloading.encode("c", self.up_table, annex=self.annex))
+            bg = with_crc(bytes_to_bits(payload))
             bits += flipped(bg, "C-B&G", p.faults)
             labels.update({9: "C-B&G", 9 + 2 * len(self.up_table): "C-CRC5"})
         yield from self.send_bytes(bits, labels)
@@ -1335,6 +1358,10 @@ class Central(Endpoint):
         self.n_pcb = (annex_b.power_cutback if self.isdn else power_cutback)(self.upstream_dbm)
         self.eq = Equalizer(mean, r_reverb_bins(self.annex), self.up_bins, self.pilot)
 
+        if self.training_dsp:
+            for _ in range(512):
+                self.training_dsp.receive((yield ("read", N)))
+
         # From C-REVERB3 on, watch for the R-REVERB2 to R-SEGUE1 reversal.
         if self.canceller:
             yield from self.train_canceller(self.sync + C_SCHEDULE[2][0] + EC_MARGIN, "C-ECT")
@@ -1373,15 +1400,21 @@ class Central(Endpoint):
         self.log(self.rx_pos, f"received R-RATES1/R-MSG1 (Nupmax={self.r_msg1['max_bits']})")
 
         # R-MEDLEY: estimate upstream SNR on the first MEDLEY_WINDOW symbols.
-        meter = MedleyMeter("up", self.up_bins if self.isdn else range(1, 32), annex=self.annex)
-        for i in range(MEDLEY_WINDOW):
-            meter.push(eq, (yield ("read", SYMBOL)), i)
-        self.snr_up, self.power_up = meter.result()
+        window = 4096 if self.training_dsp else MEDLEY_WINDOW
+        if self.training_dsp:
+            for _ in range(window):
+                self.training_dsp.measure_medley((yield ("read", SYMBOL)))
+            self.snr_up, self.power_up = self.training_dsp.upstream_result(self.upstream_mask)
+        else:
+            meter = MedleyMeter("up", self.up_bins if self.isdn else range(1, 32), annex=self.annex)
+            for i in range(MEDLEY_WINDOW):
+                meter.push(eq, (yield ("read", SYMBOL)), i)
+            self.snr_up, self.power_up = meter.result()
         if self.upstream_mask is not None:
             # Restrict offers and C-B&G together, without changing the
             # measured MEDLEY power used for attenuation reporting.
             self.snr_up = {k: s for k, s in self.snr_up.items() if k in self.upstream_mask}
-        yield ("skip", (MEDLEY - MEDLEY_WINDOW) * SYMBOL)
+        yield ("skip", (MEDLEY - window) * SYMBOL)
 
         # R-REVERB4, R-SEGUE3, R-MSG-RA .. R-CRC-RA2.
         if (yield from self.watch_segue(eq, "R-SEGUE3")) is None:
@@ -2039,7 +2072,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
                remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
                remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None,
-               remote_rate_ra_reply=None, remote_rate1_reply=None, upstream_mask=None):
+               remote_rate_ra_reply=None, remote_rate1_reply=None, upstream_mask=None, central_training_dsp=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -2058,6 +2091,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     if profile.atm_up_offset:
         if selection & AnnexA.STM or min(profile.c_framing, profile.r_framing) != 0:
             raise ValueError("upstream bit offset requires ATM framing mode 0")
+    if profile.aal5_vci is not None and (type(profile.aal5_vci) is not int or not 32 <= profile.aal5_vci <= 65535):
+        raise ValueError("AAL5 user VCI must be in 32..65535")
     for packets in (profile.aal5_down, profile.aal5_up):
         if packets is not None:
             if selection & AnnexA.STM:
@@ -2087,6 +2122,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
         down.sampler = clock_recovery.Sampler(ppm)
         up.clock_training = down.clock_training = profile.clock_start == "acquisition"
     c = Central(selection, profile, up, down, trace)
+    c.training_dsp = central_training_dsp
     c.upstream_mask = None if upstream_mask is None else frozenset(upstream_mask)
     r = Remote(profile, down, up, trace)
     if remote_pilot_factory is not None:
@@ -2283,6 +2319,7 @@ def main():
                    help="leave the receive clocks free-running as a control")
     p.add_argument("--atm-up-offset", type=int, choices=range(8), default=0,
                    help="offset the upstream ATM stream by this many bits (framing 0)")
+    p.add_argument("--aal5-vci", type=int, help="use VPI 0 and this user VCI for AAL5 packets in both directions")
     for direction in ("down", "up"):
         p.add_argument(f"--aal5-{direction}", action="append", metavar="FILE",
                        help="send one binary packet per file and verify delivery (repeatable)")
@@ -2291,7 +2328,9 @@ def main():
         p.error("--atm-up-offset requires --framing 0 and ATM transport")
     if a.superframes <= 0:
         p.error("--superframes must be positive")
-    packet_options = {}
+    if a.aal5_vci is not None and not 32 <= a.aal5_vci <= 65535:
+        p.error("--aal5-vci must be in 32..65535")
+    packet_options = {"aal5_vci": a.aal5_vci}
     for direction in ("down", "up"):
         key = f"aal5_{direction}"
         paths = getattr(a, key)

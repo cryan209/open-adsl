@@ -637,3 +637,227 @@ to ACK1. The M1122 accepted both and selected G.dmt Annex A. The ROM
 run prints both input and escaped output in hex. The opt-in tests
 compare the firmware output with the reference codec including every
 single-byte payload, escaped data and a 255-byte run of flags.
+
+### D50 ARM negotiation with the M1122 ROM
+
+Use the matching 10-OAM image and Unicorn to replace the central Python
+message transaction. Without `--oam` the probe retains the Python transaction.
+
+```sh
+python3 -m tools.nokia_d50.dsp_probe /path/to/dmt8a4co.stm --oam /path/to/dmt8a4oa.stm --rom /path/to/Gx1x2230.R04
+D50_OAM=/path/to/dmt8a4oa.stm python3 -m unittest tools.nokia_d50.test_oam_ghs
+```
+
+The ARM image loads at 0x100400 after the 32-byte header. The probe
+initialises line zero with 0x10de14, copies each FCS-checked segment
+into line + 0x3d4 and follows the call pair at 0x1077f4 and 0x107800.
+The parser at 0x10de78 feeds the state machine at 0x10e54c. Its sender
+at 0x10e914 constructs replies in line + 0x424. The probe intercepts
+the board command at 0x10915c and passes the exact payload to 14-POTS
+for framing and modulation. The two sides exchange PCM through the bench.
+
+| Line config +0x88 | CL bytes | M1122 receives CL | M1122 receives ACK1 | Remote cleardown |
+| --- | ---: | ---: | ---: | ---: |
+| 4 (default probe profile) | 28 | 1155 ms | 1630 ms | 1737 ms |
+| 0 (`--profile 0`) | 29 | 1170 ms | 1645 ms | 1752 ms |
+
+Both runs selected G.dmt Annex A, R-ACK2 and ATM. The ARM state byte at
+line + 0x38d moved from 0 to 3 on CLR, back to 0 on ACK1, then to 13 on
+MS. Supplying MS first in an isolated test yielded 37 01 instead of ACK1.
+The reporting adapter reads the G.dmt selection from line + 0x44d and
++ 0x450. It only supports the Annex A bench.
+
+This enters firmware routines directly. Uninitialised RAM, including
+vendor configuration, starts at zero. The profiles are test inputs, not
+known factory settings. Logging and DSP register I/O are stubbed. The
+bench supplies startup scheduling, M1122 demodulation, frame boundaries,
+board transport and cleardown timing. This test ends before DSL training.
+
+### Original upstream DBPSK demodulator
+
+The ROM command above now switches the central receiver to 14-POTS
+`0x156f0` when C-GALF1 begins. The upstream PCM after delay, gain and
+noise is sampled one point in four for a 64-point reference DFT. The
+probe supplies the complex bin for tone 17, with A4 set on the first
+call, B4 pointing to persistent receiver state, A6 holding the tone
+number and B6 pointing to the FFT array. A4 returns −1 or an aligned
+octet. The normal bench DBPSK receiver is bypassed from this point.
+The ROM run now uses the DSP frame parser described below.
+
+The timing loop at `0x15a60` clears a metric in parallel with reading
+it. All packet operands must see memory before that store. Immediate
+stores originally caused a one-bit slip after CLR on the noisy R04 run.
+
+With profile 4 the firmware ran 6609 receive periods. The ARM received
+CLR at 636 ms, ACK1 at 1289 ms and MS at 1497 ms. Two consecutive GALFs
+triggered cleardown at 1660 ms and the remote finished at 1737 ms.
+The raw RX trace includes idle flags and unframed decisions in the
+noise after the remote stops transmitting. Only validated segments
+reach the ARM. This run covers G.hs through cleardown.
+
+### Native receive parser and ARM handoff
+
+With both ROMs supplied, the probe enters C_DPSK at `0x15bc4` on each
+grid period from C-GALF1. It calls `0x156f0` itself, recognises flags,
+removes octet escapes and runs `0x1a708` over the payload and both FCS
+bytes. The comparison at `0x160d8` checks for residue `0xf0b8`.
+The bench still uses flag and GALF observations for startup and cleardown.
+
+The DSP's `0x1ca00` posts eight-byte events in a 16-slot ring at port
++0x35c. The probe drains the ring in Python and dispatches event 15
+using the firmware length. The ARM runs from `0x1077c0` to `0x107e68`.
+Its own word readers fetch the pointer at port +0x2a8 and copy the
+payload to line +0x3d4 through an emulated host port at `0x800000`.
+The adapter compares that copy with DSP memory. The Python frame
+decoder is bypassed on this path. The full board interrupt dispatcher
+and the reverse ARM command transport are still modelled.
+
+In the R04 exchange, event 15 delivered CLR (16 bytes), ACK1 (2) and
+MS (7), each with residue `0xf0b8`. In a separate PCM test changing
+ACK1's first FCS octet from 5f to 5e produced residue `0xe960`. The
+DSP substituted the error byte f0 and the ARM emitted 20 01. Another
+test sends an escaped frame immediately after the corrupt one and
+verifies that the parser recovers.
+
+```sh
+D50_STM=/path/to/dmt8a4co.stm D50_OAM=/path/to/dmt8a4oa.stm python3 -m unittest tools.nokia_d50.test_dsp_probe tools.nokia_d50.test_oam_ghs
+```
+
+### Hybrid G.dmt training from the same G.hs session
+
+```sh
+python3 -m tools.nokia_d50.dsp_probe /path/to/dmt8a4co.stm --oam /path/to/dmt8a4oa.stm --rom /path/to/Gx1x2230.R04 --training
+```
+
+The probe keeps the M1122 session after G.hs cleardown and enables
+native M1122 training dispatch. On the central side the bench clocks
+the D50 transmit routine at 0x1774c for C-REVERB1, 2, 3 and C-SEGUE1
+(512, 1536, 1024 and 10 periods). It uses the first table record for
+each stage, including its selector at +22. The 0x1bf04 helper writes
+a 256-halfword device buffer. Each stage produced one buffer, with
+zero returned on subsequent calls to retain the previous settings.
+The mode-2 control argument was +4813 for REVERB and −4813 for SEGUE.
+
+The device interpretation is experimental. Nonzero entries enable
+standard downstream PRD at equal level, with tone 64 supplied separately
+as a fixed pilot. This produces tones 24–255. Individual code values,
+the actual device IFFT and analogue filtering are unverified. The
+bench computes power cutback (nPCB 4 here). The D50 gain controller at
+0xbd78 sees 512 upstream windows decimated by four to 128 samples at
+8192 units per full scale at 6 dB. It requested 26 dB at window 19.
+That gain feeds its own simulated ADC only. The bench still handles
+timing, other receiver decisions, later training messages and data.
+This is not a boot of the complete D50 training state machine.
+
+| Extra option | R04 result with strict validation |
+| --- | --- |
+| none | Native acquisition passed. R-B&G pilot gain 483 failed against RMS 528. |
+| `--rms-pilot` | Sender corrected to 528 before R-CRC5. SHOWTIME at 7616/512 kbit/s, 256 AAL5 payload bytes verified each way and three superframes per direction without CRC errors. |
+| `--mute-reverb1` | M1122 failed to acquire C-REVERB1 during R-REVERB1. |
+
+### C-RATES1 and C-MSG1 transmission
+
+The same `--training` command now runs three more state records.
+The bench packs four rate options and the six C-MSG1 bytes. It sets
+the payload pointer at port +0x44 and the byte count at line +0x1c.
+The firmware generates the wire bits, including both CRCs.
+
+| State | Record | Routine | Output |
+| --- | --- | --- | --- |
+| CRATES1A | 0x80018428 | 0xfb00 | 32 alternating bits, four 55 bytes |
+| CRATES1B | 0x80018448 | 0x1a894 | 120 bytes plus C-CRC1 |
+| C_MSGS1 | 0x80018468 | 0x1a894 | 6 bytes plus C-CRC2 |
+
+The DSP calls 0x1a708 once per data byte and emits each bit least
+significant first. Each of the 1072 symbols uses its own buffer and
+signed mode-2 control word. The board model above supplies the PRD
+mapping, IFFT and cyclic prefix. The default R04 run produced CRC
+bytes `12 0c` and `47 d1` in transmission order. The M1122 accepted
+both messages. With `--rms-pilot`, the hybrid link reached SHOWTIME
+at 7616/512 kbit/s and verified a 256-byte AAL5 packet each way.
+Without that correction strict validation stopped at R-B&G as above.
+
+Adding either `--corrupt C-RATES1` or `--corrupt C-MSG1` flips the
+first payload symbol on the simulated line while leaving the DSP
+checksum untouched. Each separate run triggered the M1122 firmware
+CRC rejection before rate exchange.
+
+### C-MEDLEY
+
+With `--training` the bench calls the CMEDLEYA transmit entry
+(`0x80018488 + 16` points to `0xfb9c`) for all 16384 symbols.
+It assumes a short loop, a 223-tone span (line +12), a ceiling of 255
+(port +0x2a1) and an all-ones carrier bitmap (pointer at port +0x2c8).
+The first call programs mode 3, gain 4813 and 223 nonzero entries
+across tones 32–255 excluding pilot 64. Later calls return zero and
+the device retains that configuration. The bench supplies timing,
+continuous PRD, the fixed pilot, IFFT and prefix. It treats nonzero
+device words as equal-amplitude carriers and skips the hardware
+helper at 0x98ec. The DSP test also clears bitmap bit 80 and checks
+that tone 80 disappears from the PCM while 81 remains.
+
+R04 measured 512 symbols and selected option 1 in both rate exchanges.
+Strict validation rejected the uncorrected R-B&G pilot (483 versus
+528). With `--rms-pilot` both ends reached SHOWTIME at 7616/512 kbit/s,
+with three error-free superframes and 256 verified AAL5 bytes each way.
+
+### R-MEDLEY and initial upstream bit allocation
+
+The same `--training` run now sends the first 4096 aligned R-MEDLEY
+symbols to the CMEDLEYI receive handler (record 0x80018588, entry
+0x11360). The bench supplies the FFT and corrects the window phase.
+It scales coefficients by 2^19, rounds and saturates to signed 16 bits,
+then shifts left eight bits for the DSP input. This scaling and the
+choice of window start are bench assumptions.
+
+The handler calls 0x1c860 with the firmware PRU table at 0x80009298.
+The detector block at +0x100 holds complex sums of the received tones
+multiplied by the conjugate reference. At +0x200 it holds 64-bit sums
+of squared magnitudes. For n symbols the bench computes signal power
+as squared correlation magnitude divided by 4n² and noise power as
+energy divided by 2n less signal power, before undoing the FFT scale.
+
+The bench converts SNR and the coding gap plus margin to Q8 log2
+units and calls 0x11580 directly using the calling convention observed
+at 0x11da4. It supplies Annex A tones 7–31 and the R-MSG1 bit limit.
+The DSP's bit bytes at offset 1 of each four-byte row determine the
+C-MSG2 capacity and the starting C-B&G allocation. Rate selection,
+trimming to the exact payload plus trellis overhead, unity fine gains
+and message packing remain in the bench. The intermediate SNR and
+margin control states are not running.
+
+R04 produced 9 bits on each of tones 7–29 and zero elsewhere, or
+207 coded bits per symbol before trimming. The previous bench estimate
+was 184 with a shorter measurement window and different rounding.
+Both runs selected 7616/512 kbit/s. With `--rms-pilot` both ends reached
+SHOWTIME and verified 256 AAL5 bytes each way with no CRC errors in
+three superframes per direction. Without it the strict R-B&G pilot
+check still rejected 483 versus 528.
+
+### Firmware SNR, margin and C-B&G
+
+The full 4096-symbol run now supersedes the initial allocation experiment
+above. CMEDLEYJ (0x101d4) consumes the correlation and energy buffers
+in four groups of eight, using 0x1b6e8 for the fixed-point logarithms.
+The bench still derives total power for attenuation. Short diagnostic
+windows retain the floating-point SNR calculation.
+
+The bench selects the rate option, supplies the coding gap, target
+margin and payload size, and enters 0x126a8 at iteration zero after
+the option scan. The firmware calls 0x11580 and can adjust individual
+bits at 0x123c4. The next handler, 0xece8, calculates fine gains and
+writes the 31 little-endian C-B&G words. The bench transmits these
+62 bytes directly with C-CRC5. It assumes gain scale index zero and
+the ordinary R04 vendor path. The synthetic regression exercises
+individual bit adjustments as well as a known 30 dB input.
+
+The M1122's existing mapper plan must also reach the DSP through the
+bitmap at port +0x2cc. Without it the first run loaded tone 30 and
+the Nokia runtime mapper check failed. With tones 7–29 enabled,
+the margin handler completed in two calls and fine gains in five.
+Each of the 23 carriers took eight bits, with Q3.9 gains 505–518.
+The resulting 184 coded bits include 16 trellis overhead bits.
+With `--training --rms-pilot`, strict validation reached 7616/512
+kbit/s SHOWTIME, three superframes per direction without CRC errors
+and 256 verified AAL5 bytes each way. With `--training` alone the
+same C-B&G was produced but R-B&G still failed the pilot check.

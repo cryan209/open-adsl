@@ -30,6 +30,61 @@ class NokiaNativeHandshakeTests(unittest.TestCase):
         self.assertEqual(bench.state, "wait_cleardown")
         self.assertEqual(bench.selection, g.AnnexA.R_ACK2 | g.AnnexA.ATM)
 
+    def test_d50_observes_native_handshake_pcm(self):
+        from ghs_pcm import BLOCK, FLIP
+        from tools.nokia.ghs import pcm_transaction
+        from tools.nokia_d50.m1122 import Monitor
+
+        monitor = Monitor()
+        remote, central = pcm_transaction(
+            self.image, gain=-0.7, noise=0.002, reverse_gain=0.8, reverse_delay=511,
+            upstream_observer=monitor)
+        self.assertEqual(central.mode, "G.dmt Annex A")
+        self.assertEqual(monitor.blocks * BLOCK, remote.epoch_samples)
+        self.assertFalse(monitor.hits[8])
+        self.assertEqual([monitor.hits[k][0] for k in (9, 17, 25)], [10]*3)
+        first, second, third = monitor.reversals
+        self.assertEqual((second-first, third-second), (FLIP, FLIP))
+        self.assertLess(monitor.request, monitor.silence)
+        self.assertLess(monitor.silence, monitor.reacquired)
+        self.assertLess(monitor.reacquired * BLOCK, 217 * 1104)
+
+    def test_d50_drives_c_tones_without_stock_request(self):
+        from ghs_pcm import BLOCK, FS, Receiver, Signal
+        from tools.nokia.ghs import pcm_transaction
+        from tools.nokia_d50.m1122 import Monitor
+
+        receive = Receiver.receive
+
+        def suppress_request(rx, samples):
+            signal = receive(rx, samples)
+            return None if signal == Signal.R_REQUEST else signal
+
+        monitor = Monitor()
+        with patch.object(Receiver, "receive", suppress_request):
+            remote, central = pcm_transaction(
+                self.image, gain=-0.7, noise=0.002, reverse_gain=0.8, reverse_delay=511,
+                central_request_detector=monitor.detect_request)
+        start_ms = (monitor.request - 1) * BLOCK * 1000 // FS
+        self.assertEqual([t for t, tx, _ in central.startup.trace if tx == "C-TONES"], [start_ms])
+        self.assertLess(monitor.request, monitor.silence)
+        self.assertLess(monitor.silence, monitor.reacquired)
+        self.assertTrue(remote.done and central.done)
+        self.assertEqual(remote.negotiation.selection, g.AnnexA.R_ACK2 | g.AnnexA.ATM)
+        self.assertEqual(remote.negotiation.selection, central.negotiation.selection)
+
+    def test_no_c_tones_when_d50_input_is_silent(self):
+        from ghs_pcm import NegotiationTimeout
+        from tools.nokia.ghs import pcm_transaction
+        from tools.nokia_d50.m1122 import Monitor
+
+        # Leave the normal receiver connected. Only the D50 ADC is muted.
+        monitor = Monitor(scale=0)
+        with self.assertRaisesRegex(NegotiationTimeout, "central=wait_request"):
+            pcm_transaction(self.image, central_request_detector=monitor.detect_request)
+        self.assertIsNone(monitor.request)
+        self.assertFalse(any(monitor.hits.values()))
+
     def test_native_messages_over_noisy_pcm_through_cleardown(self):
         from ghs import FS
         from tools.nokia.ghs import Configuration, pcm_transaction

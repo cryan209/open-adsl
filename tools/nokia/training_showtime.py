@@ -154,7 +154,7 @@ class Supervisor:
         self.check(expected)
 
     @contextmanager
-    def services(self):
+    def services(self, *, medley=False):
         from unicorn import UC_HOOK_CODE
 
         n = self.n
@@ -182,6 +182,8 @@ class Supervisor:
 
         hooks = []
         try:
+            if medley:
+                services = tuple(pc for pc in services if pc not in (0xF9F8, 0x14EA4))
             for pc in (*starts, *jumps, *RUNTIME_PORTS, *services, 0x68AC):
                 hooks.append(n.cpu.hook_add(UC_HOOK_CODE, service, begin=pc, end=pc))
             with self.irq.installed(self.itf):
@@ -196,7 +198,7 @@ class Supervisor:
 
     def transmitted(self, label):
         """Raise the sequence IRQ subscribed by the ROM at 0x315e4."""
-        with self.services():
+        with self.services(medley=label == "R-RATES1 sent"):
             self.irq.signal(0x168, 0, label, persistent=True)
         self.tx_states.append(self.tx_state)
 

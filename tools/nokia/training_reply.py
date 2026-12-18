@@ -1,4 +1,4 @@
-"""Capture unmodified Nokia G.dmt training replies through the firmware transmit FIFO."""
+"""Capture Nokia G.dmt training replies through the firmware transmit FIFO."""
 from dataclasses import dataclass
 from math import sqrt
 from struct import pack
@@ -97,10 +97,38 @@ class ReplyCapture:
     pilot_gain: int
     rms_gain: int
     data_tones_match: bool
+    original_pilot_gain: int
+
+
+def _rms_gain(rows):
+    gains = [entry.gain for entry in rows if entry.bits]
+    if not gains:
+        raise RuntimeError("Nokia R-B&G contains no loaded tones")
+    return round(sqrt(sum(g*g for g in gains) / len(gains)))
 
 
 def capture_reply(probe, reference, pilot):
+    from unicorn import UC_HOOK_CODE
+
     n, itf = probe.n, probe.itf
+    original_gain = None
+
+    def correct_pilot(cpu, *_):
+        nonlocal original_gain
+        # At 0x2dd50 the builder has packed one octet per halfword.
+        # 0x2dd5e will call the guest CRC routine over these 510 octets.
+        base = reply + 0x14
+        raw = bytes(cpu.mem_read(base, 510 * 2))
+        if original_gain is not None or cpu.reg_read(n.arm.UC_ARM_REG_R7) != reply or any(raw[1::2]):
+            raise RuntimeError("unexpected Nokia R-B&G builder layout")
+        rows = decode("r", raw[::2])
+        entry = rows[pilot - 1]
+        if entry.bits or not entry.gain:
+            raise RuntimeError("expected a dedicated Nokia pilot")
+        original_gain = entry.gain
+        gain = _rms_gain(rows)
+        cpu.mem_write(base + 4 * (pilot - 1), pack("<HH", (gain & 15) << 4, gain >> 4))
+
     slots = tuple((itf + off, n._r32(itf + off)) for off in (0x68, 0x70))
     try:
         for address, _ in slots:
@@ -112,16 +140,24 @@ def capture_reply(probe, reference, pilot):
                 # Preserve the four C-RATES-RA framing rows decoded on the
                 # message channel when switching to the measured channel.
                 n.cpu.mem_write(probe.channel + 0x10, bytes(n.cpu.mem_read(slots[1][1] + 0x10, 32)))
-            words = _transmit(n, itf, reply, R_BIGI_BUILD, 512, dispatcher=probe.dispatcher)
+            hook = None
+            if probe.rms_pilot:
+                hook = n.cpu.hook_add(UC_HOOK_CODE, correct_pilot, begin=0x2DD50, end=0x2DD50)
+            try:
+                words = _transmit(n, itf, reply, R_BIGI_BUILD, 512, dispatcher=probe.dispatcher)
+            finally:
+                if hook is not None:
+                    n.cpu.hook_del(hook)
+            if probe.rms_pilot and original_gain is None:
+                raise RuntimeError("Nokia R-B&G builder missed the pilot correction")
         if words[::2] != words[1::2]:
             raise RuntimeError("R-B&G firmware banks differ")
         wire = bytes(NativeMedley._pair_swap(b) for b in words[::2])
         check_crc(bytes_to_bits(wire), "native R-CRC5")
         table = decode("r", wire[:-2])
-        gains = [e.gain for e in table if e.bits]
-        return ReplyCapture(wire, table, table[pilot-1].gain,
-                            round(sqrt(sum(g*g for g in gains) / len(gains))),
-                            all(a == b for k, (a, b) in enumerate(zip(table, reference), 1) if k != pilot))
+        return ReplyCapture(wire, table, table[pilot-1].gain, _rms_gain(table),
+                            all(a == b for k, (a, b) in enumerate(zip(table, reference), 1) if k != pilot),
+                            original_gain if original_gain is not None else table[pilot-1].gain)
     finally:
         for address, original in slots:
             n._w32(address, original)
