@@ -345,8 +345,16 @@ The bits likely drive output pins that signal the host or the device. Nothing in
 | Builder | Count | DST | SRC | PRICTL | Purpose |
 | --- | --- | --- | --- | --- | --- |
 | `0x8760`–`0x8828` | 32 words (64 samples) | ring + 2 × write index | window + `0x1200` | `0x03000051` (both increment) | **receive samples** |
-| `0x9d8c`–`0x9dc8` | 32 words | window + `0x1700` | `0x80000720` | `0x03000041` (source fixed) | fill 32 device words from one RAM word, probably transmit idle |
+| `0x199a4` → `0x8dc4` | 128 words | window + `0x1400` | buffer returned by the state's transmit handler | `0x03000051` | **transmit samples** |
+| `0x9d8c`–`0x9dc8` | 32 words | window + `0x1700` | `0x80000720` | `0x03000041` (source fixed) | 32 copies of one RAM word (loaded as `0xffffffff`); purpose unknown |
 | `0x7a20`–`0x7a9c` | 10 words | window + `0x328` | per-line RAM | `0x03000051` | device register block |
+
+**Transmit.** For each line it serves, the tick calls `0x13ea0`.
+- **Handler call.** `0x13ea0` looks up the line's state entry and calls the entry's per-symbol handler (word 4, `+0x10`). It passes the line state and a buffer pointer, `*(port + 0x2c)`, in `b8`.
+- **Return value.** The handler returns a pointer to the symbol it built, or 0 if there is nothing to send. A nonzero return becomes the source of a 128-word record into the device window at `+0x1400` (`0x8dc4` appends the record).
+- **Main handler (`0x1774c`, 50 states, REVERB through SHOWTIME).** It writes 16-bit samples into the buffer (`sth b4, *+b5[b6]` at `0x17a98`). Then it calls `0x9ba8` with mode 2 and returns the buffer (`0x17acc`–`0x17b08`).
+- **Quiet handler (`0x17720`, 16 states).** It calls `0x9ba8` with mode 0 and returns 0, so no transmit record is queued.
+- **`0x9ba8`** queues the per-line device-register writes (registers `0xc0`–`0xc3`, values such as `0x48000000` and `0x3ca5c3f0`) and the 32-word `+0x1700` fill. Mode 3 skips part of it.
 
 **The receive ring.** The per-line control table at `0x8000869c` has entries 0x54 bytes apart. Word 17 points at a 0x400-byte ring (`0x8000768c`, `0x80016c98`, `0x80007a90`, … for lines 0–7). Its write index sits right after the ring (at `+0x400`; `0x80007a8c` for line 0). The receive record builder advances that index by 64 samples, modulo 512 (`b11` = 0x200).
 
@@ -356,7 +364,18 @@ The bits likely drive output pins that signal the host or the device. Nothing in
   - **Source.** It reads 128 samples (or 64) from the ring. It starts at a read index 0x80 behind port halfword `+0x11e`, wrapping at 512.
   - **Scaling.** It shifts each sample left by 9 bits.
   - **Destination.** It writes them to `*(port + 0x28)`, the FFT input (`0x800012dc` or `0x80010828`).
-- **The other path.** `0x600` subtracts one 16-bit array from another.
+- **Receive mode.** The low nibble of the state entry's word 7 (`+0x1c`, sign-extended) selects what `0x143f8` does with the samples:
+
+| Mode | States | Receive processing |
+| --- | --- | --- |
+| 0 | 13: the quiet states (`C_QUIET*`, `QIET*HS`, `CREVERB1`) | copy and FFT |
+| 1 | 5: `C_TONES`, `C_DPSK`, `C_GHSEND`, `FR_ABORT`, `PARAMMEA` | copy and FFT |
+| 2 | 50: `REVERB3D` onward, through `SHOWTIME` | copy and FFT |
+| 3 | 29: `C_ACTX`, `REVEILLE`, `C_ECT*`, `REVERB2*`, `REVB_RAE`–`RAK`, `REVERB5D`–`5G` and others | none: `0x141c0` is not called |
+| 4 | `REVERB3B` only | `0x600` first subtracts 64 or 128 stored 16-bit values (from `*(port + 0xd0)`) from the ring samples in place, then copy and FFT |
+| 5 | none in this table | `0x1c7c0` instead of `0x141c0` |
+
+  Modes 0–2 take the same path through `0x141c0`, so they must differ somewhere after it, which hasn't been found. What mode 4 subtracts, and who fills `*(port + 0xd0)` with it, is not traced. One possibility is an averaged echo or reference symbol, removed during this one training state.
 
 ### The receive FFT
 
@@ -487,3 +506,18 @@ Omitting `--rms-pilot` leaves the firmware reply unchanged. G.hs still
 completes but training stops after R-B&G (pilot gain 483, RMS data gain 528).
 The central endpoint after activation is the Python bench. This experiment
 does not run the full D50 DSP or establish interoperability over copper.
+
+### Running the 14-POTS activation firmware
+
+With Capstone 5 and the Nokia bench dependencies installed, supply local images.
+
+```sh
+python3 -m tools.nokia_d50.dsp_probe /path/to/dmt8a4co.stm --rom /path/to/Gx1x2230.R04
+D50_STM=/path/to/dmt8a4co.stm python3 -m unittest tools.nokia_d50.test_dsp_probe
+```
+
+For replay, replace the ROM option with `--pcm upstream.f32` (mono float32 little-endian, 1.104 MHz, whole 256-sample blocks). Events record the one-based block and either firmware log bytes or the old state, new state and A4 return value.
+
+The probe interprets C62x packets for setup and accumulation at 0xc8a8, activation at 0xcb8c and confirmation at 0xc360. It enters those routines directly with zeroed working memory, centre 17 and a synthetic tick per block. The bench supplies the upstream startup waveform and a 64-point DFT with assumed scaling. Word fill and logging are hooked and gain writes have no analogue effect. The runner depends on this specific image and Capstone text format. It does not boot the board or execute the D50 transmitter.
+
+On the simulated line (gain −0.7, noise 0.002, reverse gain 0.8, reverse delay 511 samples), phase events occurred at blocks 72, 141, 210 and 279. The last returned 2 and advanced state 5 to 6, triggering bench C-TONES. The detector continued through WAIT-RT1 and R-TONE1 at blocks 745 and 813. The bench handled subsequent G.hs states and negotiated G.dmt Annex A with the M1122 message firmware.
