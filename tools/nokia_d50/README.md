@@ -392,7 +392,7 @@ The bits likely drive output pins that signal the host or the device. Nothing in
 
 `C_ECT` is a vendor-defined echo-canceller training signal in T1.413 (from memory, not checked against the standard). If the exchange repeats the same symbol in `C_ECTB` and `REVERB3B`, the subtraction removes the time-domain echo before the FFT. That relies on the transmit pattern being identical, which hasn't been confirmed. Two other things are unconfirmed:
 
-- **Nothing in between overwrites it.** This now looks likely; see [What `0x74dc` does with the block](#what-0x74dc-does-with-the-block) below.
+- **Nothing in between overwrites it.** Traced: nothing does, apart from another line sharing the block; see [What `0x74dc` does with the block](#what-0x74dc-does-with-the-block) below.
 - **Lines don't collide.** Four lines share one detector block, so two lines training at once would overwrite each other's reference.
 
 #### What `0x74dc` does with the block
@@ -415,9 +415,20 @@ The bits likely drive output pins that signal the host or the device. Nothing in
 
 So in these states the block is workspace for frequency responses of 48- or 96-sample time-domain responses. That fits TEQ or channel estimation, but this is a reading of the data flow, not confirmed.
 
-**Not checked:**
-- `0x63c8`, `0x71b8` and `0x1b830`, which take line-state words that may point into the block at `+0x100` or above;
-- the 0x60-word zero-fill at `0x7988` of `*(port + 0x98)`, whose target is unknown.
+**The remaining callees.** None of them writes below block + `0x100` either.
+
+- **Where the pointers come from.** `0x5430`, `0x52ac` and `0x57f4` leave their FFT results in line-state words 3, 4 and 6 (`port + 0x10c`, `+0x110`, `+0x118`). Those hold block + `0x100`, `0x300` or `0x500`. `0x71b8` and `0x63c8` get only these words, the FFT buffer and block + `0x700`.
+- **Port data.** The port structures are filled in from the image's own data (8 ports, stride `0xec8`, from `0x80001adc` and `0x80011028`). That data shows `*(port + 0x84)` and `*(port + 0x98)` are per-line buffers inside each port: `port + 0xd94` and `port + 0x8d4`. The shared block appears only at `port + 0xb0` and `+0xd0`.
+
+| Routine | Writes |
+| --- | --- |
+| `0x71b8` | Zeroes 0x80 words from `*(port + 0x110)` (block + `0x500`). Then an in-place loop there, FFTs between words 4 and 6, and in-place scaling with `0x304`. Also writes the pointer words at `port + 0x110`, `+0x118` and `+0x11c`. |
+| `0x63c8` | Rewrites the first two words of `*(port + 0x10c)`, then writes in place over tones b7…b8 of that FFT result; the tone range comes from the 24-byte table at `0x8000ad94`, indexed by the sub-state-0 flag. It also writes halfwords into `*(port + 0x84)` (per line) and the line-state words at `port + 0x10c`, `+0x114` and `+0x120`. |
+| `0x1b830` | Called only from `0x57f4`, on pairs of complex values in the FFT buffer. It copies them to its own stack and, through the divide helper `0x1b748`, writes a two-word result to the caller's stack slot. It never sees a block pointer. |
+| `0x304`, `0x5c4`, `0x55b0` (shared helpers) | `0x304` shifts 0x80 words in place. `0x5c4` zeroes words at a masked index inside the buffer it is given, which clears tones in an FFT result. `0x55b0` finds a peak (`0x388`, `0x46c`) and returns it through a stack slot. |
+| `0x7988` zero-fill | 0x60 words of `*(port + 0x98)`, the per-line buffer at `port + 0x8d4`, not the shared block |
+
+So by static reading, the `C_ECTB` average reaches `REVERB3B` intact, as long as no other line on the same block runs these states in the meantime. This was traced by reading the code by hand, with no emulation, so it is subject to the usual risk of misreading the C62x pipeline.
 
 **The other averaging functions.** The same per-symbol hook averages the received block in other states, using `0x1c640`, the 32-bit-input version (output `>> 8`):
 
@@ -569,6 +580,60 @@ D50_STM=/path/to/dmt8a4co.stm python3 -m unittest tools.nokia_d50.test_dsp_probe
 
 For replay, replace the ROM option with `--pcm upstream.f32` (mono float32 little-endian, 1.104 MHz, whole 256-sample blocks). Events record the one-based block and either firmware log bytes or the old state, new state and A4 return value.
 
-The probe interprets C62x packets for setup and accumulation at 0xc8a8, activation at 0xcb8c and confirmation at 0xc360. It enters those routines directly with zeroed working memory, centre 17 and a synthetic tick per block. The bench supplies the upstream startup waveform and a 64-point DFT with assumed scaling. Word fill and logging are hooked and gain writes have no analogue effect. The runner depends on this specific image and Capstone text format. It does not boot the board or execute the D50 transmitter.
+The probe interprets C62x packets for setup and accumulation at 0xc8a8, activation at 0xcb8c and confirmation at 0xc360. It enters those routines directly with zeroed working memory, centre 17 and a synthetic tick per block. The bench supplies the upstream startup waveform and a 64-point DFT with assumed scaling. Word fill and logging are hooked and gain writes have no analogue effect. The runner depends on this specific image and Capstone text format. It does not boot the board.
 
 On the simulated line (gain −0.7, noise 0.002, reverse gain 0.8, reverse delay 511 samples), phase events occurred at blocks 72, 141, 210 and 279. The last returned 2 and advanced state 5 to 6, triggering bench C-TONES. The detector continued through WAIT-RT1 and R-TONE1 at blocks 745 and 813. The bench handled subsequent G.hs states and negotiated G.dmt Annex A with the M1122 message firmware.
+
+The ROM run also executes the transmit handler from C_TONES record
+`0x80017da8` at offset +16. Each block runs `0x151e0` and its fill loop
+(`0x294`, `0x200`). The 512-byte buffer contains 253 words of `0xc0c0`
+and `0xc000` at indices 40, 56 and 64. The probe skips board setup
+at `0x7aa0` and captures the arguments to `0x9ba8` (1, 0x1a96).
+It interprets the changed words as enabled carriers and the signed
+second argument as a common phase polarity, using bench amplitude
+and cosine phase. The actual hardware conversion to PCM is unverified.
+
+The R04 bench received 607 blocks of C-TONES. It stopped requesting
+at 122 ms and sent R-TONE1 at 186 ms. Adding `--mute-tones` leaves the
+handler running but silences its output. The D50 logged RTREQRST and
+the transaction timed out. Startup detection on the remote side is
+the PCM model. The M1122 ROM participates in message negotiation.
+
+### Firmware G.hs DBPSK transmission
+
+The ROM run continues from C-TONES into the 14-POTS modulator at
+`0x15588`. Its serialiser at `0x15490` initialises the idle GALF
+(`0x81`), holds the initial phase for eight grid periods, then takes
+each octet low bit first. A set bit negates the signed phase word at
+`0x1565c` once per eight periods. The same carrier writer at `0x151e0`
+runs every period. The probe converts its output to PCM as above.
+
+The bench schedules the switch from GALF to FLAG and transfers framed
+octets through the DSP byte queue at octet boundaries. The firmware controls
+bit timing and phase for the full downstream exchange. The M1122 side
+uses the bench receiver for startup and its ROM for message handling.
+
+On R04, C-GALF1 began at 205 ms, R-FLAG1 at 235 ms and C-FLAG1 at
+261 ms. The remote queued CLR at 294 ms, received CL at 962 ms and
+ACK1 at 1437 ms, and completed cleardown at 1544 ms with G.dmt Annex A
+selected. The modulator ran for 5768 periods (8 initial periods and
+90 octets of 64 periods each). The firmware tests compare the phase
+against known bit patterns and check recognition with phase held fixed.
+
+### Firmware G.hs frame builder
+
+The ROM run passes each central message payload to `0x15290` with its
+length in A4, writable input in B4, output workspace in A6 and queue
+state in B6. The routine initialises a 16-bit accumulator to 0xffff,
+calls `0x1a708` for every byte, complements the result and appends it
+low byte first. It escapes 0x7d and 0x7e in both payload and checksum.
+The queue starts at A6 + 80 with length at B6 + 12 and cursor at B6 + 14.
+The probe uses a separate staging queue so framing cannot overwrite
+the octet currently being serialised. The bench adds three opening and
+two closing flags and still chooses the message contents and timing.
+
+On the R04 PCM run the DSP appended bytes `87 6b` to CL and `5f 8b`
+to ACK1. The M1122 accepted both and selected G.dmt Annex A. The ROM
+run prints both input and escaped output in hex. The opt-in tests
+compare the firmware output with the reference codec including every
+single-byte payload, escaped data and a 255-byte run of flags.
