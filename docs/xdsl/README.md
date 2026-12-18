@@ -33,13 +33,22 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | How far can ADSL reach? How do branches affect the line? | [Loop lengths, handshake and packet tests](loop-reach.md) |
 | Can one pair carry 2 Mbit/s each way? | [SHDSL, TC-PAM and regenerators](shdsl.md) |
 | Why can SHDSL pick the wrong amplitude but recover the right bits? | [Run the 16- and 32-TCPAM lab](shdsl-lab.md) |
+| How did HDSL split one 2 Mbit/s core over three pairs? | [HDSL 2B1Q frames, delayed CRC and pair labels](hdsl-lab.md) |
+| How fast could G.lite retrain without a full startup? | [G.lite fast retrain: FR1, FR2 and stored profiles](glite-lab.md) |
 | Are 8, 12 and 24 Mbit/s absolute limits? | [Speed limits: tones, framing and net rates](speed-limits.md) |
 | Will ADSL2+ double my speed? What does Annex M change? | [ADSL, ADSL2 and ADSL2+](adsl.md) |
 | Can ADSL send both ways on one frequency like V.34? | [Echo cancellation and the shared-tone experiment](echo-cancellation.md) |
 | Can an adaptive filter track changing echoes? How many ADC bits help? | [Echo lab: tracking, conversion and neighbouring ports](echo-lab.md) |
 | When does sharing frequencies help a long copper line? | [Reach Extended ADSL2: four Annex L modes and a 6 km experiment](reach-extended.md) |
 | What do 17a, 35b and 998 mean? | [VDSL and VDSL2](vdsl.md) |
+| Why did NZ uploads sometimes improve when 998 took away upload spectrum? | [Compare 997 and 998 on the same copper](chorus-nz-speeds.md) |
+| Why could a PPPoA modem work on Ethernet-based ADSL? What did HIGH, LOW and OFF do? | [NZ JetStream and UBA: 0/100, 0/110, ACKs and qualification](nz-uba.md) |
+| What if the predicted fastest mode can't train? | [Sampled ADSL2 and Annex L calls, one-bit tones and retry at 6.1 km](nz-mode-trials.md) |
+| How could a Telecom DSLAM select G.dmt, ADSL2, Annex L or ADSL2+? | [Automode scoring, sampled G.hs and handoff to packets](nz-automode.md) |
+| Can the NZ test profile actually carry 24 Mbit/s? Does INP 2 always cover two whole symbols? | [Sampled ADSL2+ training, capability fields and burst alignment](nz-training.md) |
+| What did Telecom NZ's 12 dB “Unlimited” ADSL test profile allow? | [PTC 273, Annex L Mode 2 and a two-symbol corruption test](telecom-nz-adsl-profile.md) |
 | Did Chorus NZ use different VDSL frequencies? What were DLM-1 to DLM-8? | [New Zealand: DLM, 8b/17a and the 997 to 998ADE migration](chorus-nz.md) |
+| What did Chorus mean by “other lines protected”? | [NZ vectoring trials, G.INP diagnostics and mixed-binder experiment](chorus-nz-vectoring.md) |
 | How does a cabinet learn the interference between pairs? | [Vectoring, error feedback and friendly modems](vectoring.md) |
 | Why would a short line transmit less power? | [Upstream and downstream power back-off](power-backoff.md) |
 | Is G.fast just a wider VDSL2 profile? | [G.fast versus VDSL2](gfast.md) |
@@ -49,8 +58,8 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Why does a 1 ppm clock error break ADSL? What is the pilot tone for? | [Timing recovery, pilots and loop timing](clock-recovery.md) |
 | Do I need a filter on every phone? What does a splitter do? | [Splitters and microfilters](splitters.md) |
 | What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
-| Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
 | Which company is vendor ID 0x22 or ANDV? Why does the exchange care? | [T1.413 vendor numbers and G.hs provider codes](vendor-ids.md) |
+| Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |
 | Can one download use two copper pairs? | [Ethernet bonding, delay budgets and group membership](bonding.md) |
 | Is the line noisy, capped or losing sync? | [Reading line statistics](line-stats.md) |
 | Can nine severely errored seconds disappear without a reboot? | [Unavailable seconds and retroactive counters](unavailable-seconds.md) |

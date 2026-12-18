@@ -56,8 +56,9 @@ document.
 
 | Edition | Subject | Official file |
 | --- | --- | --- |
+| [G.991.1 (1998)](https://www.itu.int/rec/T-REC-G.991.1-199810-I/en) | [HDSL 2B1Q lab](../docs/xdsl/hdsl-lab.md): §§5.3–5.4, 6.2, Tables 2–6 and 18–19 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.991.1-199810-I%21%21PDF-E&lang=e&type=items) |
 | [G.991.2 (2003)](https://www.itu.int/rec/T-REC-G.991.2-200312-I/en) | [SHDSL symbol bench](../docs/xdsl/shdsl-lab.md): §§6.1–2, 7.1–2 and Annex F (activation frame, synchronous PMS-TC, TC-PAM and precoder) | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.991.2-200312-I%21%21PDF-E&lang=e&type=items) |
-| [G.992.2 (1999)](https://www.itu.int/rec/T-REC-G.992.2/en) | Splitterless ADSL (G.lite) | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.2-199907-I%21%21PDF-E&lang=e&type=items) |
+| [G.992.2 (1999)](https://www.itu.int/rec/T-REC-G.992.2/en) | [G.lite fast retrain](../docs/xdsl/glite-lab.md): §§7, 11–12, Tables 5, 8, 25 and 42–44 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.2-199907-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.3 (2009)](https://www.itu.int/rec/T-REC-G.992.3/en) | ADSL2 | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.3-200904-I%21%21ZPF-E&lang=e&type=items) |
 | [G.992.4 (2002)](https://www.itu.int/rec/T-REC-G.992.4/en) | Splitterless ADSL2 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.4-200207-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.5 (2009)](https://www.itu.int/rec/T-REC-G.992.5/en) | ADSL2+ | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.5-200901-I%21%21ZPF-E&lang=e&type=items) |
