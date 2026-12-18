@@ -62,6 +62,7 @@ The survey reads each archive in memory, pulls `co_flash_data` out of the DMT4 h
 - **DMT4:** ADI, from the `ADI 2183` messages and the flash format above.
 - **DMT4F and DMT4FI:** Alcatel, from SACHEM-specific functions and C++ G.hs capability classes.
 - **DMT8G, DMT8C, DMT8XA/XB/XC:** Globespan. Each prints a "Globespan Firmware Version" status block and uses `GTI_` configuration items, including Annex C pilot and TTR (TCM-ISDN timing) settings in DMT8C and DMT8XA/XB/XC.
+- **CAP4:** Diamond Lane RADSL card with an AT&T "Starlet" CAP transceiver; see [CAP4 RADSL line card](#cap4-radsl-line-card).
 - **DMT8A4:** Texas Instruments. Its status header reads `DMT8TI`, it reads a register "from AC5", and it loads three images from flash: `dmt8a4co.stm` (`14-POTS`, the modem), `dmt8a4oa.stm` (`10-OAM`) and `dmt8a4od.stm` (`12-DIAG`). The host also has an ISDN modem load ID, but no ISDN image ships. The same host object names the part: `TNETD5800 Load Process Failed` and `TNETD5800 Management Interface Test Done with ERROR`. AC5 is the name the diagnostics use for it.
 
 ### DMT8A4 `.stm` header
@@ -83,6 +84,79 @@ Each payload starts with the version string `3 50 0` and a build time on 26 Dece
 | `dmt8a4co.stm` | `aa77bd4b9f21b435707afc254194bfdd80a88f08a1ddf87ca575d741ad72fe3d` |
 | `dmt8a4oa.stm` | `99fb5cab43ff0e83050128ab497f841537e7d55b0d7a23d8f1968882c96aa43d` |
 | `dmt8a4od.stm` | `a6a16b44c7394087e5715dab6aa73416562673a7a123704cf38b104674c67651` |
+
+## CAP4 RADSL line card
+
+```sh
+python3 -m tools.nokia_d50.cap4 specs/pdfs/dsl-co/local/nokia-d50/d50-fw-r5.1*.tar.bz2
+python3 -m unittest tools.nokia_d50.test_cap4
+```
+
+R5.1 ships `bin/cap4.o` and R5.1.2 ships `Cap4.o`. These are unstripped big-endian PowerPC relocatables, 716,066 bytes each, with different hashes. R5.1.2 also includes the load scripts and a 332-byte `attrCAP4.bin` card attribute record. The record carries a Diamond Lane Communications copyright (1997–1999), part number `90-0005-800 R3.0` and card type `CAP4`. The developer script calls the board a "Hitchhiker" card running vxWorks (`vxCLC800`), so this is a Diamond Lane design that Nokia carried into the D50. The host strings call the transceiver a **Starlet**: `ATT_STARLET_VERSION`, `InitSTARLETs` and AT&T-prefixed commands. A second part is set up by `InitSLADE`. Neither chip is identified further here.
+
+The RADSL logic is legible from its messages. It tries four symbol rates, with these codes:
+
+| kbaud | Code |
+| ---: | --- |
+| 136 | `0x06`; `ATT_NONE_RS` (`0x20`) is "136Kbaud Only" |
+| 340 | `0x00` |
+| 680 | `0x01` |
+| 952 | `0x03` |
+
+Each rate has its own training and frame-up timeout counters. The fallback messages include "Try Next Baud Rate" and "GoBackToPreviousBaudRateSinceItWasBetter". One more skips 136 kbaud when the CPE cannot do it downstream. If the upstream constellation settles too high, the card switches to fixed-rate operation.
+
+### Six download sets
+
+`InitPointers(port, n)` (`0x3241c`) uses a six-way jump table to store the twenty blocks of set `_a` to `_f` at port offsets 48–124. The tool groups them in that order:
+
+| Set | Bytes | IPU | AVM | BE | TR | COEF | Load rows |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| a | 75,212 | 27,664 | 6,210 | 8,454 | 346 | 4,522 | 268 |
+| b | 36,340 | 13,662 | 3,354 | 6,342 | 114 | 3,374 | 85 |
+| c | 38,766 | 13,680 | 3,078 | 6,366 | 114 | 5,726 | 96 |
+| d, e | 168 | 2 | 6 | 6 | 2 | 4 | placeholders |
+| f | 40,027 | 14,620 | 3,036 | 3,522 | 154 | 5,310 | 93 |
+
+All six sets are byte-identical in R5.1 and R5.1.2, even though the host code around them changed.
+
+### Commands and memory loads
+
+`StartXcvrCmd` (`0x34228`) steps through `CmdTable` one 12-byte row at a time. A row holds an opcode byte, three bytes that `StartXcvrCmd` does not read, a 32-bit index and a 32-bit argument. The host stops after row 1279. A jump table at `0x342b4` sends opcodes 0–18 to these handlers:
+
+| Opcode | Handler | Opcode | Handler |
+| ---: | --- | ---: | --- |
+| 0 | `0x343d0`, not traced | 11 | `ParseHOSTL` |
+| 1–3, 18 | `ParseREGR` | 12 | `ParseIMML` |
+| 4 | `ParseREGL` | 13 | `ParseIMMR` |
+| 5 | `ParseMEMR` | 14 | `ParseREGInd` |
+| 6 | `ParseMEMLoad` | 15 | `ParseINDL` |
+| 7, 8 | none (exit) | 16 | `ParseIF` |
+| 9 | `ParseDELAY` | 17 | `ParseCONTEX` |
+| 10 | `ParseFILL` | | |
+
+`ParseMEMLoad` (`0x3455c`) uses the index to select a 12-byte `MEML_tbl` row: chip, memory ID, flag, page, then the byte offsets of the first and last word to send. It writes the page to Starlet register 4 and the memory ID to register 5. `SendCodeROM` (`0x34c18`) then calls `WriteStarBlock` with `last − first + word size` bytes. A chip byte of 5, 6 or 7 means the port's own select, stored at +140, +142 or +144. A jump table at `0x34670` gives the source block for each memory ID, and `GetWordSize` (`0x34900`) gives its word size:
+
+| Memory IDs | Source | Bytes per word |
+| --- | --- | ---: |
+| 6–15 | `IPU_code` | 2 |
+| 124 | `AVM_code` | 6 |
+| 125 | `BE_code` | 6 |
+| 31 | `TR_code` | 2 |
+| 5, 24–27, 80–85, 87 | `COEF_code` | 2 |
+| 16–21, 23 | `COEF_code` | 3 |
+| 30 | `SendSpecialROM`, from `COEF_code` | 3 |
+
+Two checks confirm this decoding:
+- In sets a, b, c and f, every load row lies inside its source block, and the furthest rows end exactly at each block's last byte.
+- Opcode 6 appears in `CmdTable` exactly as many times as `MEML_tbl` has rows: 268, 85, 96 and 93.
+
+The IPU and TR code is therefore made of 16-bit words, and the AVM and BE code of 48-bit words. Which processor runs them has not been identified.
+
+### How the chip picks the next set
+
+`GetNextState` (`0x359d8`) writes 121 to register 4 and 133 to register 5, then reads a state word back from the Starlet. If the command's argument is `0xfff4` or `0xfff3`, the host looks the state up in an 8-byte-per-entry table whose pointer is at port+44. It loads the set number from byte 4 of that entry with `InitPointers`. `ParseCONTEX` makes the same lookup using the command's own index. Sets b, c and f contain `CONTEX` commands; set a has none. So the transceiver's own state reports decide when the host swaps microcode. Two things are still open:
+- where the +44 table is built;
+- which of sets a, b, c and f goes with which symbol rate or mode.
 
 ## DMT8A4 modem and diagnostics: C6000 disassembly
 

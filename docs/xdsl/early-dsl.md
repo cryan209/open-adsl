@@ -14,6 +14,7 @@ Period documents help separate the labels:
 
 - [RFC 2662](https://www.rfc-editor.org/rfc/rfc2662.html) (1999) lists `dmt(2)`, `cap(3)` and `qam(4)` in `AdslLineCodingType`. It separately defines **RADSL** as rate-adaptive ADSL and cites distinct ADSL Forum DMT and CAP management drafts. These are management categories, not a requirement that one modem implement all three codes.
 - [RFC 3440](https://www.rfc-editor.org/rfc/rfc3440.html) lists ANSI T1.413 Issue 2 separately from G.992.1 modes, even though both use DMT. The [Nokia M-series documentation](../NOKIA-M-SERIES.md) is a real example of a product listing both. Don't infer the selected standard from a DMT tone plot alone.
+- The Nokia D50 exchange shipped a CAP RADSL line card next to its DMT cards. Its [host driver](../../tools/nokia_d50/README.md#cap4-radsl-line-card) steps between 136, 340, 680 and 952 kbaud. It moves on when the required margin is not met and goes back to an earlier rate that did better, and loads transceiver microcode in sets chosen by the chip's own state reports.
 
 ## HDSL: compare two line codes on the same service
 
