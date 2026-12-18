@@ -85,6 +85,17 @@ class Cap4Tests(unittest.TestCase):
         self.assertEqual(cap4.transfers(symbols), [("a", 1, "branch", 0, "a"), ("a", 1, "branch", 1, "b"),
                                                    ("b", 0, "CONTEX", 0, "a")])
 
+    def test_record_stores_follow_the_record_pointer(self):
+        code = pack(">7I",
+                    0x39400001,   # li r10, 1
+                    0x81230000 | 316,  # lwz r9, 316(r3)
+                    0x99490000,   # stb r10, 0(r9)
+                    0x390000F0,   # li r8, 240
+                    0x99090005,   # stb r8, 5(r9)
+                    0x81230040,   # lwz r9, 64(r3): another pointer
+                    0x99490002)   # stb r10, 2(r9): not the record
+        self.assertEqual(cap4.record_stores(code), {0: 1, 5: 240})
+
 
 @unittest.skipUnless((ARCHIVES / "d50-fw-r5.1.tar.bz2").exists(),
                      "needs local specs/pdfs/dsl-co/local/nokia-d50 archives")
@@ -102,6 +113,13 @@ class Cap4ArchiveTests(unittest.TestCase):
                               for t in (sets[s]["CmdTable"] for s in "abcf")], [268, 85, 96, 93])
             self.assertTrue(cap4.placeholder(sets["d"]) and cap4.placeholder(sets["e"]))
         self.assertEqual(found["r5.1"], found["r5.1.2"])
+
+    def test_startup_flag_is_the_port_role(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        defaults = cap4.roles(symbols)
+        self.assertEqual((defaults["CO"][0], defaults["CPE"][0]), (0, 1))
+        # Default BaudRateToUse: CO 340 kbaud, CPE 952 kbaud.
+        self.assertEqual((cap4.BAUD[defaults["CO"][4]], cap4.BAUD[defaults["CPE"][4]]), (340, 952))
 
     def test_symbol_rate_sets_and_chip_state_branches(self):
         (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.tar.bz2")

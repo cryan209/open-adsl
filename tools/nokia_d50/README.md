@@ -159,10 +159,10 @@ Opcode 0 is control. An argument up to `0xefff` is the row to jump to; scripts u
 `InitXCVR` (`0x320b4`) stores two static 8-byte-per-entry tables, each entry a start row and a set number. `CmdPnt_tbl`, at port+40, has 47 command entries. `YAT_tbl`, at port+44, has 14 state entries.
 
 `ParamXCVR` (`0x32ab8`) turns an AT&T request into a `CmdPnt_tbl` number. The jump table at `0x32b7c` is indexed by the request code from the host's own list: 0 startup, 2 abort, 3 disconnect, 5 spectrum, 6 and 7 loopbacks, 8 download, 19 and 20 BERT. Two arguments matter here:
-- the first byte of the parameter record, which has no debug label;
+- the first byte of the parameter record, which has no debug label but holds the port's role: 0 for CO (exchange side), 1 for CPE (see [The port's role](#the-ports-role));
 - byte 4, which the debug listing calls `4 - BaudRateToUse`.
 
-A spectrum request with the first byte clear goes through the table at `0x32d88`. That ties each symbol rate to a set:
+A spectrum request from a CO port goes through the table at `0x32d88`. That ties each symbol rate to a set:
 
 | Symbol rate | Code | `CmdPnt` | Starts at |
 | ---: | --- | ---: | --- |
@@ -171,7 +171,7 @@ A spectrum request with the first byte clear goes through the table at `0x32d88`
 | 952 kbaud | `0x03` | 12 | set c, row 158 |
 | 136 kbaud | `0x06` | 13 | set f, row 271 |
 
-With the first byte set, every rate goes to `CmdPnt` 3 or 17, both in set a. Sets b, c and f are therefore the 680, 952 and 136 kbaud microcode. Set a holds the 340 kbaud code together with the shared control script, which fits its larger size. The other `CmdPnt` entries all start in set a. Startup is request 0: `CmdPnt` 0 starts at a:188 and `CmdPnt` 1 at a:562, depending on the unlabelled first byte.
+On a CPE port, every rate goes to `CmdPnt` 3 or 17, both in set a. Sets b, c and f are therefore the 680, 952 and 136 kbaud microcode. Set a holds the 340 kbaud code together with the shared control script, which fits its larger size. The other `CmdPnt` entries all start in set a. Startup is request 0: a CO port starts at `CmdPnt` 0 (a:188) and a CPE port at `CmdPnt` 1 (a:562).
 
 ### Startup hands over between sets on the chip's report
 
@@ -191,8 +191,28 @@ With the first byte set, every rate goes to `CmdPnt` 3 or 17, both in set a. Set
 | f | 263, 609 | a:189, a:564 |
 
 a:189 and a:564 are the rows just after the two startup entries. So the transceiver's own state report at a:269 or a:638 decides whether startup carries on in set a, the 340 kbaud code, or switches to the 680, 952 or 136 kbaud set. After loading the other rate's code, the host rejoins the startup script just past its entry. That would rerun the start-up with the new microcode in place, matching the "Try Next Baud Rate" messages. This last step is inferred from the row numbers; `IF` commands on the path have not been traced. Also still open:
-- what the unlabelled first record byte means;
 - what `YAT_tbl` entries 4–6 (a:493, a:894, a:498) and 11 (a:1126) are for.
+
+### The port's role
+
+`InitPortStruct` points each port's +316 field at its `PortNCurrentStartupParameters` record. It then reads `PBDAT`, the MPC8xx port B data register at IMMR+`0xac4`, and tests bit `0x200`, pin PB22. If the bit is clear it prints "PBDAT PPC_32_BIT_PORT_BIT_22 is zero so We Are A CPE Port". It then calls `noMCP` and `saptip` and sets the port up with `SctSetupForOperationAsCpe`. If the bit is set it calls `SctSetupForOperationAsCo`. The debug commands `becpe` and `beco` force all four ports one way. So the same `Cap4.o` runs at either end of the line, and a board strap chooses which.
+
+Both setup routines write the startup record's defaults. `cap4.py` reads them from the `li`/`stb` pairs:
+
+| Byte | Field from the debug listing | CO | CPE |
+| ---: | --- | ---: | ---: |
+| 0 | role (unlabelled) | 0 | 1 |
+| 1 | `DownConstellationToUse` | `0x80` | `0x00` |
+| 2 | `UpConstellationToUse` | `0x00` | `0x80` |
+| 3, 13 | local and remote margin | 9 (`ATT_6DB_MARGIN`) | 9 |
+| 4 | `BaudRateToUse` | `0x00`, 340 kbaud | `0x03`, 952 kbaud |
+| 5 | `WhichEndWillInitiateStartup` | `0xf0` (`ATT_DEFAULT_INITIATE`) | `0xf0` |
+| 6, 14 | local and remote transmit power | 0 (`ATT_FULL_TX`) | 0 |
+| 7 | `InterleaveDepth` | 1 (`ATT_SHORT_INTERLEAVE`) | 1 |
+| 8 | `BitFieldSettingsToUse` | `0x20` | `0x21` |
+| 12 | (unlabelled) | `0x80` | `0x80` |
+
+Both routines also store `0x29` as a halfword at bytes 10–11, which the listing calls `VendorIDToSend`. The two constellation bytes are mirrored between the roles. Assuming the field names follow the CO's view of the line, each end would set `0x80` (`ATT_256U_CONST`) for its own transmit direction and `0x00` (`ATT_AUTO_CONST`) for the other; that reading is unverified. These are only defaults; provisioning and the `pes` debug command change them.
 
 ## DMT8A4 modem and diagnostics: C6000 disassembly
 

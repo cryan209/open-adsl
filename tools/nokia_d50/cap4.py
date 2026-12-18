@@ -104,7 +104,10 @@ BAUD = {0x00: 340, 0x01: 680, 0x03: 952, 0x06: 136}
 # ParamXCVR (0x32ab8), request 5 with record byte 0 clear: the jump table at
 # 0x32d88 turns BaudRateToUse into a CmdPnt_tbl number.
 SPECTRUM_CMDPNT = {340: 2, 680: 11, 952: 12, 136: 13}
-STARTUP_CMDPNT = (0, 1)   # request 0, record byte 0 clear or set
+STARTUP_CMDPNT = (0, 1)   # request 0, record byte 0: 0 = CO, 1 = CPE
+# Record byte 0 is the port's role. InitPortStruct reads PBDAT (IMMR+0xac4)
+# bit 0x200, PB22: clear calls SctSetupForOperationAsCpe, set calls ...AsCo.
+ROLE_SETUP = {"CO": "SctSetupForOperationAsCo", "CPE": "SctSetupForOperationAsCpe"}
 BRANCH = (0xfff4, 0xfff3)  # GetNextState consults YAT_tbl after these arguments
 CONTEX = 17
 
@@ -139,6 +142,30 @@ def transfers(symbols: dict[str, bytes]) -> list[tuple[str, int, str, int, str]]
                 out.extend((s, r, "branch", i, target) for i, (_, target) in enumerate(yat)
                            if target is not None)
     return out
+
+
+def record_stores(code: bytes) -> dict[int, int]:
+    """Constant byte stores through the record pointer in a setup routine.
+
+    Follows `li rD, imm` and `stb rD, off(r9)` after `lwz r9, 316(r3)`, the
+    pattern of SctSetupForOperationAsCo/Cpe. Returns {record offset: value}.
+    """
+    consts, base, out = {}, False, {}
+    for i in range(0, len(code) - 3, 4):
+        word, = unpack_from(">I", code, i)
+        op, rd, ra, imm = word >> 26, (word >> 21) & 31, (word >> 16) & 31, word & 0xffff
+        if op == 14 and ra == 0:                  # li rD, imm
+            consts[rd] = imm - 0x10000 if imm & 0x8000 else imm
+        elif op == 32 and rd == 9 and ra == 3:    # lwz r9, off(r3)
+            base = imm == 316
+        elif op == 38 and ra == 9 and base and rd in consts:   # stb rS, off(r9)
+            out[imm] = consts[rd] & 0xff
+    return out
+
+
+def roles(symbols: dict[str, bytes]) -> dict[str, dict[int, int]]:
+    """Startup record defaults written for each port role."""
+    return {role: record_stores(symbols[name]) for role, name in ROLE_SETUP.items()}
 
 
 def objects(path):
@@ -182,8 +209,10 @@ def main():
             print("  spectrum request by symbol rate: " + ", ".join(
                 f"{baud} kbaud -> CmdPnt {n} (set {cmdpnt[n][1]} row {cmdpnt[n][0]})"
                 for baud, n in sorted(SPECTRUM_CMDPNT.items())))
+            defaults = roles(symbols)
             print("  startup entries: " + ", ".join(
-                f"CmdPnt {n} (set {cmdpnt[n][1]} row {cmdpnt[n][0]})" for n in STARTUP_CMDPNT))
+                f"{role} (record byte 0 = {defaults[role][0]}) CmdPnt {n} set {cmdpnt[n][1]} row {cmdpnt[n][0]}"
+                for role, n in zip(ROLE_SETUP, STARTUP_CMDPNT)))
             yat = entries(symbols["YAT_tbl"])
             print("  YAT_tbl: " + ", ".join(f"{i}={s}:{row}" for i, (row, s) in enumerate(yat)))
             branches = sorted({(s, row) for s, row, kind, _, _ in transfers(symbols) if kind == "branch"})
