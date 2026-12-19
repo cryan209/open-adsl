@@ -144,6 +144,132 @@ def transfers(symbols: dict[str, bytes]) -> list[tuple[str, int, str, int, str]]
     return out
 
 
+# StartXcvrCmd's opcode table (0x342b4): opcodes 1, 2 and 18 end the script and
+# return this value from ExecuteXCVR. During startup the host treats 0 as
+# training complete, 8 as a failed startup (minor error, then abort) and 1 as
+# a major error. The names are the host's ATT result list.
+EXITS = {1: 0, 2: 1, 18: 8}
+RESULTS = {0: "ATT_COMPLETE_PASS", 1: "ATT_COMPLETE_FAIL", 8: "ATT_ILLEGAL_PARAM"}
+NEXT = 0xffff
+WAITS = range(0xfff3, 0xffff)   # select a Starlet and wait for its next state word
+MEMLOAD, IMMR, IF = 6, 13, 16
+# IMMR rows store a 16-bit script variable at port+140+offset; IF rows test one.
+# Variable 6 is what StatusXCVR returns for ATT_LAST_FAILED_STATUS (1), and
+# PrintLastFailedStatus names its values; 241-250 print "Undocumented Value".
+FAILURE_VAR = 6
+FAILURES = {0: "No Failure", 240: "ATT_RESERVED_ILLEGAL", 251: "ATT_CP_BAUD_ILLEGAL",
+            252: "ATT_CP_CONST_ILLEGAL", 253: "ATT_MODE_ILLEGAL",
+            254: "ATT_ACTUAL_DWN_CONST_ILLEGAL", 255: "ATT_ACTUAL_UP_CONST_ILLEGAL"}
+# Who writes the variables the startup IF rows test: InitSTARInterrupt (22),
+# ParamConstellation (32, 34) and ParamBitFields (114-124, 132), whose bits
+# follow the host's BitFieldSettings legend. IMMR rows set 0-6 and 130.
+VARIABLES = {0: "chip select (+140)", 2: "chip select (+142)", 4: "chip select (+144)",
+             6: "last failure", 22: "Starlet interrupt enabled",
+             32: "DownConstellationToUse", 34: "UpConstellationToUse",
+             114: "FIX_BIT (0x80)", 116: "PWR_DN (0x02, CO only)", 118: "standby enable (0x40)",
+             120: "crystal clock (0x04)", 122: "line driver (0x01)", 124: "CP filter (0x20)",
+             130: "CPE retry flag", 132: "CO filter (0x10, CO only)"}
+COMPARE = ("==", "!=", "<", ">", ">=", "<=")   # ParseIF's table at 0x35844
+
+
+def assignments(table: bytes) -> list[tuple[int, int]]:
+    """Decode IMMR_tbl: (variable offset, 16-bit value) per 8-byte row."""
+    if len(table) % 8:
+        raise ValueError("IMMR table is not a whole number of 8-byte rows")
+    return [(var, value & 0xffff) for var, value in
+            (unpack_from(">II", table, i) for i in range(0, len(table), 8))]
+
+
+def conditions(table: bytes) -> list[tuple[int, str, int, bool]]:
+    """Decode IF_tbl: (variable, comparison, operand, operand is a variable).
+
+    ParseIF jumps to the row's argument when the comparison holds and
+    otherwise steps to the next row.
+    """
+    if len(table) % 12:
+        raise ValueError("IF table is not a whole number of 12-byte rows")
+    out = []
+    for i in range(0, len(table), 12):
+        var, operand = unpack_from(">II", table, i)
+        flags = table[i + 8]
+        out.append((var, COMPARE[flags & 0x7f], operand, bool(flags & 0x80)))
+    return out
+
+
+@dataclass(frozen=True)
+class Path:
+    rows: int                 # rows reached
+    loads: int                # MEMLoad rows among them
+    failures: tuple           # last-failure values stored
+    exits: tuple              # script results reached
+    waits: tuple              # rows that hand over to the chip
+    rejoins: tuple            # rows reached by a backward jump
+    contex: tuple             # YAT entries left through by CONTEX
+    tests: tuple = ()         # IF_tbl rows tested on the way
+
+
+def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: int,
+           limit: int = 400) -> Path:
+    """Walk a script from one row until it waits, exits, jumps back or leaves.
+
+    Every row's argument is its successor: `NEXT` for the following row, a row
+    number for a jump (taken by IF only when its test holds), or a wait. IF
+    rows are followed both ways.
+    """
+    seen, todo = set(), [start]
+    loads, failures, exits, waits, rejoins, contex, tests = 0, set(), set(), set(), set(), set(), set()
+    while todo and len(seen) < limit:
+        r = todo.pop()
+        if r in seen or r >= len(cmds):
+            continue
+        seen.add(r)
+        op, index, arg = cmds[r]
+        loads += op == MEMLOAD
+        if op == IF:
+            tests.add(index)
+        if op == IMMR and imm[index][0] == FAILURE_VAR:
+            failures.add(imm[index][1])
+        if op in EXITS:
+            exits.add(EXITS[op])
+        elif op == CONTEX:
+            contex.add(index)
+        elif arg in WAITS:
+            waits.add(r)
+        elif arg <= 0xefff and arg <= r:
+            rejoins.add(arg)
+        elif arg == NEXT or arg <= 0xefff:
+            todo.append(r + 1 if arg == NEXT else arg)
+            if op == IF and arg != NEXT:
+                todo.append(r + 1)
+    return Path(len(seen), loads, *(tuple(sorted(x)) for x in (failures, exits, waits, rejoins, contex, tests)))
+
+
+def states(symbols: dict[str, bytes]) -> list[tuple[int, int, str, Path]]:
+    """Follow every YAT_tbl entry: (entry, row, set, path)."""
+    out = []
+    for i, (row, s) in enumerate(entries(symbols["YAT_tbl"])):
+        if row is not None:
+            cmds = commands(symbols[f"CmdTable_{s}"])
+            out.append((i, row, s, follow(cmds, assignments(symbols[f"IMMR_tbl_{s}"]), row)))
+    return out
+
+
+def test_text(condition: tuple[int, str, int, bool]) -> str:
+    var, compare, operand, is_var = condition
+    name = lambda v: VARIABLES.get(v, f"var {v}")
+    return f"{name(var)} {compare} {name(operand) if is_var else operand}"
+
+
+def describe(s: str, path: Path) -> str:
+    parts = [f"{path.rows} rows, {path.loads} loads"]
+    parts += [f"last failure {v} ({FAILURES.get(v, 'Undocumented Value')})" for v in path.failures if v]
+    parts += [f"ends {r} ({RESULTS[r]})" for r in path.exits]
+    parts += [f"waits at {s}:{r}" for r in path.waits]
+    parts += [f"rejoins {s}:{r}" for r in path.rejoins]
+    parts += [f"CONTEX {i}" for i in path.contex]
+    return "; ".join(parts)
+
+
 def record_stores(code: bytes) -> dict[int, int]:
     """Constant byte stores through the record pointer in a setup routine.
 
@@ -220,6 +346,16 @@ def main():
             for s, row, kind, index, target in transfers(symbols):
                 if kind == "CONTEX":
                     print(f"  set {s} row {row:4} CONTEX -> YAT {index:2}: set {target} row {yat[index][0]}")
+            conds = conditions(symbols["IF_tbl_a"])
+            for role, n in zip(ROLE_SETUP, STARTUP_CMDPNT):
+                row = cmdpnt[n][0]
+                path = follow(commands(symbols["CmdTable_a"]), assignments(symbols["IMMR_tbl_a"]), row)
+                print(f"  {role} startup a:{row} to its first wait: {describe('a', path)}")
+                for t in path.tests:
+                    print(f"    IF {t:2}: {test_text(conds[t])}")
+            print("  YAT entries followed to their first wait, exit or backward jump:")
+            for i, row, s, path in states(symbols):
+                print(f"    {i:2} {s}:{row:<5} {describe(s, path)}")
 
 
 if __name__ == "__main__":

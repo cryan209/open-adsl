@@ -85,6 +85,36 @@ class Cap4Tests(unittest.TestCase):
         self.assertEqual(cap4.transfers(symbols), [("a", 1, "branch", 0, "a"), ("a", 1, "branch", 1, "b"),
                                                    ("b", 0, "CONTEX", 0, "a")])
 
+    def test_assignments_and_conditions(self):
+        self.assertEqual(cap4.assignments(pack(">II", 6, 251) + pack(">II", 128, 0x10081)),
+                         [(6, 251), (128, 0x81)])
+        table = pack(">II4B", 22, 1, 0, 0, 0, 0) + pack(">II4B", 130, 32, 0x82, 0, 0, 0)
+        self.assertEqual(cap4.conditions(table), [(22, "==", 1, False), (130, "<", 32, True)])
+        self.assertEqual(cap4.test_text((22, "==", 1, False)), "Starlet interrupt enabled == 1")
+        with self.assertRaises(ValueError):
+            cap4.assignments(bytes(9))
+        with self.assertRaises(ValueError):
+            cap4.conditions(bytes(13))
+
+    def test_follow_stops_at_waits_exits_backward_jumps_and_contex(self):
+        nxt = cap4.NEXT
+        cmds = [(13, 0, nxt),       # 0: last failure 252
+                (16, 0, 4),         # 1: IF, both ways
+                (6, 0, nxt),        # 2: load
+                (12, 0, 0xfff4),    # 3: wait for the chip
+                (6, 0, nxt),        # 4: load
+                (0, 0, 1),          # 5: backward jump
+                (18, 0, nxt),       # 6: never reached
+                (17, 11, nxt)]      # 7: CONTEX
+        imm = [(6, 252)]
+        path = cap4.follow(cmds, imm, 0)
+        self.assertEqual(path, cap4.Path(rows=6, loads=2, failures=(252,), exits=(), waits=(3,),
+                                         rejoins=(1,), contex=(), tests=(0,)))
+        self.assertEqual(cap4.follow(cmds, imm, 6).exits, (8,))
+        self.assertEqual(cap4.follow(cmds, imm, 7).contex, (11,))
+        self.assertEqual(cap4.describe("a", path),
+                         "6 rows, 2 loads; last failure 252 (ATT_CP_CONST_ILLEGAL); waits at a:3; rejoins a:1")
+
     def test_record_stores_follow_the_record_pointer(self):
         code = pack(">7I",
                     0x39400001,   # li r10, 1
@@ -140,6 +170,29 @@ class Cap4ArchiveTests(unittest.TestCase):
         self.assertTrue(all(target == "a" for _, _, kind, _, target in moves if kind == "CONTEX"))
         self.assertEqual(returns, {("b", 189), ("b", 564), ("b", 1126), ("c", 189), ("c", 564),
                                    ("c", 1126), ("f", 189), ("f", 564)})
+
+    def test_yat_entries_lead_to_waits_retrains_a_failure_and_a_pass(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        paths = {i: (f"{s}:{row}", path) for i, row, s, path in cap4.states(symbols)}
+        # Every rate entry, the two carry-ons and the two restarts load code, then wait.
+        for i in (0, 1, 2, 3, 7, 8, 9, 10, 12, 13):
+            self.assertEqual(len(paths[i][1].waits), 1, i)
+            self.assertFalse(paths[i][1].exits or paths[i][1].rejoins, i)
+        # 4 and 5 go back into each role's startup without reloading anything.
+        self.assertEqual((paths[4][1].rejoins, paths[4][1].loads), ((196,), 0))
+        self.assertEqual((paths[5][1].rejoins, paths[5][1].loads), ((569,), 0))
+        # 6 records the remote baud rate as illegal and ends the startup as failed.
+        self.assertEqual((paths[6][1].failures, paths[6][1].exits), ((251,), (8,)))
+        # 11 reloads the 340 kbaud code and coefficients, then passes.
+        self.assertEqual((paths[11][1].exits, paths[11][1].loads, paths[11][1].waits), ((0,), 25, ()))
+        # The rows skipped by the restarts are the ones that clear the last failure.
+        imm = cap4.assignments(symbols["IMMR_tbl_a"])
+        cmds = cap4.commands(symbols["CmdTable_a"])
+        self.assertEqual([imm[cmds[r][1]] for r in (188, 562)], [(6, 0), (6, 0)])
+        conds = cap4.conditions(symbols["IF_tbl_a"])
+        self.assertEqual([cap4.test_text(conds[t]) for t in (0, 7, 20, 21, 41)],
+                         ["PWR_DN (0x02, CO only) == 0", "Starlet interrupt enabled == 1",
+                          "crystal clock (0x04) != 0", "FIX_BIT (0x80) == 0", "line driver (0x01) == 0"])
 
 
 if __name__ == "__main__":

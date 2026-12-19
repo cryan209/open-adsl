@@ -125,14 +125,14 @@ All six sets are byte-identical in R5.1 and R5.1.2, even though the host code ar
 
 | Opcode | Handler | Opcode | Handler |
 | ---: | --- | ---: | --- |
-| 0 | control (`0x343d0`), below | 11 | `ParseHOSTL` |
-| 1–3, 18 | `ParseREGR` | 12 | `ParseIMML` |
+| 0 | none: a plain jump, below | 10 | `ParseFILL` |
+| 1, 2, 18 | end of script, below | 11 | `ParseHOSTL` |
+| 3 | `ParseREGR` | 12 | `ParseIMML` |
 | 4 | `ParseREGL` | 13 | `ParseIMMR` |
 | 5 | `ParseMEMR` | 14 | `ParseREGInd` |
 | 6 | `ParseMEMLoad` | 15 | `ParseINDL` |
-| 7, 8 | none (exit) | 16 | `ParseIF` |
+| 7, 8 | none: result 7 | 16 | `ParseIF` |
 | 9 | `ParseDELAY` | 17 | `ParseCONTEX` |
-| 10 | `ParseFILL` | | |
 
 `ParseMEMLoad` (`0x3455c`) uses the index to select a 12-byte `MEML_tbl` row: chip, memory ID, flag, page, then the byte offsets of the first and last word to send. It writes the page to Starlet register 4 and the memory ID to register 5. `SendCodeROM` (`0x34c18`) then calls `WriteStarBlock` with `last − first + word size` bytes. A chip byte of 5, 6 or 7 means the port's own select, stored at +140, +142 or +144. A jump table at `0x34670` gives the source block for each memory ID, and `GetWordSize` (`0x34900`) gives its word size:
 
@@ -152,14 +152,68 @@ Two checks confirm this decoding:
 
 The IPU and TR code is therefore made of 16-bit words, and the AVM and BE code of 48-bit words. Which processor runs them has not been identified.
 
-Opcode 0 is control. An argument up to `0xefff` is the row to jump to; scripts use it for short forward skips. From `0xf000` to `0xffef` the row is read from a 16-bit port variable instead. From `0xfff3` up, the argument picks a table action at `0x34460`. `0xffff` steps to the next row, and the others select a Starlet, through port bytes +140 to +144 or a constant, or wait for the IPU.
+After every command, `StartXcvrCmd` reads the row's argument to find the next row (`0x343d0`):
+- `0xffff` steps to the next row.
+- A value up to `0xefff` is a jump. Opcode 0 does nothing else, so scripts use it for plain jumps.
+- From `0xf000` to `0xffef` the row would be read from a 16-bit port variable, but no row in any set uses that.
+- From `0xfff3` to `0xfffe` the table at `0x34460` selects a Starlet, through port bytes +140 to +144 or a constant, and hands over to the chip. The host either polls the IPU, or returns `ATT_ACTIVE` (2) and waits for the chip's interrupt. Either way `GetNextState` then reads the chip's state word, which is normally the next row number.
+
+Opcodes 1, 2 and 18 end the script and return 0, 1 and 8 from `ExecuteXCVR`. The host's result list calls these `ATT_COMPLETE_PASS`, `ATT_COMPLETE_FAIL` and `ATT_ILLEGAL_PARAM`. During startup, `SctStarInterruptJustOccuredMsgHandler` handles them as follows:
+- 0: training complete.
+- 8: a failed startup. The host logs a minor error and sends an abort.
+- 1: a major error, followed by an abort.
+
+Opcodes 7 and 8 and any row past 1279 return 7, and a `CONTEX` index above 13 returns 9. The startup handler also treats both as major errors.
+
+An earlier version of this table gave opcodes 1, 2 and 18 to `ParseREGR`; only opcode 3 goes there.
+
+### Script variables and `IF` tests
+
+`IMMR` and `IF` rows work on 16-bit little-endian variables at port+140 plus an offset:
+- An `IMMR_tbl` row is 8 bytes: the offset and a value.
+- An `IF_tbl` row is 12 bytes: a variable offset, an operand, and a flag byte. Bit 7 of the flag byte makes the operand a second variable. The low bits pick `==`, `!=`, `<`, `>`, `>=` or `<=` from `ParseIF`'s table at `0x35844`.
+
+When the test holds, the row's argument is the jump; otherwise `ParseIF` sets the argument to `0xffff`. The host fills the variables that the startup path tests:
+
+| Variable | Set by | Meaning |
+| ---: | --- | --- |
+| 0, 2, 4 | `IMMR` rows | the chip selects at +140, +142 and +144 |
+| 6 | `IMMR` rows | last failure, what `StatusXCVR` returns for `ATT_LAST_FAILED_STATUS` (1) |
+| 22 | `InitSTARInterrupt` | 1 when the Starlet interrupt is enabled |
+| 32, 34 | `ParamConstellation` | down and up constellation |
+| 114 | `ParamBitFields` | `FIX_BIT`, bit-field `0x80` |
+| 116 | `ParamBitFields`, CO only | `PWR_DN`, bit-field `0x02` |
+| 118 | `ParamBitFields` | standby detection, bit-field `0x40` |
+| 120 | `ParamBitFields` | crystal clock, bit-field `0x04` |
+| 122 | `ParamBitFields` | Burr-Brown line driver, bit-field `0x01`: 62 on a CO, 16 on a CPE |
+| 130 | `IMMR` rows | CPE retry flag |
+
+The bit meanings come from the host's own `BitFieldSettingsToUse` legend. From each startup entry to its first wait:
+- the CO script tests `PWR_DN`, the interrupt, the clock and `FIX_BIT`;
+- the CPE script tests the interrupt, the clock and the line driver.
+
+Each test chooses which register, host or immediate loads to send. None of them looks at the symbol rate. The up-constellation test (variable 34 == 0) comes after the branch, at a:287 and a:294.
+
+`PrintLastFailedStatus` names the last-failure values:
+
+| Value | Name |
+| ---: | --- |
+| 0 | No Failure |
+| 240 | `ATT_RESERVED_ILLEGAL` |
+| 251 | `ATT_CP_BAUD_ILLEGAL` |
+| 252 | `ATT_CP_CONST_ILLEGAL` |
+| 253 | `ATT_MODE_ILLEGAL` |
+| 254 | `ATT_ACTUAL_DWN_CONST_ILLEGAL` |
+| 255 | `ATT_ACTUAL_UP_CONST_ILLEGAL` |
+
+Values 241–250 print "Undocumented Value"; other values print "Startup failed during" followed by a phase.
 
 ### Symbol rate selects the set
 
 `InitXCVR` (`0x320b4`) stores two static 8-byte-per-entry tables, each entry a start row and a set number. `CmdPnt_tbl`, at port+40, has 47 command entries. `YAT_tbl`, at port+44, has 14 state entries.
 
 `ParamXCVR` (`0x32ab8`) turns an AT&T request into a `CmdPnt_tbl` number. The jump table at `0x32b7c` is indexed by the request code from the host's own list: 0 startup, 2 abort, 3 disconnect, 5 spectrum, 6 and 7 loopbacks, 8 download, 19 and 20 BERT. Two arguments matter here:
-- the first byte of the parameter record, which has no debug label but holds the port's role: 0 for CO (exchange side), 1 for CPE (see [The port's role](#the-ports-role));
+- the first byte of the parameter record, `WhichEndWeAre` in the debug listing: 0 for CO (exchange side), 1 for CPE (see [The port's role](#the-ports-role));
 - byte 4, which the debug listing calls `4 - BaudRateToUse`.
 
 A spectrum request from a CO port goes through the table at `0x32d88`. That ties each symbol rate to a set:
@@ -190,8 +244,47 @@ On a CPE port, every rate goes to `CmdPnt` 3 or 17, both in set a. Sets b, c and
 | c | 151, 365, 393 | a:189, a:564, a:1126 |
 | f | 263, 609 | a:189, a:564 |
 
-a:189 and a:564 are the rows just after the two startup entries. So the transceiver's own state report at a:269 or a:638 decides whether startup carries on in set a, the 340 kbaud code, or switches to the 680, 952 or 136 kbaud set. After loading the other rate's code, the host rejoins the startup script just past its entry. That would rerun the start-up with the new microcode in place, matching the "Try Next Baud Rate" messages. This last step is inferred from the row numbers; `IF` commands on the path have not been traced. Also still open:
-- what `YAT_tbl` entries 4–6 (a:493, a:894, a:498) and 11 (a:1126) are for.
+So the transceiver's own state report at a:269 or a:638 decides whether startup carries on in set a, the 340 kbaud code, or switches to the 680, 952 or 136 kbaud set.
+
+Every `CONTEX` block in b, c and f begins on the row after a script exit, and no row jumps into it. The script reaches one only when the chip's state word names its first row.
+
+a:189 and a:564 are the rows just after each startup entry. The rows they skip, a:188 and a:562, are `IMMR` rows that clear the last-failure variable. From a:189 or a:564, the script reloads all of set a's microcode before its first wait. So a return through `YAT` 2 or 3 starts that role's startup over at 340 kbaud and keeps the recorded failure. An earlier version of these notes guessed that it reran startup with the other rate's code in place; it does not.
+
+### What each state entry does
+
+`cap4.py` follows each `YAT_tbl` entry until the script waits for the chip, ends, jumps backwards or leaves through `CONTEX`. It takes `IF` rows both ways:
+
+| Entry | Row | Reached from | Leads to |
+| ---: | --- | --- | --- |
+| 0, 1 | a:270, a:639 | CO, CPE branch | the next row, one load, then a wait: carry on at 340 kbaud |
+| 2, 3 | a:189, a:564 | `CONTEX` in b, c, f | that role's startup again: 29 loads of set a, last failure kept |
+| 4, 5 | a:493, a:894 | CO, CPE branch | `IMML` 88 and a `MEMR`, then back to a:196 or a:569 |
+| 6 | a:498 | CO branch | last failure 251 (`ATT_CP_BAUD_ILLEGAL`), then result 8 |
+| 7, 8 | c:0, c:206 | CO, CPE branch | 952 kbaud code, then a wait |
+| 9, 10 | b:0, b:192 | CO, CPE branch | 680 kbaud code, then a wait |
+| 11 | a:1126 | `CONTEX` at b:380, c:393 | set a's AVM, BE, IPU and coefficient blocks again (25 loads), then result 0 |
+| 12, 13 | f:0, f:319 | CO, CPE branch | 136 kbaud code, then a wait |
+
+The CO/CPE split for entries 4–6 follows from where they lead.
+
+**Entries 4 and 5.** a:196 and a:569 are each role's interrupt test (`IF` 7), just after the clock choice. So these entries restart the role's startup with set a's code, skipping the chip-select reset and the clock choice.
+
+**Entry 6.** a:498 belongs to a block of four CO failure rows, a:496–502. Each stores a last failure and then ends at a:507:
+
+| Row | Value | Name |
+| --- | ---: | --- |
+| a:496 | 250 | undocumented |
+| a:498 | 251 | `ATT_CP_BAUD_ILLEGAL` |
+| a:500 | 252 | `ATT_CP_CONST_ILLEGAL` |
+| a:502 | 240 | `ATT_RESERVED_ILLEGAL` |
+
+The chip can name those rows directly; `YAT` 6 is the one the branch table offers. The CPE's counterparts are a:912 (252) and a:914 (240), which end at a:919. Before that, a:905 tests the CPE retry flag: the first time it sets the flag and goes back to a:578, and the second time it clears the flag and goes back to a:575. Sets b, c and f each follow their `CONTEX` blocks with a failure block that stores 252 and ends with result 8.
+
+**Entry 11.** a:1126 is the tail of the script that `CmdPnt` 46, 34 and 40 start (a:1044, a:1072, a:1076). It reloads the same 340 kbaud blocks as the CO startup (a:225–260) and ends with a pass. The rate sets reach it from b:358 and c:372, which send registers, wait for the chip once, load their own coefficient blocks and then use `CONTEX` 11. Set f has no such block. `ParamXCVR` gives `CmdPnt` 46 to request 24 on a CO port, 34 to request 16 and 40 to requests 13 and 22. Those requests are missing from the host's debug list of names.
+
+Still open:
+- which state words the chip reports, since the chip's own microcode decides;
+- what requests 13–17 and 22–24 are.
 
 ### The port's role
 
@@ -201,18 +294,22 @@ Both setup routines write the startup record's defaults. `cap4.py` reads them fr
 
 | Byte | Field from the debug listing | CO | CPE |
 | ---: | --- | ---: | ---: |
-| 0 | role (unlabelled) | 0 | 1 |
+| 0 | `WhichEndWeAre` | 0 | 1 |
 | 1 | `DownConstellationToUse` | `0x80` | `0x00` |
 | 2 | `UpConstellationToUse` | `0x00` | `0x80` |
-| 3, 13 | local and remote margin | 9 (`ATT_6DB_MARGIN`) | 9 |
+| 3, 13 | `SignalQualityMarginToUse`, `RemoteSignalQualityMarginToUse` | 9 (`ATT_6DB_MARGIN`) | 9 |
 | 4 | `BaudRateToUse` | `0x00`, 340 kbaud | `0x03`, 952 kbaud |
 | 5 | `WhichEndWillInitiateStartup` | `0xf0` (`ATT_DEFAULT_INITIATE`) | `0xf0` |
-| 6, 14 | local and remote transmit power | 0 (`ATT_FULL_TX`) | 0 |
+| 6, 14 | `TransmitPowerToUse`, `RemoteTransmitPowerToUse` | 0 (`ATT_FULL_TX`) | 0 |
 | 7 | `InterleaveDepth` | 1 (`ATT_SHORT_INTERLEAVE`) | 1 |
 | 8 | `BitFieldSettingsToUse` | `0x20` | `0x21` |
-| 12 | (unlabelled) | `0x80` | `0x80` |
+| 12 | `MaxUpConstellationToUse` | `0x80` | `0x80` |
 
-Both routines also store `0x29` as a halfword at bytes 10–11, which the listing calls `VendorIDToSend`. The two constellation bytes are mirrored between the roles. Assuming the field names follow the CO's view of the line, each end would set `0x80` (`ATT_256U_CONST`) for its own transmit direction and `0x00` (`ATT_AUTO_CONST`) for the other; that reading is unverified. These are only defaults; provisioning and the `pes` debug command change them.
+The field names come from `PrintCurrentStartupParameters`, which prints each field at these offsets. Byte 9 is padding.
+
+Both routines also store `0x29` as a halfword at bytes 10–11, which the listing calls `VendorIDToSend`. In the bit-field legend:
+- `0x20` is the CP filter selection, `ATT_UPSTREAM_TX_2` (25 kHz). The legend prints the CO filter under bit `0x20` as well, but its values and `ParamBitFields` use `0x10`.
+- The CPE's extra `0x01` selects the Burr-Brown line driver over the Elantec one. The two constellation bytes are mirrored between the roles. Assuming the field names follow the CO's view of the line, each end would set `0x80` (`ATT_256U_CONST`) for its own transmit direction and `0x00` (`ATT_AUTO_CONST`) for the other; that reading is unverified. These are only defaults; provisioning and the `pes` debug command change them.
 
 ## DMT8A4 modem and diagnostics: C6000 disassembly
 
