@@ -40,15 +40,15 @@ class Transfer:
     payload: bytes
 
 
-def request(cpu):
+def request(cpu, *, latest=False):
     """Check the DMA request against its live descriptor and archive page."""
     requests = overlay_requests(cpu)
-    if len(requests) != 1:
+    if not requests or (not latest and len(requests) != 1):
         raise ValueError("expected one overlay DMA request")
-    _, src, dst, control, section = requests[0]
+    _, src, dst, control, section = requests[-1]
     page = word(cpu, DMA_PAGE)
-    if section is None or page != section.page or page != 1:
-        raise ValueError("DMA source is not the requested AU page 1")
+    if section is None or page != section.page or page not in ((1, 2, 3) if latest else (1,)):
+        raise ValueError("DMA source does not match requested AU page")
     descriptor = word(cpu, DMA_DESCRIPTORS + 4 * page)
     d_src, d_words, d_dst = (word(cpu, descriptor + i) for i in (0, 4, 8))
     # Native helper constructs START | BURST4 | (word_count << 2).
@@ -56,10 +56,10 @@ def request(cpu):
     if ((src, dst) != (d_src, d_dst) or not 0 < window <= 0xFFFF
             or control != (0x80200000 | window)):
         raise ValueError("DMA registers disagree with the guest descriptor")
-    next_src = min(s.address for s in cpu.image.sections
-                   if s.kind == "overlay" and s.address > src)
-    if section.size > window or src + window != next_src:
-        raise ValueError("unexpected AU page-1 DMA geometry")
+    next_src = min((s.address for s in cpu.image.sections
+                    if s.kind == "overlay" and s.address > src), default=None)
+    if section.size > window or window != 0x5000 or dst != 0x1B000 or (next_src and src + window != next_src):
+        raise ValueError("unexpected AU overlay DMA geometry")
     if word(cpu, DMA_ARMED) != 1 or word(cpu, DMA_WAITING) != 1:
         raise ValueError("guest did not arm the overlay completion state")
     return Transfer(page, src, dst, window, cpu.image.payload(section))
@@ -97,6 +97,18 @@ def drain_irq(cpu, irq):
         if cpu.irq_returns > returned:
             return
     raise ValueError(f"INT{irq} did not return")
+
+
+def deliver_overlay(cpu):
+    """Complete a guest-armed AU code transfer between frame interrupts."""
+    if cpu.pc != 0xF9B8 or cpu.active_irq is not None:
+        raise ValueError("overlay delivery requires a returned frame")
+    transfer = request(cpu, latest=True)
+    cpu.overlay_window = (transfer.dst, transfer.window, transfer.payload)
+    drain_irq(cpu, 6)
+    if word(cpu, DMA_ARMED) != 2 or cpu.pc != 0xF9B8:
+        raise ValueError("overlay completion did not return to foreground")
+    return transfer.page
 
 
 def mailbox_replies(cpu):

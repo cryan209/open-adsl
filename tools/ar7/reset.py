@@ -30,6 +30,14 @@ def signed(value, bits):
     return value - (1 << bits) if value & (1 << (bits - 1)) else value
 
 
+MULTIPLIES = {
+    0x080: "MPYH", 0x100: "SMPYH", 0x180: "MPYHSU", 0x280: "MPYHUS",
+    0x380: "MPYHU", 0x480: "MPYHL", 0x500: "SMPYHL", 0x580: "MPYHSLU",
+    0x780: "MPYHLU", 0x880: "MPYLH", 0x900: "SMPYLH", 0xA80: "MPYLUHS",
+    0xC80: "MPY", 0xD00: "SMPY", 0xD80: "MPYSU", 0xE80: "MPYUS", 0xF00: "MPYSU",
+}
+
+
 class CPU:
     def __init__(self, image: Image, trace_mmio=False, probe_0300=None, probe_308c=None, irq_status=None, sparse_ram=None):
         self.image = image
@@ -59,6 +67,11 @@ class CPU:
         self.probe_308c = probe_308c
         self.probe_reads = []
         self.trace = []
+
+    def last_mmio_write(self, addr):
+        # A packet lane buffers its own writes separately until commit.
+        history = getattr(self, "mmio_history", self.mmio)
+        return next((v for _, a, v in reversed(history) if a == addr), None)
 
     def data_operand(self, bank, index):
         if index >= 16:
@@ -159,6 +172,7 @@ class CPU:
             lane.reg = [bank[:] for bank in self.reg]
             lane.ram, lane.ram_bytes = ChainMap({}, self.ram), ChainMap({}, self.ram_bytes)
             lane.loads, lane.mmio, lane.probe_reads, lane.trace = [], [], [], []
+            lane.mmio_history = self.mmio
             lane.sat_due = []
             lane.word(encoded & ~1)
             if lane.irq_return_pending != self.irq_return_pending:
@@ -252,6 +266,10 @@ class CPU:
             name = f"B {target:08x}"
         elif w & 0xfffe1ffe == 0 and (w >> 13) <= 8:
             cycles = (w >> 13) + 1
+            # A pending branch interrupts a multicycle NOP (e.g. at
+            # 0x1a9b4 in the AU rate-adaptation CRC loop).
+            if self.branch:
+                cycles = min(cycles, min(remaining for _, remaining in self.branch))
             name = f"NOP {cycles}"
         elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x10, 0x11, 0x12, 0x13):
             op = (w >> 7) & 63
@@ -259,9 +277,31 @@ class CPU:
             if src2 == src1 and op == 0x11:
                 update = 0
             else:
-                rhs = src1 if op & 2 else self.read(side, src1)
-                update = self.read(side, src2) + (-rhs if op & 1 else rhs)
+                rhs = src1 if op & 2 else self.data_operand(side, src1)
+                lhs = self.data_operand(side, src2)
+                unknown_result = lhs is None or rhs is None
+                if not unknown_result:
+                    update = lhs + (-rhs if op & 1 else rhs)
             name = "SUB" if op & 1 else "ADD"
+        elif w & 0xffc in (0x578, 0x5F8):  # ADDU/SUBU two unsigned registers to a long pair
+            x = self.data_operand(side, src1)
+            y = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            long_result = True
+            unknown_result = x is None or y is None
+            if not unknown_result:
+                update = x - y if w & 0x80 else x + y
+            name = "SUBU" if w & 0x80 else "ADDU"
+        elif w & 0xffc in (0x418, 0x438, 0x538):  # ADD/ADDU .L 32-bit operand to a long pair
+            if src2 % 2 or src2 >= 15:
+                raise ValueError("invalid ADD register pair")
+            lo, hi = self.reg[side][src2:src2 + 2]
+            x = (signed(src1, 5) & MASK if w & 0xffc == 0x418 else
+                 self.data_operand(side ^ ((w >> 12) & 1), src1))
+            long_result = True
+            unknown_result = None in (lo, hi, x)
+            if not unknown_result:
+                update = ((hi & 255) << 32 | lo) + (x if w & 0x100 else signed(x, 32))
+            name = "ADDU" if w & 0x100 else "ADD"
         elif w & 0xffc in (0x78, 0xF8, 0x2F8, 0x1E0, 0x5E0, 0x478, 0x4F8, 0x6F8):
             # These are data operands only. In a software-pipelined loop an
             # uninitialized lane may be overwritten before its first store.
@@ -289,19 +329,31 @@ class CPU:
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
             update = ((lhs - rhs) << 1) | 1 if lhs >= rhs else lhs << 1
             name = "SUBC"
-        elif w & 0xffc == 0x278:  # SADD signed 32-bit
-            lhs = signed(self.read(side, src1), 32)
-            rhs = signed(self.read(side ^ ((w >> 12) & 1), src2), 32)
-            update = self.saturate_int(lhs + rhs)
-            name = "SADD"
+        elif w & 0xffc in (0x278, 0x1D8, 0x1F8, 0x3F8):  # SADD and both SSUB cross paths
+            cross = side ^ ((w >> 12) & 1)
+            left, right = (cross, side) if w & 0xffc == 0x3F8 else (side, cross)
+            lhs = (signed(src1, 5) & MASK if w & 0xffc == 0x1D8 else self.data_operand(left, src1))
+            rhs = self.data_operand(right, src2)
+            unknown_result = lhs is None or rhs is None
+            if not unknown_result:
+                x, y = signed(lhs, 32), signed(rhs, 32)
+                update = self.saturate_int(x + y if w & 0xffc == 0x278 else x - y)
+            name = "SADD" if w & 0xffc == 0x278 else "SSUB"
         elif w & 0xffc == 0x358:
-            update = abs(signed(self.read(side ^ ((w >> 12) & 1), src2), 32))
-            if update > 0x7fffffff:
+            operand = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = operand is None
+            if not unknown_result:
+                update = abs(signed(operand, 32))
+            if not unknown_result and update > 0x7fffffff:
                 raise ValueError("ABS saturation status is not modeled")
             name = "ABS"
         elif w & 0xffc in (0x08f8, 0x0af8):
-            lhs, rhs = self.read(side, src1), self.read(side ^ ((w >> 12) & 1), src2)
-            update = int(signed(lhs, 32) > signed(rhs, 32) if w & 0xffc == 0x08f8 else signed(lhs, 32) < signed(rhs, 32))
+            lhs = self.data_operand(side, src1)
+            rhs = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = lhs is None or rhs is None
+            if not unknown_result:
+                x, y = signed(lhs, 32), signed(rhs, 32)
+                update = int(x > y if w & 0xffc == 0x08f8 else x < y)
             name = "CMP"
         elif w & 0xffc == 0x0a78:
             update = int(self.read(side, src1) == self.read(side ^ ((w >> 12) & 1), src2))
@@ -352,8 +404,10 @@ class CPU:
             if not unknown_result:
                 update = self.adjust_address(side, src2, base, 4 * idx)
             name = "ADDAW"
-        elif w & 0x7c == 0x40 and (w >> 7) & 63 == 0x31:
-            if src1 == src2 and self.address_mode(side, src2) == 0:
+        elif w & 0x7c == 0x40 and (w >> 7) & 63 in (0x31, 0x33):
+            if w & 0x100:
+                update = self.adjust_address(side, src2, self.read(side, src2), -src1)
+            elif src1 == src2 and self.address_mode(side, src2) == 0:
                 update = 0
             else:
                 update = self.adjust_address(side, src2, self.read(side, src2), -self.read(side, src1))
@@ -366,25 +420,25 @@ class CPU:
             update = self.adjust_address(side, src2, base, -scale * idx)
         elif w & 0xffc == 0x1a0:
             lhs = signed(src1, 5)
-            update = self.read(side ^ ((w >> 12) & 1), src2) + lhs
+            operand = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = operand is None
+            if not unknown_result:
+                update = operand + lhs
             name = "ADD"
-        elif w & 0xffc in (0x100, 0x500, 0x580, 0x880, 0x900, 0xA80, 0xD00, 0xD80, 0xE80, 0xF00):
+        elif w & 0xffc in MULTIPLIES:
             op = w & 0xffc
             x = signed(src1, 5) if op == 0xF00 else self.data_operand(side, src1)
             y = self.data_operand(side ^ ((w >> 12) & 1), src2)
-            name = {0x100: "SMPYH", 0x500: "SMPYHL", 0x580: "MPYHSLU",
-                    0x880: "MPYLH", 0x900: "SMPYLH", 0xA80: "MPYLUHS", 0xD00: "SMPY",
-                    0xD80: "MPYSU", 0xE80: "MPYUS",
-                    0xF00: "MPYSU"}[op]
+            name = MULTIPLIES[op]
             if x is None or y is None:
                 product = None
             else:
-                upper_x = op in (0x100, 0x500, 0x580)
-                upper_y = op in (0x100, 0x880, 0x900, 0xA80)
+                upper_x = op in (0x180, 0x380, 0x280, 0x780, 0x080, 0x480, 0x100, 0x500, 0x580)
+                upper_y = op in (0x180, 0x380, 0x280, 0x080, 0x100, 0x880, 0x900, 0xA80)
                 x = (x >> (16 if upper_x else 0)) & 0xffff
                 y = (y >> (16 if upper_y else 0)) & 0xffff
-                x = signed(x, 16) if upper_x or op in (0x880, 0x900, 0xD00, 0xD80, 0xF00) else x
-                y = y if op in (0x580, 0xD80, 0xF00) else signed(y, 16)
+                x = signed(x, 16) if (upper_x and op not in (0x380, 0x280, 0x780)) or op in (0xC80, 0x880, 0x900, 0xD00, 0xD80, 0xF00) else x
+                y = y if op in (0x180, 0x380, 0x780, 0x580, 0xD80, 0xF00) else signed(y, 16)
                 product = x * y * (2 if op in (0x100, 0x500, 0x900, 0xD00) else 1)
                 if product == 0x80000000:
                     product = 0x7fffffff
@@ -400,26 +454,34 @@ class CPU:
             hi = self.read(side, src2 + 1)
             update = self.saturate_int(signed(((hi & 255) << 32) | lo, 40))
             name = "SAT"
-        elif w & 0xffc == 0xD20:
+        elif w & 0xffc == 0x4A0:
+            operand = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            long_result = True
+            unknown_result = operand is None
+            if not unknown_result:
+                update = signed(operand, 32) << src1
+            name = "SHL"
+        elif w & 0xffc in (0x920, 0xC20, 0xD20, 0xC60, 0xD60):
             if w & 0x1000 or src2 % 2 or src2 >= 15:
-                raise ValueError("invalid SHR register pair")
+                raise ValueError("invalid shift register pair")
             lo, hi = self.reg[side][src2:src2 + 2]
             long_result = True
             unknown_result = lo is None or hi is None
+            name = {0x920: "SHRU", 0xC20: "SHL", 0xD20: "SHR", 0xC60: "SHL", 0xD60: "SHR"}[w & 0xffc]
             if not unknown_result:
-                update = signed(((hi & 255) << 32) | lo, 40) >> src1
-            name = "SHR"
-        elif w & 0xffc in (0x0c00, 0x0c80, 0x0480, 0x0b80, 0x0f80):
+                value = ((hi & 255) << 32) | lo
+                if name == "SHR":
+                    value = signed(value, 40)
+                shift = self.read(side, src1) & 63 if w & 0x40 else src1
+                update = value << shift if name == "SHL" else value >> shift
+        elif w & 0xffc == 0x0c00 and src1 == 0:
+            name = "MPY"
+            self.loads.append((self.cycles + 2, side, dst, 0))
+        elif w & 0xffc in (0x0c00, 0x0b80, 0x0f80):
             rhs = self.read(side ^ ((w >> 12) & 1), src2) & 0xffff
             if w & 0xffc == 0x0c00:
                 product = signed(src1, 5) * signed(rhs, 16)
                 name = "MPY"
-            elif w & 0xffc == 0x0c80:
-                product = signed(self.read(side, src1) & 0xffff, 16) * signed(rhs, 16)
-                name = "MPY"
-            elif w & 0xffc == 0x0480:
-                product = signed(self.read(side, src1) >> 16, 16) * signed(rhs, 16)
-                name = "MPYHL"
             elif w & 0xffc == 0x0b80:
                 high = self.read(side ^ ((w >> 12) & 1), src2) >> 16
                 product = (self.read(side, src1) & 0xffff) * high
@@ -438,6 +500,19 @@ class CPU:
             value = self.read(side ^ ((w >> 12) & 1), src2)
             update = 32 - (value if src1 else value ^ MASK).bit_length()
             name = "LMBD"
+        elif w & 0xffc == 0x460:
+            lhs = self.data_operand(side, src1)
+            rhs = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = lhs is None or rhs is None
+            if not unknown_result:
+                update = ((lhs - rhs) & 0xffff) | (((lhs >> 16) - (rhs >> 16)) << 16)
+            name = "SUB2"
+        elif w & 0xffc in (0xAE0, 0xBE0):
+            control = self.read(side, src1)
+            value = self.read(side ^ ((w >> 12) & 1), src2)
+            shifted = (value << ((control >> 5) & 31)) & MASK
+            update = (signed(shifted, 32) if w & 0x100 else shifted) >> (control & 31)
+            name = "EXT" if w & 0x100 else "EXTU"
         elif w & 0xfc in (0x08, 0x48):  # EXTU/EXT immediate
             left, right = (w >> 13) & 31, (w >> 8) & 31
             shifted = (self.read(side, src2) << left) & MASK
@@ -462,8 +537,14 @@ class CPU:
             name = "SHR"
         elif w & 0xffc in (0xca0, 0xce0):
             shift = self.read(side, src1) & 63 if w & 0xffc == 0xce0 else src1
-            update = self.read(side ^ ((w >> 12) & 1), src2) << shift
+            operand = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = operand is None
+            if not unknown_result:
+                update = operand << shift
             name = "SHL"
+        elif w & 0xffc == 0xdd8:
+            update = signed(src1, 5) ^ self.read(side ^ ((w >> 12) & 1), src2)
+            name = "XOR"
         elif w & 0xffc == 0xdf8:  # Register XOR on the .L unit.
             update = self.read(side, src1) ^ self.read(side ^ ((w >> 12) & 1), src2)
             name = "XOR"
@@ -522,6 +603,10 @@ class CPU:
             post = mode in (10, 11, 14, 15)
             adjusted = self.adjust_address(base_bank, src2, base, size * offset * (1 if mode & 1 else -1))
             addr = base if post else adjusted
+            # AU trellis packer backs up A14 by a byte. Model the
+            # halfword bus on these two LDHU only, preserving postincrement.
+            if pc in (0xc14, 0xc30) and op == 0x04 and self.probe_308c is not None:
+                addr &= ~1
             if addr % size:
                 raise ValueError(f"unaligned access at {addr:08x}")
             name = {0x04: "LDHU", 0x14: "LDBU", 0x24: "LDB", 0x34: "STB", 0x44: "LDH", 0x54: "STH", 0x64: "LDW", 0x74: "STW"}[op]
@@ -548,21 +633,31 @@ class CPU:
                     self.probe_reads.append((pc, addr, value))
                     name = f"PROBE {name}"
                 elif size == 4 and self.probe_308c is not None and addr in (0x02030088, 0x0203008c):
-                    prior = next((v for _, a, v in reversed(self.mmio) if a == addr), None)
+                    prior = self.last_mmio_write(addr)
                     if prior is None and addr != 0x0203008c:
                         raise ValueError(f"no guest-written value for {addr:08x}")
                     value = self.probe_308c if prior is None else prior
                     self.probe_reads.append((pc, addr, value))
                     name = f"CONFIG {name}"
-                elif size == 4 and (addr, pc) == (0x02030010, 0x1aa60) and self.probe_308c is not None:
-                    prior = next((v for _, a, v in reversed(self.mmio) if a == addr), None)
+                elif pc == 0x220 and size == 4 and (addr & ~0x1000) in (0x02030180, 0x02030184, 0x02030188) and self.probe_308c is not None:
+                    value = None  # Pipeline drain past the coefficient bank.
+                elif size == 4 and self.probe_308c is not None and (
+                    # At superframe 100 the AU data overlay updates bits
+                    # 16 and 15 of both channels by read-modify-write.
+                    (addr == 0x02090140 and pc in (0x1B2E0, 0x1B310, 0x1B348, 0x1B378)) or
+                    (addr == 0x02090340 and pc in (0x1B2F8, 0x1B328, 0x1B360, 0x1B390)) or
+                    (addr, pc) in ((0x02030010, 0x1aa60), (0x0201048C, 0x196D0), (0x0201088C, 0x1C83C), (0x02090014, 0x3BA0), (0x02090184, 0x3BF0),
+                                   (0x02090010, 0x3B0C), (0x02090084, 0x3B58)) or
+                    (pc == 0x220 and 0x02030100 <= (addr & ~0x1000) < 0x02030180)
+                ):
+                    prior = self.last_mmio_write(addr)
                     if prior is None:
                         raise ValueError(f"no guest-written value for {addr:08x}")
                     value = prior
                     self.probe_reads.append((pc, addr, value))
                     name = f"CONFIG {name}"
                 elif size == 1 and (addr, pc) in ((0x02040014, 0x13220), (0x02040014, 0x132b4), (0x02040014, 0x13308), (0x02040010, 0x12f98)) and self.probe_308c is not None:
-                    prior = next((v for _, a, v in reversed(self.mmio) if a == addr), None)
+                    prior = self.last_mmio_write(addr)
                     if prior is None:
                         raise ValueError(f"no guest-written value for {addr:08x}")
                     value = prior & 255

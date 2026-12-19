@@ -76,6 +76,71 @@ class ResetTests(unittest.TestCase):
         cpu.step()
         self.assertEqual(cpu.reg[1][14], 0x5A)
 
+    def test_training_energy_accumulator(self):
+        data = struct.pack("<3I", *([0x0210D438] * 3))
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][4:6] = [0xffffffff, 1]
+        cpu.reg[1][6] = 1
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4:6], [0, 2])
+        cpu.reg[1][6] = 0xffffffff
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4:6], [0xffffffff, 1])
+        cpu.reg[1][6] = None
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4:6], [None, None])
+
+    def test_training_unsigned_pairs_and_byte_decrement(self):
+        words = (0x02106538, 0x00006920, 0x000039C0, 0x0108A578)
+        data = struct.pack("<4I", *words)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][0:6] = [0, 0x80, 1, 0xffffffff, 2, 0xffffffff]
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4:6], [1, 0])
+        cpu.step()
+        self.assertEqual(cpu.reg[0][:2], [0, 0x10])
+        cpu.step()
+        self.assertEqual(cpu.reg[0][0], 0xffffffff)
+        cpu.reg[0][5] = 0xffffffff
+        cpu.step()
+        self.assertEqual(cpu.reg[0][2:4], [0, 1])
+
+    def test_training_high_product_pair_shift_and_borrow(self):
+        words = (0x020C6080, 0x04202C22, 0x023CD5FA)
+        data = struct.pack("<3I", *words)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][3] = 0xfffe0001
+        cpu.reg[1][8:10] = [0x80000000, 0x80]
+        cpu.reg[1][6], cpu.reg[0][15] = 0, 1
+        cpu.step()
+        cpu.step()
+        self.assertEqual(cpu.reg[0][4], 4)
+        self.assertEqual(cpu.reg[1][8:10], [0, 1])
+        cpu.step()
+        self.assertEqual(cpu.reg[1][4:6], [0xffffffff, 0xff])
+
+    def test_training_coefficient_packet_reads_committed_bank(self):
+        data = struct.pack("<II", 0x02903665, 0)
+        for addr in (0x02030100, 0x02031100):
+            cpu = CPU(parse(fixture([(0x220, len(data), 28, 0)], data)), probe_308c=0)
+            cpu.pc = 0x220
+            cpu.reg[0][4] = addr
+            with self.assertRaisesRegex(ValueError, "no guest-written"):
+                cpu.step()
+            cpu.mmio.extend([(0, addr, 1), (4, addr, 0xfeaa0000)])
+            cpu.step()
+            self.assertEqual(cpu.loads[-1][-1], 0xfeaa0000)
+
+    def test_training_high_half_signedness(self):
+        for op, expected in ((0x180, -65535), (0x280, -65535), (0x380, 65535**2),
+                             (0x780, 65535 * 3)):
+            data = struct.pack("<II", 0x0198c000 | op, 0)
+            cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+            cpu.reg[0][6] = 0xffff0003
+            cpu.step()
+            cpu.step()
+            self.assertEqual(cpu.reg[0][3], expected & 0xffffffff)
+
     def test_fft_arithmetic_keeps_40_bit_sign_and_preserves_unknown(self):
         words = (0x052D4478, 0x0529ED20, 0x03B0007A, 0x00040362)
         data = struct.pack("<4I", *words)
@@ -253,6 +318,115 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(peer.emit((100,) * 512, 5, 2208000), (-100,) * 512)
         self.assertEqual(peer.emit((100,) * 512, 11, 2208000), (100,) * 512)
 
+    def test_native_showtime_arithmetic(self):
+        for opcode, left, right, result in (
+                (0x460, 0x12340000, 0x12340001, 0x0000ffff),
+                (0xae0, (4 << 5) | 24, 0x0fe00000, 0xfe),
+                (0xbe0, (4 << 5) | 24, 0x0fe00000, 0xfffffffe),
+                (0xdd8, None, 0x12345678, 0xedcba987)):
+            with self.subTest(opcode=opcode):
+                src = 1 if left is not None else 31
+                data = struct.pack("<I", (2 << 18) | (src << 13) | opcode)
+                cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+                cpu.reg[0][1:3] = [left, right]
+                cpu.step()
+                self.assertEqual(cpu.reg[0][0], result)
+
+    def test_showtime_superframe_100_register_readback(self):
+        for addr, pc in ((0x02090140, 0x1b2e0), (0x02090340, 0x1b2f8)):
+            with self.subTest(addr=addr):
+                cpu = CPU(parse(fixture([(0, 4, 28, 0)])), probe_308c=0)
+                cpu.pc = pc
+                cpu.reg[1][4] = addr
+                load = 0x029002e6  # LDW *B4,B5
+                with self.assertRaisesRegex(ValueError, "no guest-written value"):
+                    cpu.word(load)
+                cpu.mmio.extend([(0xe090, addr, 0x0380c1c8), (pc - 4, addr, 0x0381c1c8)])
+                cpu.word(load)
+                self.assertEqual(cpu.probe_reads[-1], (pc, addr, 0x0381c1c8))
+                with self.assertRaisesRegex(ValueError, "unmodeled read"):
+                    cpu.word(load)
+
+    def test_showtime_delay_and_dma(self):
+        from types import SimpleNamespace
+        from gdmt_init import Profile
+        from tools.ar7.line import Showtime
+        central = SimpleNamespace(profile=Profile(), final=None, stm=False, mode=3)
+        bench = Showtime(central, 4)
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0)
+        self.assertEqual(bench.input(cpu, (1,)), (1,))
+        central.final = "C-SHOWTIME"
+        rx = [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)]
+        tx = [(0, 0x02090080, 0x8000e901), (0, 0x02090084, 0x80000023)]
+        for i in range(1, 80):
+            self.assertEqual(bench.input(cpu, (i + 1,)), (i,))
+            writes = [] if i in (1, 70) else rx
+            if 11 <= i < 79:
+                writes = writes + tx
+            bench.service(cpu, writes, 115 if i <= 10 else 116)
+        self.assertEqual((bench.rx_frames, bench.tx_frames), (77, 68))
+        self.assertEqual(set(cpu.ram_bytes), set(range(0x8000e901, 0x8000e924)))
+        with self.assertRaisesRegex(ValueError, "lost Showtime"):
+            bench.service(cpu, [], 117)
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            bench.service(cpu, tx[1:], 116)
+        bench.input(cpu, (81,))
+        with self.assertRaisesRegex(ValueError, "cadence"):
+            bench.service(cpu, [], 116)
+
+    def test_showtime_numbered_downstream(self):
+        from types import SimpleNamespace
+        import atm
+        from gdmt_init import Profile, traffic
+        from tools.ar7.line import Showtime
+        bench = Showtime(SimpleNamespace(profile=Profile()), 4)
+        source, cells = atm.CellSource(lead_in=8), traffic(35, None)
+        for i in range(1, 101):
+            bench.rx_frames = i
+            bench.receive(bytes(238) if i <= 32 else bench.take(source, cells, 238))
+        self.assertGreater(bench.report()["cells"], 100)
+        self.assertEqual(bench.report()["cell_state"], "SYNC")
+        self.assertEqual((bench.damaged, bench.errors), (0, 0))
+        block = bytearray(bench.take(source, cells, 238))
+        block[20] ^= 1
+        bench.receive(block)
+        self.assertEqual(bench.errors, 1)
+
+    def test_showtime_fft_headroom_and_initial_scrambler(self):
+        from gdmt_data import Scrambler
+        from ghs_negotiation import AnnexA
+        from tools.ar7.line import TrainingPeer
+        peer = TrainingPeer(AnnexA.R_ACK1 | AnnexA.ATM)
+        peer.central.cp_tx = True
+        peer.central.final = "C-SHOWTIME"
+        peer.tx = iter([((0.0,) * 32 + (3.0,) + (0.0,) * 511, None)])
+        self.assertEqual(fft_bank(peer.emit())[:2], (375, 0))
+        descrambler = Scrambler(descramble=True)
+        descrambler.state = peer.central.interleaved_rx_seed
+        self.assertEqual(descrambler(bytes.fromhex("000042")), bytes(3))
+
+    def test_showtime_verification_requires_sync_and_clean_crcs(self):
+        from types import SimpleNamespace
+        from gdmt_init import Profile
+        from tools.ar7.line import Showtime
+        stats = dict(cells=80, cell_state="SYNC", hec_errors=0, damaged_cells=0,
+                     crc_errors=0, crc_checked=2, uncorrectable=0, sequence_gaps=0)
+        central = SimpleNamespace(profile=Profile(), showtime_exit=None, data=stats,
+                                  maintenance=SimpleNamespace(_sync_hits=3))
+        bench = Showtime(central, 3)
+        bench.symbols = 217
+        bench.receiver.user_cells = 500
+        bench.receiver.state = "SYNC"
+        self.assertEqual(bench.outcome(), "sustained Showtime")
+        for key in ("crc_errors", "uncorrectable", "sequence_gaps", "damaged_cells", "hec_errors"):
+            stats[key] = 1
+            self.assertIn("failed", bench.outcome())
+            stats[key] = 0
+        central.maintenance._sync_hits = 2
+        self.assertIn("failed", bench.outcome())
+        central.showtime_exit = (1, "C-SILENT1", "loss")
+        self.assertEqual(bench.outcome(), "incomplete Showtime")
+
     def test_l_unit_register_xor_in_native_crc(self):
         data = struct.pack("<I", 0x00100DF8)  # XOR .L1 A0,A4,A0
         cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
@@ -290,6 +464,63 @@ class ResetTests(unittest.TestCase):
         bad[12] = 0x81  # Voiceband procedure is outside this bench's profile.
         with self.assertRaises(ValueError):
             decode_modes(bad)
+
+    def test_rate_crc_branch_interrupts_multicycle_nop(self):
+        data = struct.pack("<I", 0x6000)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.branch = [(0x1a9c4, 3)]
+        cpu.step()
+        self.assertEqual((cpu.pc, cpu.cycles), (0x1a9c4, 3))
+
+    def test_training_prefix_preserves_symbol_clock(self):
+        from tools.ar7.line import TrainingPeer
+        from ghs_negotiation import AnnexA
+        peer = TrainingPeer(AnnexA.R_ACK1 | AnnexA.ATM)
+        peer.central.cp_tx = True
+        peer.tx = iter([((0.5,) * 32 + (0.25,) * 512, "prefixed")])
+        self.assertEqual(peer.emit(), (4000,) * 512)
+        self.assertEqual(peer.down.taken, 544)
+        data = tuple(range(128))
+        peer.observe(data[-8:] + data)
+        self.assertEqual(peer.written, 544)
+        samples = peer.up.read(544)
+        self.assertEqual(samples[:32], samples[-32:])
+
+    def test_502t_final_ack_and_training_handoff(self):
+        from ghs import Signal, unframe
+        from gdmt_training import C_QUIET, r_reverb
+        peer = CapabilityPeer(8)
+        peer.observe(0, Signal.SILENCE)
+        peer.observe(1, Signal.R_TONE)
+        peer.observe(403, Signal.R_FLAG)
+        for frame, payload in ((2011, "0301b50054535443000080808089d1d1"),
+                               (3803, "1001"), (5467, "000180808081d1")):
+            peer.receive_segment(frame, bytes.fromhex(payload), "A")
+        self.assertEqual(unframe(bytes(peer.wire[-9:])), bytes.fromhex("1001"))
+        end = peer.changed + 64 * len(peer.wire)
+        self.assertEqual(end, 6043)
+        peer.observe(end - 1, Signal.SILENCE)
+        peer.observe(end, None)
+        self.assertIsNone(peer.clear_at)
+        peer.observe(end + 1, None, galf=True)
+        peer.observe(end + 127, Signal.SILENCE)
+        self.assertIsNone(peer.training)
+        peer.observe(end + 128, Signal.SILENCE)
+        training = peer.training
+        quiet = (0,) * 512
+        for i in range(C_QUIET):
+            self.assertEqual(peer.emit(quiet, end + 128 + i, 2208000), quiet)
+            training.observe((0,) * 128)
+        self.assertEqual(training.emit(), waveform("pilot", 2208000, 12000))
+        self.assertIsNone(training.central.sync)
+        upstream = tuple(round(x * 8192) for x in r_reverb()[::4])
+        for _ in range(16):
+            training.observe(upstream)
+            training.emit()
+        self.assertIsNotNone(training.central.sync)
+        self.assertIn("C-QUIET3A", [label for _, label in training.central.trace])
+        with self.assertRaisesRegex(ValueError, "missing native"):
+            training.observe(())
 
     def test_upstream_clr_needs_a_complete_leading_flag_run(self):
         from ghs import Signal, frame
@@ -330,6 +561,19 @@ class ResetTests(unittest.TestCase):
             cpu.reg[1][8] = value
             cpu.step()
             self.assertEqual(cpu.reg[1][4], expected)
+
+    def test_training_ssub_cross_paths_and_unknown_pipeline_input(self):
+        data = struct.pack("<III", 0x04A531F8, 0x008493F8, 0x00A42278)
+        cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+        cpu.reg[0][9], cpu.reg[1][9] = 0x80000000, 1
+        cpu.step()
+        self.assertEqual(cpu.reg[0][9], 0x80000000)
+        cpu.reg[1][4], cpu.reg[0][1] = 8, 3
+        cpu.step()
+        self.assertEqual(cpu.reg[0][1], 5)
+        cpu.reg[0][9] = None
+        cpu.step()
+        self.assertIsNone(cpu.reg[0][1])
 
     def test_sadd_signed_sum_and_delayed_sticky_saturation(self):
         data = struct.pack("<III", 0x0314F27A, 0, 0x008003A2)
@@ -502,6 +746,13 @@ class ResetTests(unittest.TestCase):
                              and "unknown" in op for pc, _, op in cpu.trace))
         transfer = request(cpu)
         self.assertEqual((transfer.window, len(transfer.payload)), (0x5000, 0x4820))
+        from copy import deepcopy
+        from tools.ar7.overlay import deliver_overlay
+        resumed = deepcopy(cpu)
+        self.assertEqual(deliver_overlay(resumed), 1)
+        self.assertEqual(resumed.program(transfer.dst, len(transfer.payload)), transfer.payload)
+        with self.assertRaises(ValueError):
+            deliver_overlay(resumed)
         control, held = complete(cpu, transfer, False)
         finished, delivered = complete(cpu, transfer, True)
         self.assertEqual(held, replies)

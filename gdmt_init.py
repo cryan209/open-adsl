@@ -760,6 +760,7 @@ class Endpoint:
         self.trace = trace
         self._maintenance = None
         self.down_pilot_tolerance_db = 0.0
+        self.interleaved_rx_seed = 0
         self.stm = False            # STM rather than ATM transport (from G.hs).
         self.rx_pos = self.tx_time = 0
         self.rx_time = 0
@@ -939,6 +940,7 @@ class Endpoint:
         m = self.maintenance
         m.start_receive(config, table)
         deframer = gdmt_data.Deframer(config)
+        deframer.buffers["interleaved"].descrambler.state = self.interleaved_rx_seed
         self.rx_config = config
         self.rx_frame_times = {}        # {buffer: {frame: sample time it leaves the deframer}}
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
