@@ -324,13 +324,13 @@ Following each `CmdPnt` script to its first wait, exit or backward jump gives:
 
 At 952 kbaud the `CmdPnt` entries for 13, 16 and 22 are empty, so `ParamXCVR` returns 6 (`ATT_NOT_SUPPORTED`). There is no 136 kbaud choice, so that rate returns 5.
 
-So 14 and 17 are an off/on pair on bit 15 of word `0x27`, and 13 and 16 reduce to that pair at 680 kbaud. On a CO port, 13 and 15 are a save and restore pair around a restart.
+So 14 and 17 clear and set bit 15 of word `0x27`, and 13 and 16 reduce to those at 680 kbaud. On a CO port, 13 and 15 are a save and restore pair around a restart. [Bit 15 of word `0x27`](#bit-15-of-word-0x27) explains what the 14/17 rows lead into.
 
 Seven `CmdPnt` entries have scripts that no request selects: 14, 15, 18, 19, 20, 32 and 33. Entries 32 (a:1041, CO) and 33 (a:1201, CPE) are the pre-standby scripts: each sends a register, sets `ATT_PRE_STBY_OP` and passes. Together with the standby bit-field and the standby states the host can print, this suggests the chip supports a standby mode that this host never requests. Whether 14/17 or 13/16 are its "go standby" and "wake" requests is a guess the code doesn't settle.
 
 Still open:
 - which state words the chip reports, since the chip's own microcode decides;
-- what bit 15 of word `0x27` does.
+- what the chip's microcode does when bit 15 of word `0x27` changes.
 
 The ATT identifiers do not appear in any public document this search found. The closest is the ANSI T1 RADSL technical report ([T1.TR.59](https://www.csd.uoc.gr/~hy530/docs/RADSL.pdf)), which does not define them.
 
@@ -358,7 +358,32 @@ The variable numbers come from `ParamTXLevel`, `ParamRmtTXPwr`, `ParamInitiate`,
 - requests 13 and 16 clear it, and request 24 writes `0x8000` and zeroes variable 96;
 - request 13's reload (a:1129, and a:1228 on a CPE) writes variable 96 into `0x2c`, the baud-rate word, so the restarted chip is offered the rate it last trained at.
 
-**Word `0x27` is only ever written, never read.** The CO startup fills it from the CP filter bit-field (a:219): `0x20` for `ATT_UPSTREAM_TX_2` (25 kHz) or 0 for the 35 kHz filter. The CPE startup never writes it. No `MEMR` row and no status request reads it back. Requests 14 and 17 overwrite it with 0 and `0x8000` on either role, and request 13's reloads (a:1127, a:1226) clear it. So bit 5 is the upstream filter the CO should expect. What bit 15 does isn't shown anywhere in the host.
+**Word `0x27` is only ever written, never read.** The CO startup fills it from the CP filter bit-field (a:219): `0x20` for `ATT_UPSTREAM_TX_2` (25 kHz) or 0 for the 35 kHz filter. The CPE startup never writes it. No `MEMR` row and no status request reads it back. Requests 14 and 17 overwrite it with 0 and `0x8000` on either role, and request 13's reloads (a:1127, a:1226) clear it. So bit 5 is the upstream filter the CO should expect.
+
+### Bit 15 of word `0x27`
+
+Bit 15 is a command to a chip that is already running. Four facts from the scripts:
+
+1. **Only one pair of rows on each role sets or clears it.** The rows are a:1168/a:1169 on the CO and a:1261/a:1262 on the CPE. The first row of each pair writes 0 and is the entry for request 14, and for 13 and 22 at 680 kbaud. The second writes `0x8000` and is the entry for request 17, and for 16 at 680 kbaud.
+2. **The chip picks the next row.** After each write the row's argument hands over to the chip and waits. `GetNextState` then reads the chip's answer for the next row. Apart from the `0x7f` doorbell, which is always written with `0x8000`, `0x27` is the only word any script writes and then waits on. Every other parameter word is just set before the doorbell rings.
+3. **Only the chip can continue the sequence.** No script row jumps to a:1169, a:1170, a:1262 or a:1263. The rows after a:1168 run only if the chip answers with a:1169 and then a:1170 (a:1262 and a:1263 on the CPE).
+4. **The continuation resumes data mode without training.** At a:1170 and a:1263 the script:
+   - reads words `0x1f`–`0x20` into variable 104, which status 28 returns;
+   - reloads part of the IPU code;
+   - on the CO, reads all 36 words of the memory-15 block back (a:1172–1178), and writes `0x40` to word `0x69` if `FIX_BIT` is set;
+   - rings the doorbell.
+
+   The rows after that load the rest of the code and write the constellation and margin words. Then a:1192 jumps to a:292 and a:1281 jumps to a:686. Those are the points in each startup just after training, so handshake and training are skipped.
+
+So clearing bit 15 stops something in the running chip, and setting it again asks the chip to resume. The script then brings the line back up on the saved settings without retraining. This is the most likely reading, but what the microcode actually does with the bit is in the chip, not in the host.
+
+The CO's restore at a:1172–1178 drifts from request 13's save in the same way as request 15's, and for longer. It reads `0x50`–`0x58` as nine consecutive variables 108–124, so `0x52`–`0x58` each land one variable early:
+- `FIX_BIT` gets `PWR_DN`;
+- `PWR_DN` gets the standby setting;
+- standby, clock and line driver each get the next one;
+- the CP-filter variable gets the remote margin.
+
+Only `0x59` (the CO filter) matches again. At 680 kbaud request 13 enters at a:1168 and saves nothing, so this restore reads whatever an earlier 340 kbaud request 13 left in memory 15.
 
 ### Saving and restoring the startup variables
 

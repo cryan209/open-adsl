@@ -376,6 +376,28 @@ def accesses(symbols: dict[str, bytes], memory: int, address: int) -> list[tuple
             if (m, a) == (memory, address)]
 
 
+def waited_writes(symbols: dict[str, bytes]) -> list[tuple[str, int, int, int, str]]:
+    """(set, row, memory, address, what) for every chip write whose row then
+    waits, so that the chip itself picks the next row."""
+    out = []
+    for s in SETS:
+        if f"CmdTable_{s}" not in symbols:
+            continue
+        cmds = commands(symbols[f"CmdTable_{s}"])
+        out += [(s, r, m, a, what) for r, kind, m, a, what in word_moves(symbols, s)
+                if kind == "write" and cmds[r][2] in WAITS]
+    return out
+
+
+def resume_restore(symbols: dict[str, bytes]) -> tuple[int, dict[int, int]]:
+    """The CO row after request 17's 0x27 write, and the {memory 15 address:
+    variable} map it reads back. Only the chip's next-state answer leads there."""
+    row = entries(symbols["CmdPnt_tbl"])[REQUEST_CMDPNT[17][0]][0] + 1
+    rows = reached(commands(symbols["CmdTable_a"]), row)
+    return row, {a: int(what.split()[1]) for _, k, m, a, what in word_moves(symbols, "a", rows)
+                 if k == "read" and m == 15}
+
+
 def save_and_restore(symbols: dict[str, bytes]) -> tuple[dict[int, int], dict[int, int]]:
     """{memory 15 address: variable} written by request 13's CO script and read
     back by request 15's CO script."""
@@ -545,6 +567,16 @@ def main():
                 if saved.get(a) != restored.get(a):
                     print(f"    0x{a:x}: saved from {variable_name(saved[a]) if a in saved else '-'}, "
                           f"restored into {variable_name(restored[a]) if a in restored else '-'}")
+            waited = {}
+            for s, r, m, a, what in waited_writes(symbols):
+                waited.setdefault((m, a), []).append(f"{s}:{r}={what}")
+            print("  chip writes the script then waits on: " + "; ".join(
+                f"memory {m} word 0x{a:02x} x{len(v)}" + ("" if len(v) > 8 else f" ({' '.join(v)})")
+                for (m, a), v in sorted(waited.items())))
+            row, back = resume_restore(symbols)
+            off = [a for a in saved if back.get(a) != saved[a]]
+            print(f"  a:{row} (after request 17's wait) reads memory 15 words 0x{min(back):x}-0x{max(back):x} back; "
+                  f"differs from the save at " + ", ".join(f"0x{a:x}" for a in off))
             print("  YAT entries followed to their first wait, exit or backward jump:")
             for i, row, s, path in states(symbols):
                 print(f"    {i:2} {s}:{row:<5} {describe(s, path)}")

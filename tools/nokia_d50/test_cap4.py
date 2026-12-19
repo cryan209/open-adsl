@@ -289,6 +289,28 @@ class Cap4ArchiveTests(unittest.TestCase):
         self.assertEqual([(saved[a], restored[a]) for a in (0x52, 0x53, 0x54)], [(114, 112), (116, 114), (118, 116)])
         self.assertEqual(sorted(set(saved) - set(restored)), list(range(0x55, 0x5a)))
 
+    def test_bit_15_of_0x27_is_a_chip_command(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        waited = cap4.waited_writes(symbols)
+        # Besides the 0x7f doorbell, 0x27 is the only word written before handing over to the chip.
+        self.assertEqual({(m, a) for _, _, m, a, _ in waited}, {(5, 0x27), (5, 0x7f)})
+        self.assertEqual([(s, r, w) for s, r, m, a, w in waited if a == 0x27],
+                         [("a", 1168, "0x0000"), ("a", 1169, "0x8000"),
+                          ("a", 1261, "0x0000"), ("a", 1262, "0x8000")])
+        cmdpnt = cap4.entries(symbols["CmdPnt_tbl"])
+        self.assertEqual([cmdpnt[n][0] for n in (42, 36, 43, 37)], [1168, 1169, 1261, 1262])
+        # No script row leads past the toggles: only the chip's next-state answer can.
+        cmds = cap4.commands(symbols["CmdTable_a"])
+        self.assertFalse({arg for _, _, arg in cmds} & {1169, 1170, 1262, 1263})
+        row, back = cap4.resume_restore(symbols)
+        self.assertEqual(row, 1170)
+        self.assertIn(cmds[cap4.reached(cmds, row)[-1]][2], cap4.WAITS)   # the a:1181 doorbell
+        # After that, the rows rejoin each startup after training.
+        self.assertEqual((cmds[1192][2], cmds[1281][2]), (292, 686))
+        saved, _ = cap4.save_and_restore(symbols)
+        self.assertEqual(sorted(back), list(range(0x36, 0x5a)))
+        self.assertEqual([a for a in saved if back[a] != saved[a]], list(range(0x52, 0x59)))
+
 
 if __name__ == "__main__":
     unittest.main()
