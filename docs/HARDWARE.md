@@ -115,3 +115,114 @@ direction of payload affected. An acknowledged change only counts as applied
 at the switching boundary. A repeated ACK after a retry is counted separately
 as `ack_repeated`. A conflicting request counts as `refused`. Compare the two
 endpoints separately to avoid counting each successful change twice.
+
+## First physical 502T check
+
+Use a stock DSL-502T that supports G.dmt Annex A. Record its hardware
+revision and exact installed firmware before the test; the downloaded NZ
+Rev A image is a research fixture, not a flashing recommendation. Use an
+isolated local pair, never a connected telco pair.
+
+1. **Establish a hardware control.** On a stock lab DSLAM, choose Annex A,
+   G.dmt and a single ATM PVC with matching VPI/VCI and encapsulation.
+   Capture negotiated rates and line error counters, then confirm data
+   both directions. A DSL LED alone does not verify the ATM configuration.
+2. **Prove the sample interface.** Start with a passive isolated differential
+   capture of the stock control. Before transmitting, verify the line
+   interface's isolation, receive/transmit gain, polarity, clipping and
+   timebase in a local loopback. The software represents full-band G.dmt
+   Annex A downstream at 2.208 MS/s; do not substitute voice-rate audio.
+3. **Replace only the exchange side.** Hold the 502T, pair and ATM settings
+   constant. Try three cold starts and one deliberate loss-of-signal followed
+   by retrain. Save the actual handshake, negotiated rate, and frame/ATM
+   errors. Check independent pseudorandom payloads byte-for-byte in both
+   directions before and after retrain.
+
+The OpenADSL PHY currently lacks a verified duplex ADC/DAC connection to
+a line interface, so step 3 is not runnable with the repository alone.
+
+## CPU budget before a copper test
+
+The optional native library accelerates the host DSP without changing how the
+Nokia firmware participates in training. Reproduce the 4 MiB downstream /
+1 MiB upstream PCM run (Python 3.9+, Unicorn and an R04 fixture):
+
+```sh
+cargo build --release --manifest-path native/Cargo.toml
+rom=specs/pdfs/dsl-cpe/local/legacy/nokia/mrouter/Gx1x2230.R04
+python3 -m tools.nokia.transfer_bench "$rom" \
+  --down-bytes 4194304 --up-bytes 1048576 --superframes 650
+```
+
+Set `OPEN_ADSL_NATIVE=0` for the Python reference. The benchmark verifies
+the ordered AAL5 packets, CRC/error counters and full payload hashes. On the
+Mac, 650 Showtime superframes (~11.05 s on the line) plus initialization
+ran in 33 s with the Rust kernels versus 386 s without them; both passed
+at 7,616/1,024 kbps with the same hashes. These are offline two-endpoint
+measurements, not I/O deadline or interoperability results. The fixture
+uses the lab-only Nokia pilot tolerance.
+
+Pass `--cpu-budget` to measure steady-state CPU time by 69-symbol block.
+The fused coded transmitter keeps the spectrum and PSD statistics in Rust;
+the clipping and arbitrary-clock paths still use the reference interface.
+Before the native AAL5 CRC, the exchange-side TX+RX mean was 16.70 ms per
+17 ms block (p95 24.58 ms). With the native CRC the mean was 10.68 ms
+(p95 11.05 ms, max 11.56 ms; 0/649 measured blocks over budget). The
+software remote endpoint is still slower than real time. This excludes
+simulated line processing, the first block, hardware I/O and scheduler
+waits. It does not prove continuity on copper.
+
+For copper, measure the exchange-side processing separately: timestamp
+full-duplex sample blocks on the converter side and check both the latency
+distribution and dropped/late blocks. A fast offline run alone cannot show
+that the system will meet those deadlines.
+
+### Paced exchange-side PCM replay
+
+The paced fixture first captures a successful Nokia-assisted test, then
+replays only the ATU-C at the sample rate. It verifies the received AAL5
+packets and compares every transmitted PCM sample with the unpaced
+reference. A separate firmware or remote modem does not run inside the
+paced loop.
+
+```sh
+python3 -m tools.nokia.pace_bench "$rom" \
+  --down-bytes 4194304 --up-bytes 1048576 --superframes 650 \
+  --block-symbols 17 --buffer-blocks 2 --wake-guard-us 1600
+```
+
+On the Mac, all 2,640 blocks met the 8.377 ms simulated deadline at a
+4.188 ms release interval (p95 2.607 ms, max 3.633 ms to completion).
+The 24,406,016 downstream samples and 1 MiB of upstream payload matched
+exactly. A separate plain-sleep 17 ms single-block run missed one deadline
+despite matching both directions.
+
+The harness models bounded deadlines; if it misses, it logs the miss and
+still replays the captured block for comparison. It has no independent
+hardware producer, sink, DMA, real clock mismatch, or paced G.hs/ADSL
+training. The wake guard busy-spins briefly to reduce timer wake delay;
+it is a bench setting, not a device driver. Next test a real bounded
+queue with an independent sample clock before using a live copper pair.
+
+### Bounded duplex queue replay
+
+Use `--duplex` to give the virtual converter its own absolute sample
+clock. The converter releases captured PCM into one bounded queue and
+consumes sequential DSP output from a second bounded queue after the
+configured block delay. Outbound PCM is hashed on both sides and the
+same streaming upstream AAL5 receiver still verifies packets. A full
+input queue drops new input; the worker stops decoding upon a sequence
+gap. Late output is not used to conceal a missed sample block.
+
+```sh
+python3 -m tools.nokia.pace_bench "$rom" --duplex --block-symbols 17 \
+  --buffer-blocks 3 --wake-guard-us 300
+# Expected to exit nonzero: hold the worker for eight sample periods.
+python3 -m tools.nokia.pace_bench "$rom" --duplex --block-symbols 17 \
+  --buffer-blocks 3 --wake-guard-us 300 --stall-block 100 --stall-periods 8
+```
+
+The independent virtual-device and DSP threads still share a process and
+Python's GIL. This test measures observed loss at the queue boundary and
+separately reports DSP thread CPU and wall time; it does not establish
+real hardware, DMA, analog clock recovery, or physical-copper timing.

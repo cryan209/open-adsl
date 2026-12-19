@@ -20,6 +20,7 @@ import random
 
 import annex_b
 import dmt
+import trellis
 from bitloading import UNITY
 from gdmt_training import (DOWN_PSD, DOWN_TONE_POWER, PILOT_LEVEL, TONE_HZ,
                            UP_PSD, UP_TONE_POWER, c_reverb_bins, pseudo_random, qam4_bins)
@@ -128,6 +129,7 @@ class TransmitMonitor:
         self.sync = {}
         self.sync_symbols = 0
         self.table = None
+        self.native_tx = None
         self.g_sync = None
         self._past_violations = {}
         self.clip_db = clip_db
@@ -142,15 +144,31 @@ class TransmitMonitor:
         power = sum((self.scale * e.gain / UNITY) ** 2 for e in table if e.gain)
         return 10 ** (self.clip_db / 20) * math.sqrt(power)
 
-    def data_symbol(self, bins, table, samples):
-        if self.table != table:
+    def _start_data(self, table):
+        if self.table is not table and self.table != table:
             if self.table is not None:
                 self._past_violations.update(dict.fromkeys(self._allocation_report()["violations"]))
             self.table = table
             self.data, self.sync = {}, {}
+            self.native_tx = None
             self.data_symbols = self.sync_symbols = 0
         self.data_symbols += 1
+
+    def data_symbol(self, bins, table, samples):
+        self._start_data(table)
         return self._observe(bins, samples, self.data)
+
+    def coded_symbol(self, frame, table, pilot):
+        """Fast unclipped path; the caller checks native and clock availability."""
+        self._start_data(table)
+        if self.native_tx is None:
+            self.native_tx = trellis.WaveformTransmitter(table, self.scale, pilot)
+        samples = self.native_tx(frame)
+        peak, squares = self.native_tx.stats
+        self.peak = max(self.peak, peak)
+        self.square_sum += squares
+        self.samples += len(samples)
+        return samples
 
     def sync_symbol(self, bins, samples):
         self.sync_symbols += 1
@@ -176,6 +194,10 @@ class TransmitMonitor:
 
     def psd(self, which="data"):
         acc, n = (self.data, self.data_symbols) if which == "data" else (self.sync, self.sync_symbols)
+        if which == "data" and self.native_tx is not None:
+            acc = dict(acc)
+            for k in self.native_tx.loaded:
+                acc[k] = acc.get(k, 0.0) + self.native_tx.power[k]
         return {k: self.rules.dbm_hz(p / n) for k, p in acc.items()} if n else {}
 
     def _allocation_report(self):

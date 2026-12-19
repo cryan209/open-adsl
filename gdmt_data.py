@@ -496,6 +496,11 @@ def _interleave_geometry(lengths, depth):
     return lengths[0], (0,)
 
 
+def _native_interleave(width, depth, lengths):
+    # Bound native buffers, retain Python for unusual synthetic geometries.
+    return dmt.native() if width <= 255 and depth <= 1024 and min(lengths) > 0 else None
+
+
 class Interleaver:
     """Byte i of each codeword is delayed by (D-1)·i bytes (7.6.3).
 
@@ -515,6 +520,11 @@ class Interleaver:
         self.slots = {}
         self.codeword = 0
         self.next_slot = 0
+        self._native = _native_interleave(self.width, self.depth, self.lengths)
+        if self._native is not None:
+            self._pads = bytes(self.pads)
+            self._ring = (ctypes.c_uint8 * ((self.depth + 1) * self.width))()
+            self._out = ctypes.create_string_buffer(self.width)
 
     def dummy(self, t):
         i = t * self.inverse_depth % self.width
@@ -526,6 +536,13 @@ class Interleaver:
         pad = self.pads[self.codeword % len(self.pads)]
         if len(codeword) != self.width - pad:
             raise ValueError("wrong codeword length")
+        if self._native is not None:
+            count = self._native.oa_gdmt_interleave(
+                bytes(codeword), self.width, self.depth, self.inverse_depth,
+                len(self.pads), self._pads, self.codeword, self._ring, self._out)
+            self.codeword += 1
+            self.next_slot = self.codeword * self.width
+            return self._out[:count]
         base = self.codeword * self.width
         for i, byte in enumerate(codeword, pad):
             self.slots[base + self.depth * i] = byte
@@ -549,6 +566,28 @@ class Deinterleaver:
         self.erased = set()
         self.next_slot = 0
         self.next_codeword = 0
+        self._native = _native_interleave(self.width, self.depth, self.lengths)
+        if self._native is not None:
+            self._pads = bytes(self.pads)
+            self._ring = (ctypes.c_uint8 * ((self.depth + 1) * self.width))()
+            self._flags = (ctypes.c_uint8 * (self.depth + 1))()
+            self._positions = (ctypes.c_size_t * 2)()
+
+    def _push_native(self, data, erased):
+        n = len(data)
+        # Each width*len(pads) line slots contains at least min(lengths)
+        # data bytes per row. Include one partial period at the boundary.
+        cap = n // min(self.lengths) + len(self.pads) + 2
+        out = ctypes.create_string_buffer(cap * self.width)
+        flags = (ctypes.c_uint8 * cap)()
+        first = self.next_codeword
+        count = self._native.oa_gdmt_deinterleave(
+            n, data, erased, self.width, self.depth, self.inverse_depth,
+            len(self.pads), self._pads, self._ring, self._flags, self._positions,
+            cap, out, flags)
+        self.next_slot, self.next_codeword = self._positions
+        return [(out[j * self.width + self.pads[(first + j) % len(self.pads)]:
+                     (j + 1) * self.width], bool(flags[j])) for j in range(count)]
 
     def push(self, data):
         """Accept line bytes; return the codewords that are now complete."""
@@ -556,6 +595,8 @@ class Deinterleaver:
 
     def push_with_erasures(self, data, erased=False):
         """Return completed codewords with a flag for missing line bytes."""
+        if self._native is not None:
+            return self._push_native(bytes(data), erased)
         data = iter(data)
         while True:
             t = self.next_slot

@@ -334,6 +334,55 @@ class NativeG992Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             trellis.encode_bits(1 << 4000, table)
 
+    def test_coded_waveform_and_psd(self):
+        from bitloading import Entry
+        from psd import TransmitMonitor
+        from trellis import data_bits, encode
+
+        rng = random.Random(561)
+        for pilot in (None, 64):
+            fast = TransmitMonitor("C" if pilot else "R", 0.2)
+            reference = TransmitMonitor(fast.rules.side, 0.2)
+            fast.g_sync = reference.g_sync = 1.0
+            for usable in (30, 99, 179):
+                loading = [Entry(rng.choice((0, 2, 6, 9, 13, 15)), rng.randrange(0, 1000))
+                           for _ in range(200)]
+                loading = loading[:usable] + [Entry(0, 512)] * (200 - usable)
+                loading[0] = Entry(3, 462)
+                need = data_bits({k: e.bits for k, e in enumerate(loading, 1)})
+                loading[0] = Entry(3 + (-need) % 8, 462)
+                table = tuple(loading)
+                for _ in range(9):
+                    frame = rng.randbytes((need + 7) // 8)
+                    pcm = fast.coded_symbol(frame, table, pilot)
+                    previous = dmt.use_native(False)
+                    try:
+                        bins = encode(frame, table)
+                        if pilot is not None:
+                            bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
+                        expected = reference.data_symbol(
+                            bins, table, dmt.with_prefix(dmt.synthesize(bins, 0.2)))
+                    finally:
+                        dmt.use_native(previous)
+                    self.assertEqual([v.hex() for v in pcm], [v.hex() for v in expected])
+                self.assertEqual(fast.psd().keys(), reference.psd().keys())
+                for k, p in fast.psd().items():
+                    if p == -math.inf:
+                        self.assertEqual(p, reference.psd()[k])
+                    else:
+                        self.assertAlmostEqual(p, reference.psd()[k], delta=1e-12)
+                self.assertEqual(fast.report(), reference.report())
+
+    def test_aal5_crc(self):
+        from aal5 import MAX_PDU, crc32
+
+        rng = random.Random(48)
+        self.assertEqual(crc32(b"123456789"), 0xFC891918)
+        for size in (0, 1, 47, 48, 576, 1500, 4096, MAX_PDU):
+            data = rng.randbytes(size)
+            native, reference = both(lambda: crc32(data))
+            self.assertEqual(native, reference, size)
+
     def test_reed_solomon_and_crc(self):
         import gdmt_data
         import rs
@@ -473,6 +522,43 @@ class NativeG992Tests(unittest.TestCase):
             return reads, link.rng.getstate(), link.taken
         a, b = both(go)
         self.assertEqual(a, b)
+
+
+@unittest.skipUnless(BUILT, "native kernels not built")
+class NativeGdmtInterleaverTests(unittest.TestCase):
+    def test_streaming_interleavers_match_reference(self):
+        from gdmt_data import Deinterleaver, Interleaver
+
+        for lengths, depth in (((1,), 1), ((30,), 16), ((187, 184), 64),
+                               ((32, 9), 8), ((10,), 511), ((14,), 9)):
+            with self.subTest(lengths=lengths, depth=depth):
+                rng = random.Random(129)
+                previous = dmt.use_native(False)
+                try:
+                    tx = Interleaver(lengths, depth)
+                    ref = Deinterleaver(lengths, depth)
+                finally:
+                    dmt.use_native(previous)
+                fast = Deinterleaver(lengths, depth)
+                fast_tx = Interleaver(lengths, depth)
+                self.assertIsNotNone(fast._native)
+                self.assertIsNotNone(fast_tx._native)
+                wire = bytearray()
+                for j in range(depth + 24):
+                    word = bytes(rng.randrange(256) for _ in range(lengths[j % len(lengths)]))
+                    block = tx.push(word)
+                    self.assertEqual(fast_tx.push(word), block)
+                    wire.extend(block)
+                offset = 0
+                while offset < len(wire):
+                    n = rng.randrange(0, 3 * max(lengths) + 1)
+                    erased = rng.randrange(5) == 0
+                    data = wire[offset:offset+n]
+                    self.assertEqual(fast.push_with_erasures(data, erased),
+                                     ref.push_with_erasures(data, erased))
+                    self.assertEqual((fast.next_slot, fast.next_codeword),
+                                     (ref.next_slot, ref.next_codeword))
+                    offset += n
 
 
 if __name__ == "__main__":

@@ -86,3 +86,115 @@ pub unsafe extern "C" fn oa_vdsl_deinterleave(
     }
     produced
 }
+
+/// Consume a G.dmt line-byte block. A row remains in flight for at most
+/// depth+1 codewords, so a depth+1 row ring suffices for partial codewords.
+/// The caller provides a zeroed ring and erasure flags and keeps both between
+/// calls. Completed rows are emitted at their padded width, then cleared.
+/// Positions contains [next line slot, next incomplete codeword].
+#[no_mangle]
+pub unsafe extern "C" fn oa_gdmt_deinterleave(
+    n: usize, input: *const u8, erased: i32, width: usize, depth: usize,
+    inverse: usize, npads: usize, pads: *const u8, ring: *mut u8,
+    flags: *mut u8, positions: *mut usize, cap: usize, out: *mut u8,
+    out_flags: *mut u8,
+) -> usize {
+    let input = slice::from_raw_parts(input, n);
+    let pads = slice::from_raw_parts(pads, npads);
+    let rows = depth + 1;
+    let ring = slice::from_raw_parts_mut(ring, width * rows);
+    let flags = slice::from_raw_parts_mut(flags, rows);
+    let pos = slice::from_raw_parts_mut(positions, 2);
+    let out = slice::from_raw_parts_mut(out, cap * width);
+    let out_flags = slice::from_raw_parts_mut(out_flags, cap);
+    let (mut t, mut next, mut taken, mut produced) = (pos[0], pos[1], 0, 0);
+    loop {
+        let i = (t % width) * inverse % width;
+        let offset = depth * i;
+        let j = (t as isize - offset as isize) / width as isize;
+        let pad = pads[j.rem_euclid(npads as isize) as usize] as usize;
+        if i >= pad {
+            if taken == n {
+                break;
+            }
+            if j >= next as isize {
+                let row = j as usize % rows;
+                ring[row * width + i] = input[taken];
+                flags[row] |= (erased != 0) as u8;
+            }
+            taken += 1;
+        }
+        t += 1;
+        if t > next * width + depth * (width - 1) {
+            let row = next % rows;
+            let ready = &mut ring[row * width..(row + 1) * width];
+            out[produced * width..(produced + 1) * width].copy_from_slice(ready);
+            ready.fill(0);
+            out_flags[produced] = std::mem::take(&mut flags[row]);
+            next += 1;
+            produced += 1;
+        }
+    }
+    pos[0] = t;
+    pos[1] = next;
+    produced
+}
+
+/// Interleave one G.dmt codeword. The caller supplies a persistent zeroed ring
+/// spanning depth+1 rows and an output buffer of width bytes.
+#[no_mangle]
+pub unsafe extern "C" fn oa_gdmt_interleave(
+    word: *const u8, width: usize, depth: usize, inverse: usize,
+    npads: usize, pads: *const u8, current: usize, ring: *mut u8, out: *mut u8,
+) -> usize {
+    let pads = slice::from_raw_parts(pads, npads);
+    let pad = pads[current % npads] as usize;
+    let word = slice::from_raw_parts(word, width - pad);
+    let ring = slice::from_raw_parts_mut(ring, width * (depth + 1));
+    let out = slice::from_raw_parts_mut(out, width);
+    let base = current * width;
+    for (i, &byte) in (pad..width).zip(word) {
+        ring[(base + depth * i) % ring.len()] = byte;
+    }
+    let mut produced = 0;
+    for t in base..base + width {
+        let i = (t % width) * inverse % width;
+        let j = (t as isize - (depth * i) as isize) / width as isize;
+        let slot = t % ring.len();
+        let byte = std::mem::take(&mut ring[slot]);
+        if i >= pads[j.rem_euclid(npads as isize) as usize] as usize {
+            out[produced] = byte;
+            produced += 1;
+        }
+    }
+    produced
+}
+
+const fn aal5_crc_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < table.len() {
+        let mut c = (i as u32) << 24;
+        let mut bit = 0;
+        while bit < 8 {
+            c = (c << 1) ^ if c & 0x8000_0000 != 0 { 0x04c1_1db7 } else { 0 };
+            bit += 1;
+        }
+        table[i] = c;
+        i += 1;
+    }
+    table
+}
+
+static AAL5_CRC_TABLE: [u32; 256] = aal5_crc_table();
+
+/// AAL5 CPCS CRC-32, non-reflected input and output.
+/// The input must hold n bytes.
+#[no_mangle]
+pub unsafe extern "C" fn oa_aal5_crc32(n: usize, input: *const u8) -> u32 {
+    let mut crc = !0u32;
+    for &byte in slice::from_raw_parts(input, n) {
+        crc = (crc << 8) ^ AAL5_CRC_TABLE[((crc >> 24) as u8 ^ byte) as usize];
+    }
+    !crc
+}

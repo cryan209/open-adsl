@@ -69,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 10
+NATIVE_VERSION = 14
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -107,6 +107,9 @@ def native():
                 lib.oa_trellis_decode.argtypes = [p, n, p, p, p, p, p]
                 lib.oa_trellis_decode.restype = n
                 lib.oa_trellis_encode.argtypes = [p, n, p, p, p, p, n, p]
+                f = ctypes.c_double
+                lib.oa_trellis_transmit.argtypes = [p, n, p, p, p, p, n, p, n, n, f, p, p, i, n, f, p, p, p, p]
+                lib.oa_trellis_transmit.restype = i
                 lib.oa_qam_map.argtypes = [p, n, p, p, p, p]
                 lib.oa_qam_map.restype = None
                 lib.oa_qam_unmap.argtypes = [p, n, p, p, p, n, p]
@@ -132,6 +135,12 @@ def native():
                 lib.oa_vdsl_interleave.restype = None
                 lib.oa_vdsl_deinterleave.argtypes = [n, p, p, p, n, n, n, n]
                 lib.oa_vdsl_deinterleave.restype = n
+                lib.oa_gdmt_deinterleave.argtypes = [n, p, i, n, n, n, n, p, p, p, p, n, p, p]
+                lib.oa_gdmt_deinterleave.restype = n
+                lib.oa_gdmt_interleave.argtypes = [p, n, n, n, n, p, n, p, p]
+                lib.oa_gdmt_interleave.restype = n
+                lib.oa_aal5_crc32.argtypes = [n, p]
+                lib.oa_aal5_crc32.restype = ctypes.c_uint32
                 _native = _calibrate(lib)
     return _native or None
 

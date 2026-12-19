@@ -898,6 +898,8 @@ class Endpoint:
             channel = self.profile.aal5_vci if user is not None else None
             cells = traffic(vci + 2 * n if channel is None else channel, user)
             sources.append((name, count, atm.CellSource(lead_in=8, bit_offset=offset), cells))
+        fast_waveform = (coded and sampler is None and monitor.clip_db is None
+                         and dmt.native_float_fft(N) is not None)
         frame = 0
         while True:
             if self.showtime_exit:
@@ -934,17 +936,20 @@ class Endpoint:
                 if dsp and frame % frames == 0:
                     corrupt = dsp.crc_control(corrupt)
                 line = framer.push(payload["fast"], payload["interleaved"], corrupt_crc=corrupt)
-                bins = (trellis.encode(line, table) if coded
-                        else gdmt_data.map_frame(line, table))
-                if factors:
-                    for k, factor in factors.items():
-                        bins[k] *= factor
-                if pilot is not None:
-                    amplitude = dsp.pilot_amplitude if dsp and table == initial_table else table[pilot - 1].gain / 512
-                    bins[pilot] = complex(1, 1) * amplitude
-                samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
-                if sampler is not None:
-                    samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
+                if fast_waveform and not factors and not dsp:
+                    samples = monitor.coded_symbol(line, table, pilot)
+                else:
+                    bins = (trellis.encode(line, table) if coded
+                            else gdmt_data.map_frame(line, table))
+                    if factors:
+                        for k, factor in factors.items():
+                            bins[k] *= factor
+                    if pilot is not None:
+                        amplitude = dsp.pilot_amplitude if dsp and table == initial_table else table[pilot - 1].gain / 512
+                        bins[pilot] = complex(1, 1) * amplitude
+                    samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
+                    if sampler is not None:
+                        samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
                 self.tx_frame_times.append(self.tx_time)
                 yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
