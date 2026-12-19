@@ -403,7 +403,7 @@ Only `0x59` (the CO filter) matches again. At 680 kbaud request 13 enters at a:1
 
 ### Words `0x1f`–`0x20` and status 28
 
-A `REGL` row names a list in `REGL_tbl`: 8-byte rows of chip, address, two padding bytes and a 32-bit word, ended by a row whose chip is 255. `ParseREGL` writes the low 16 bits of each word to memory 4 at that address. Memory 4 word `0x1a` is a second doorbell. It is always written with `0x8000`, and every one of its 14 writes hands over to the chip. Six are in set a: a:127, a:264, a:631, a:1033, a:1121 and a:1215. The others follow each rate set's `0x2d` reads (b:19, b:225, c:26, c:239, f:24, f:357), or come just before the `CONTEX` 11 return (b:364, c:378).
+A `REGL` row names a list in `REGL_tbl`: 8-byte rows of chip, address, two padding bytes and a 32-bit word, ended by a row whose chip is 255. `ParseREGL` writes the low 16 bits of each word to memory 4 at that address. Memory 4 word `0x1a` is a second doorbell (see [The memory 4 doorbell](#the-memory-4-doorbell)). Fourteen of its `0x8000` writes hand over to the chip. Six are in set a: a:127, a:264, a:631, a:1033, a:1121 and a:1215. The others follow each rate set's `0x2d` reads (b:19, b:225, c:26, c:239, f:24, f:357), or come just before the `CONTEX` 11 return (b:364, c:378).
 
 Each startup reads words `0x1f`–`0x20` straight after the memory 4 doorbell at a:264 (CO) or a:631 (CPE). Before that doorbell the script writes memory 4 words `0x40` ← `0x800a` and `0x42` ← `0x880a`. After it, the reads are:
 
@@ -423,6 +423,24 @@ The host uses almost none of it:
 - Status 28 has no name. The name tables and both printers (`PrintStatusRequested`, `PrintStarStatusResult`) stop at 27, so `sec` shows it as "Unknown Value", and none of the `sec` status groups asks for it. Nothing in the host requests it either. Only a status request that passes the code through can reach it: the HIP serial path (`ATTGetStatus`) or `SctGetStatusCommandMsgHandler`.
 
 So word `0x1f` carries at least one handshake flag in bit 6 that a remote manager could poll as status 28. Which flag it is isn't recorded anywhere in this host. The only named status with an empty case is 2, `ATT_LINE_SWAP_STATUS`, but nothing links the two. R5.1.2 has the same reads and the same case 28.
+
+### The memory 4 doorbell
+
+Memory 4 is the Starlet's register file. Most `REGL` lists write a full block of about 56 registers from `0x00` to `0x53`. Word `0x1a` only ever takes three values:
+
+| Value | Writes | Where |
+| --- | ---: | --- |
+| `0xa000` | 31 | at power-up, in every full register list, and before set a loads its code |
+| `0x2000` | 8 | each rate set's CO startup entry (b:1, c:1, f:0), and the spectrum scripts (a:10, a:55, b:155, c:169, f:282) |
+| `0x8000` | 16 | after the code is loaded; 14 then hand over to the chip |
+
+The two values with bit 13 set hold the chip while its code is loaded. Four things show this:
+- **The host holds every chip at power-up.** `InitSTARLETs` selects chip 4, which no script uses, and writes `0xa000` to memory 4 word `0x1a` after setting up interrupts, ISRAM and the SLADE. Nothing else in the host touches the word.
+- **`0x8000` comes after a hold and the code loads.** On 15 of the 18 script paths that end with `0x1a` ← `0x8000` and a wait, the same path first writes `0x2000` or `0xa000` and then loads code. The other three are the CPE rate-set entries (b:192, c:206, f:319). These start from the chip's `YAT` answer and load their blocks without a hold of their own.
+- **The `0x7f` doorbell is only rung on a running chip.** None of the 140 paths that end at a `0x7f` wait writes a hold first. Twice (a:126, a:1032) the script clears `0x7f` to 0 just before starting the chip through `0x1a`. The startups ring `0x1a` once, at the handshake (a:264, a:631), then `0x7f` for every later phase.
+- **The spectrum scripts never start the chip.** They leave `0x1a` at `0x2000`, set the state word to 132 (`ATT_TX_TEST_OP`) themselves and pass. Two other scripts write `0x8000` and pass without waiting: a:560, reached from `CmdPnt` 14–16 and 18, and a:985, reached from 17, 19 and 20.
+
+So `0x1a` is the chip's run control. Writing `0x8000` starts the code just loaded, which answers with the next row at its first stopping point. `0x7f` then asks the running code for each later step. The tables don't show what bit 15 means alongside bit 13: `0xa000` is the power-up and register-list value, `0x2000` the rate-set and spectrum value. `doorbell_paths` lists the paths and whether each holds the chip first.
 
 ### Status 2, `ATT_LINE_SWAP_STATUS`
 

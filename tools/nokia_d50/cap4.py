@@ -414,6 +414,46 @@ def accesses(symbols: dict[str, bytes], memory: int, address: int) -> list[tuple
             if (m, a) == (memory, address)]
 
 
+# The two doorbells: writing 0x8000 and waiting hands over to the chip.
+# Memory 4 word 0x1a also holds the chip (0x2000 or 0xa000) while code loads.
+IPU_CONTROL, COMMAND_BELL = (4, 0x1a), (5, 0x7f)
+IPU_HOLDS, IPU_GO = ("0x2000", "0xa000"), "0x8000"
+
+
+def path_starts(symbols: dict[str, bytes], s: str) -> list[int]:
+    """Rows of set `s` where a script can start: CmdPnt and YAT entries and the
+    row after every wait."""
+    cmds = commands(symbols[f"CmdTable_{s}"])
+    starts = {r for table in ("CmdPnt_tbl", "YAT_tbl") for r, t in entries(symbols[table]) if t == s}
+    starts |= {r + 1 for r, (_, _, arg) in enumerate(cmds) if arg in WAITS and r + 1 < len(cmds)}
+    return sorted(starts)
+
+
+def doorbell_paths(symbols: dict[str, bytes]) -> list[tuple[str, int, int, tuple[int, int], bool]]:
+    """(set, start, row, doorbell, held) for every path that ends by ringing a
+    doorbell and waiting: held is whether the path first holds the chip
+    through memory 4 word 0x1a."""
+    out = []
+    for s in "abcf":
+        cmds = commands(symbols[f"CmdTable_{s}"])
+        writes = {}
+        for r, kind, m, a, what in word_moves(symbols, s):
+            if kind == "write" and (m, a) in (IPU_CONTROL, COMMAND_BELL):
+                writes[r] = ((m, a), what)
+        for start in path_starts(symbols, s):
+            rows = reached(cmds, start)
+            held = False
+            for r in rows:
+                if r not in writes:
+                    continue
+                bell, what = writes[r]
+                if bell == IPU_CONTROL and what in IPU_HOLDS:
+                    held = True
+                elif cmds[r][2] in WAITS and what == IPU_GO:
+                    out.append((s, start, r, bell, held))
+    return out
+
+
 def waited_writes(symbols: dict[str, bytes]) -> list[tuple[str, int, int, int, str]]:
     """(set, row, memory, address, what) for every chip write whose row then
     waits, so that the chip itself picks the next row."""
@@ -610,6 +650,13 @@ def main():
             waited = {}
             for s, r, m, a, what in waited_writes(symbols):
                 waited.setdefault((m, a), []).append(f"{s}:{r}={what}")
+            paths = doorbell_paths(symbols)
+            for bell in (IPU_CONTROL, COMMAND_BELL):
+                mine = [p for p in paths if p[3] == bell]
+                print(f"  memory {bell[0]} word 0x{bell[1]:02x} doorbell: {len(mine)} paths, "
+                      f"{sum(p[4] for p in mine)} hold the chip first" +
+                      ("; unheld: " + ", ".join(f"{s}:{start}" for s, start, _, _, held in mine if not held)
+                       if 0 < sum(not p[4] for p in mine) <= 8 else ""))
             print("  chip writes the script then waits on: " + "; ".join(
                 f"memory {m} word 0x{a:02x} x{len(v)}" + ("" if len(v) > 8 else f" ({' '.join(v)})")
                 for (m, a), v in sorted(waited.items())))

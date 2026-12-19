@@ -364,6 +364,29 @@ class Cap4ArchiveTests(unittest.TestCase):
         cases = cap4.status_cases(symbols["StatusXCVR"])
         self.assertEqual(cases.count(cases[2]), 1)
 
+    def test_memory_4_word_0x1a_holds_and_starts_the_chip(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        writes = [(s, r, w, cap4.commands(symbols[f"CmdTable_{s}"])[r][2] in cap4.WAITS)
+                  for s in "abcf" for r, k, m, a, w in cap4.word_moves(symbols, s)
+                  if (m, a) == cap4.IPU_CONTROL]
+        self.assertEqual({w for _, _, w, _ in writes}, {"0x2000", "0xa000", "0x8000"})
+        self.assertEqual({w for _, _, w, waits in writes if waits}, {"0x8000"})
+        self.assertEqual(sorted((s, r) for s, r, w, waits in writes if w == "0x8000" and not waits),
+                         [("a", 560), ("a", 985)])
+        self.assertEqual(sorted((s, r) for s, r, w, _ in writes if w == "0x2000"),
+                         [("a", 10), ("a", 55), ("b", 1), ("b", 155), ("c", 1), ("c", 169), ("f", 0), ("f", 282)])
+        paths = cap4.doorbell_paths(symbols)
+        # Starting the chip follows a hold, except where a CPE rate set takes over from the chip's answer.
+        self.assertEqual(sorted((s, start) for s, start, _, bell, held in paths
+                                if bell == cap4.IPU_CONTROL and not held),
+                         [("b", 192), ("c", 206), ("f", 319)])
+        # The command doorbell is only rung on a running chip.
+        self.assertFalse([p for p in paths if p[3] == cap4.COMMAND_BELL and p[4]])
+        # The host's power-up holds every Starlet: memory 4 word 0x1a <- 0xa000.
+        init = symbols["InitSTARLETs"]
+        for word in (0x38c0001a, 0x38c00004, 0x38c000a0):   # li r6, 26 / 4 / 160
+            self.assertIn(pack(">I", word), init)
+
 
 if __name__ == "__main__":
     unittest.main()
