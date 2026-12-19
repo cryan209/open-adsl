@@ -313,9 +313,9 @@ Following each `CmdPnt` script to its first wait, exit or backward jump gives:
 
 | Request | CO | CPE | What the script does |
 | ---: | --- | --- | --- |
-| 13, 22 | 340 kbaud: a:1076; 680: a:1168 | a:1209; a:1261 | At 340 kbaud: clear the last failure, select chip 0, write 0 to memory 5 word `0x2d` and reload part of the IPU code. The CO then waits at a:1121; the rows after that lead into the a:1126 reload. The CPE waits at a:1215; the rows after that reload all of set a, kick the chip (word `0x7f` ← `0x8000`) and pass. At 680 kbaud it is the same as 14. |
+| 13, 22 | 340 kbaud: a:1076; 680: a:1168 | a:1209; a:1261 | At 340 kbaud: clear the last failure, select chip 0, write 0 to memory 5 word `0x2d` and reload part of the IPU code. The CO also saves 36 script variables into memory 15 (see [Saving and restoring](#saving-and-restoring-the-startup-variables)). It then waits at a:1121; the rows after that lead into the a:1126 reload. The CPE waits at a:1215; the rows after that reload all of set a, kick the chip (word `0x7f` ← `0x8000`) and pass. At 680 kbaud it is the same as 14. |
 | 14 | a:1168 | a:1261 | write 0 to memory 5 word `0x27` and hand over to the chip |
-| 15 | a:1194 | a:562 | CO: read memory 15 words `0x36`–`0x54` into variables from 20 to 116, then restart at a:189. Those include the interrupt flag, both constellations, `FIX_BIT` and `PWR_DN`. CPE: the CPE startup entry itself. |
+| 15 | a:1194 | a:562 | CO: read back the variables request 13 saved in memory 15, words `0x36`–`0x54`, then restart at a:189. CPE: the CPE startup entry itself, with nothing restored. |
 | 16 | 340: a:1072; 680: a:1169 | a:1205; a:1262 | At 340 kbaud: a few register writes and a three-word BE write, then as 13. At 680 kbaud it is the same as 17. |
 | 17 | a:1169 | a:1262 | write `0x8000` to word `0x27` and hand over to the chip |
 | 18, 21 | none | none | `ParamXCVR` returns 5 (`ATT_FAIL`) |
@@ -324,15 +324,61 @@ Following each `CmdPnt` script to its first wait, exit or backward jump gives:
 
 At 952 kbaud the `CmdPnt` entries for 13, 16 and 22 are empty, so `ParamXCVR` returns 6 (`ATT_NOT_SUPPORTED`). There is no 136 kbaud choice, so that rate returns 5.
 
-So 14 and 17 are an off/on pair on bit 15 of word `0x27`, and 13 and 16 reduce to that pair at 680 kbaud. 15 is a retrain on the current settings. The host's code doesn't say what bits `0x27` and `0x2d` control.
+So 14 and 17 are an off/on pair on bit 15 of word `0x27`, and 13 and 16 reduce to that pair at 680 kbaud. On a CO port, 13 and 15 are a save and restore pair around a restart.
 
 Seven `CmdPnt` entries have scripts that no request selects: 14, 15, 18, 19, 20, 32 and 33. Entries 32 (a:1041, CO) and 33 (a:1201, CPE) are the pre-standby scripts: each sends a register, sets `ATT_PRE_STBY_OP` and passes. Together with the standby bit-field and the standby states the host can print, this suggests the chip supports a standby mode that this host never requests. Whether 14/17 or 13/16 are its "go standby" and "wake" requests is a guess the code doesn't settle.
 
 Still open:
 - which state words the chip reports, since the chip's own microcode decides;
-- what words `0x27` and `0x2d` of memory 5 control.
+- what bit 15 of word `0x27` does.
 
 The ATT identifiers do not appear in any public document this search found. The closest is the ANSI T1 RADSL technical report ([T1.TR.59](https://www.csd.uoc.gr/~hy530/docs/RADSL.pdf)), which does not define them.
+
+### Memory 5 parameter words
+
+Before each startup hands over to the chip, the script copies its parameter variables into memory 5 with `INDL` rows. An `INDL_tbl` row is 8 bytes: chip, memory, address and variable. Both roles write most of the same words:
+
+| Word | Variable | From |
+| --- | ---: | --- |
+| `0x1b` | 126 | `RemoteSignalQualityMarginToUse`, low nibble (CO only) |
+| `0x27` | 124 | CP filter bit-field `0x20` (CO only) |
+| `0x28` | 26 | `WhichEndWillInitiateStartup`, as the high byte |
+| `0x2b` | 24 | `TransmitPowerToUse` |
+| `0x2c` | 30 | `BaudRateToUse` |
+| `0x30` | 120 | crystal clock bit-field |
+| `0x31` | 118 | standby bit-field |
+| `0x32` | 102 | `RemoteTransmitPowerToUse` |
+| `0x33` | 116 | `PWR_DN` bit-field (CO only) |
+
+The variable numbers come from `ParamTXLevel`, `ParamRmtTXPwr`, `ParamInitiate`, `ParamDepth` and the two `ParamXCVR` stores for margin and baud rate. Once training is done, the same words carry results instead. The CO's a:304–314 copy chip words back into `0x28`–`0x2f`, and read the far end's parameters from `0x2e`–`0x3f`; the CPE reads them from `0x28`–`0x39` (a:722). `StatusXCVR` answers most of the remote and "actual" status requests from those variables. For example, `ATT_RMT_VENDOR_ID_STATUS` is variable 78, word `0x3a` at the CO.
+
+**Word `0x2d` is the trained symbol rate.** The first row after each startup branch, in every rate set, copies `0x2d` into variable 96: a:270, a:639, b:18, b:224, c:25, c:238, f:23 and f:356. Status 17, `ATT_ACTUAL_BAUD_STATUS`, returns variable 96, and `PrintBaudStatusValue` prints its low byte as 340, 680, 952 or 136 kbaud. Other uses:
+- the CO's post-training copy (a:311) writes chip word `0x66` back into `0x2d`;
+- the CPE's remote-parameter read covers it as variable 64;
+- requests 13 and 16 clear it, and request 24 writes `0x8000` and zeroes variable 96;
+- request 13's reload (a:1129, and a:1228 on a CPE) writes variable 96 into `0x2c`, the baud-rate word, so the restarted chip is offered the rate it last trained at.
+
+**Word `0x27` is only ever written, never read.** The CO startup fills it from the CP filter bit-field (a:219): `0x20` for `ATT_UPSTREAM_TX_2` (25 kHz) or 0 for the 35 kHz filter. The CPE startup never writes it. No `MEMR` row and no status request reads it back. Requests 14 and 17 overwrite it with 0 and `0x8000` on either role, and request 13's reloads (a:1127, a:1226) clear it. So bit 5 is the upstream filter the CO should expect. What bit 15 does isn't shown anywhere in the host.
+
+### Saving and restoring the startup variables
+
+On a CO port, request 13 at 340 kbaud writes 36 script variables to IPU memory 15, words `0x36`–`0x59` (a:1085–1120). Request 15 reads words `0x36`–`0x54` back (a:1194–1199) and restarts the CO startup at a:189, which skips clearing the last failure. The saved block includes:
+- the transmit power and initiate settings;
+- both constellations;
+- the far end's constellation capability;
+- the actual constellation, interleave and symbol rate;
+- the remote baud rate and bit-field variables.
+
+The two maps agree for 28 words, `0x36`–`0x51`. After that they disagree:
+
+| Word | Saved from | Restored into |
+| --- | --- | --- |
+| `0x52` | 114 `FIX_BIT` | 112 |
+| `0x53` | 116 `PWR_DN` | 114 `FIX_BIT` |
+| `0x54` | 118 standby | 116 `PWR_DN` |
+| `0x55`–`0x59` | 120 clock, 122 line driver, 124 CP filter, 126 remote margin, 132 CO filter | not read |
+
+The restore reads `0x50`–`0x54` as five consecutive variables, but the save skipped variable 112. So after a restore, `FIX_BIT` holds the saved `PWR_DN` setting and `PWR_DN` holds the standby setting. Clock, line driver and filters keep whatever they held before. Since nothing in this host issues 13 or 15 outside the `sec` debug command, the mismatch would never show in service.
 
 ### The port's role
 

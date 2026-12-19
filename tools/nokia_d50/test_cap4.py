@@ -125,6 +125,25 @@ class Cap4Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cap4.immediates(bytes(10))
 
+    def test_word_moves_decode_imml_indl_and_memr(self):
+        symbols = {"CmdTable_a": (bytes((12, 0, 0, 0)) + pack(">II", 0, cap4.NEXT)
+                                  + bytes((15, 0, 0, 0)) + pack(">II", 0, cap4.NEXT)
+                                  + bytes((5, 0, 0, 0)) + pack(">II", 0, cap4.NEXT)),
+                   "IMML_tbl_a": bytes((0, 5, 0x27, 0, 0x80, 0, 0, 0, 0)),
+                   "INDL_tbl_a": bytes((0, 5, 0x27, 0)) + pack(">I", 124),
+                   "MEMR_tbl_a": bytes((0, 5, 0, 0)) + pack(">III", 0x2c, 0x2d, 94)}
+        self.assertEqual(cap4.word_moves(symbols, "a"),
+                         [(0, "write", 5, 0x27, "0x8000"), (1, "write", 5, 0x27, "var 124"),
+                          (2, "read", 5, 0x2c, "var 94"), (2, "read", 5, 0x2d, "var 96")])
+        self.assertEqual(cap4.variable_name(96), "ATT_ACTUAL_BAUD_STATUS")
+        self.assertEqual(cap4.variable_name(30), "BaudRateToUse")
+        self.assertEqual(cap4.reached([(0, 0, cap4.NEXT), (16, 0, 3), (0, 0, 0xfff4), (1, 0, cap4.NEXT)], 0),
+                         [0, 1, 2, 3])
+        with self.assertRaises(ValueError):
+            cap4.indirects(bytes(9))
+        with self.assertRaises(ValueError):
+            cap4.readbacks(bytes(17))
+
     def test_record_stores_follow_the_record_pointer(self):
         code = pack(">7I",
                     0x39400001,   # li r10, 1
@@ -244,6 +263,31 @@ class Cap4ArchiveTests(unittest.TestCase):
             p = cap4.follow(cap4.commands(symbols[f"CmdTable_{s}"]), cap4.assignments(symbols[f"IMMR_tbl_{s}"]),
                             row, writes=setw)
             self.assertIn(0x84, p.states, s)
+
+    def test_words_0x27_and_0x2d(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        w27 = cap4.accesses(symbols, 5, 0x27)
+        # Only writes: the CO startup's CP-filter variable, then 0 or 0x8000 from requests.
+        self.assertEqual({kind for _, _, kind, _ in w27}, {"write"})
+        self.assertEqual([(s, r, what) for s, r, _, what in w27 if what.startswith("var")], [("a", 219, "var 124")])
+        cpe_startup = set(cap4.reached(cap4.commands(symbols["CmdTable_a"]), 562))
+        self.assertFalse(cpe_startup & {r for _, r, _, _ in w27})
+        # 0x2d: copied to the actual-baud variable on the first row after every startup branch.
+        reads = {(s, r) for s, r, kind, what in cap4.accesses(symbols, 5, 0x2d) if what == "var 96"}
+        yat = cap4.entries(symbols["YAT_tbl"])
+        firsts = set()
+        for i in (0, 1, 7, 8, 9, 10, 12, 13):
+            row, s = yat[i]
+            cmds = cap4.commands(symbols[f"CmdTable_{s}"])
+            firsts |= {(s, r) for r in cap4.reached(cmds, row)}
+        self.assertEqual(len(reads), 8)
+        self.assertTrue(reads <= firsts)
+        self.assertEqual(cap4.STATUS_VARIABLES[17], ("ATT_ACTUAL_BAUD_STATUS", (96,)))
+        # Request 13 saves the variables to memory 15; request 15 reads them back one word out from 0x52.
+        saved, restored = cap4.save_and_restore(symbols)
+        self.assertEqual([a for a in saved if restored.get(a) == saved[a]], list(range(0x36, 0x52)))
+        self.assertEqual([(saved[a], restored[a]) for a in (0x52, 0x53, 0x54)], [(114, 112), (116, 114), (118, 116)])
+        self.assertEqual(sorted(set(saved) - set(restored)), list(range(0x55, 0x5a)))
 
 
 if __name__ == "__main__":

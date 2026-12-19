@@ -237,22 +237,36 @@ class Path:
     states: tuple = ()        # operational-state words written on the way
 
 
-def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: int,
-           limit: int = 400, writes: dict[int, int] | None = None) -> Path:
-    """Walk a script from one row until it waits, exits, jumps back or leaves.
+def reached(cmds: list[tuple[int, int, int]], start: int, limit: int = 400) -> list[int]:
+    """Rows a script runs from `start` before it waits, exits, jumps back or leaves.
 
     Every row's argument is its successor: `NEXT` for the following row, a row
     number for a jump (taken by IF only when its test holds), or a wait. IF
-    rows are followed both ways. `writes` maps rows to the state word they
-    write (see state_writes).
+    rows are followed both ways.
     """
     seen, todo = set(), [start]
-    loads, failures, exits, waits, rejoins, contex, tests, states = (0, *(set() for _ in range(7)))
     while todo and len(seen) < limit:
         r = todo.pop()
         if r in seen or r >= len(cmds):
             continue
         seen.add(r)
+        op, _, arg = cmds[r]
+        if op in EXITS or op == CONTEX or arg in WAITS or (arg <= 0xefff and arg <= r):
+            continue
+        if arg == NEXT or arg <= 0xefff:
+            todo.append(r + 1 if arg == NEXT else arg)
+            if op == IF and arg != NEXT:
+                todo.append(r + 1)
+    return sorted(seen)
+
+
+def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: int,
+           limit: int = 400, writes: dict[int, int] | None = None) -> Path:
+    """Summarise the rows `reached` finds. `writes` maps rows to the state word
+    they write (see state_writes)."""
+    rows = reached(cmds, start, limit)
+    loads, failures, exits, waits, rejoins, contex, tests, states = (0, *(set() for _ in range(7)))
+    for r in rows:
         op, index, arg = cmds[r]
         loads += op == MEMLOAD
         if op == IF:
@@ -269,11 +283,7 @@ def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: 
             waits.add(r)
         elif arg <= 0xefff and arg <= r:
             rejoins.add(arg)
-        elif arg == NEXT or arg <= 0xefff:
-            todo.append(r + 1 if arg == NEXT else arg)
-            if op == IF and arg != NEXT:
-                todo.append(r + 1)
-    return Path(len(seen), loads, *(tuple(sorted(x)) for x in (failures, exits, waits, rejoins, contex, tests, states)))
+    return Path(len(rows), loads, *(tuple(sorted(x)) for x in (failures, exits, waits, rejoins, contex, tests, states)))
 
 
 def states(symbols: dict[str, bytes]) -> list[tuple[int, int, str, Path]]:
@@ -301,6 +311,82 @@ def describe(s: str, path: Path) -> str:
     parts += [f"rejoins {s}:{r}" for r in path.rejoins]
     parts += [f"CONTEX {i}" for i in path.contex]
     return "; ".join(parts)
+
+
+# StatusXCVR answers these status requests from script variables rather than
+# from the chip (port byte 140 + variable); the names are the host's list.
+STATUS_VARIABLES = {1: ("ATT_LAST_FAILED_STATUS", (6,)), 13: ("ATT_RMT_CONST_REQ_STATUS", (54, 56)),
+                    14: ("ATT_RMT_CONST_CAPAB_STATUS", (58, 60)), 15: ("ATT_ACTUAL_CONST_STATUS", (90, 92)),
+                    16: ("ATT_ACTUAL_INTERLEAVE_STATUS", (94,)), 17: ("ATT_ACTUAL_BAUD_STATUS", (96,)),
+                    18: ("ATT_RMT_VENDOR_ID_STATUS", (78,)), 19: ("ATT_RMT_SPEC_1_2_STATUS", (80, 82)),
+                    20: ("ATT_RMT_SPEC_3_4_STATUS", (84, 86)), 21: ("ATT_PROTOCOL_STATUS", (98, 100)),
+                    23: ("ATT_RMT_BAUD_STATUS", (108, 110)), 25: ("ATT_RMT_XMIT_POWER_STATUS", (62,)),
+                    26: ("ATT_RMT_SQ_AVER_STATUS", (66,)), 27: ("ATT_RMT_GAIN_STATUS", (64, 88))}
+# The Param* helpers ParamXCVR calls for startup and spectrum requests.
+PARAM_VARIABLES = {24: "TransmitPowerToUse", 26: "WhichEndWillInitiateStartup (high byte)",
+                   28: "SignalQualityMarginToUse", 30: "BaudRateToUse", 38: "InterleaveDepthToUse",
+                   102: "RemoteTransmitPowerToUse", 126: "RemoteSignalQualityMarginToUse (low nibble)"}
+
+
+def variable_name(var: int) -> str:
+    for name, variables in STATUS_VARIABLES.values():
+        if var in variables:
+            return name
+    return VARIABLES.get(var) or PARAM_VARIABLES.get(var) or f"var {var}"
+
+
+def indirects(table: bytes) -> list[tuple[int, int, int, int]]:
+    """Decode INDL_tbl: (chip, memory, address, variable) per 8-byte row; ParseINDL
+    writes the variable's 16-bit value to that chip word."""
+    if len(table) % 8:
+        raise ValueError("INDL table is not a whole number of 8-byte rows")
+    return [(*table[i:i + 3], unpack_from(">I", table, i + 4)[0]) for i in range(0, len(table), 8)]
+
+
+def readbacks(table: bytes) -> list[tuple[int, int, int, int, int]]:
+    """Decode MEMR_tbl: (chip, memory, first, last, variable) per 16-byte row;
+    ParseMEMR reads words first..last into consecutive variables."""
+    if len(table) % 16:
+        raise ValueError("MEMR table is not a whole number of 16-byte rows")
+    return [(table[i], table[i + 1], *unpack_from(">III", table, i + 4)) for i in range(0, len(table), 16)]
+
+
+def word_moves(symbols: dict[str, bytes], s: str, rows=None) -> list[tuple[int, str, int, int, str]]:
+    """(row, "write" or "read", memory, address, what) for IMML, INDL and MEMR rows."""
+    imml = immediates(symbols[f"IMML_tbl_{s}"])
+    indl = indirects(symbols[f"INDL_tbl_{s}"])
+    memr = readbacks(symbols[f"MEMR_tbl_{s}"])
+    cmds = commands(symbols[f"CmdTable_{s}"])
+    out = []
+    for r in (range(len(cmds)) if rows is None else rows):
+        op, i, _ = cmds[r]
+        if op == 12:
+            out.append((r, "write", imml[i][1], imml[i][2], f"0x{imml[i][3]:04x}"))
+        elif op == 15:
+            out.append((r, "write", indl[i][1], indl[i][2], f"var {indl[i][3]}"))
+        elif op == 5:
+            _, memory, first, last, var = memr[i]
+            out.extend((r, "read", memory, a, f"var {var + 2 * k}") for k, a in enumerate(range(first, last + 1)))
+    return out
+
+
+def accesses(symbols: dict[str, bytes], memory: int, address: int) -> list[tuple[str, int, str, str]]:
+    """Every script row in sets a, b, c and f that touches one chip word."""
+    return [(s, r, kind, what) for s in "abcf" for r, kind, m, a, what in word_moves(symbols, s)
+            if (m, a) == (memory, address)]
+
+
+def save_and_restore(symbols: dict[str, bytes]) -> tuple[dict[int, int], dict[int, int]]:
+    """{memory 15 address: variable} written by request 13's CO script and read
+    back by request 15's CO script."""
+    cmdpnt = entries(symbols["CmdPnt_tbl"])
+    cmds = commands(symbols["CmdTable_a"])
+    maps = []
+    for n, kind in ((REQUEST_CMDPNT[13][340][0], "write"), (REQUEST_CMDPNT[15][0], "read")):
+        rows = reached(cmds, cmdpnt[n][0])
+        maps.append({a: int(what.split()[1]) for _, k, m, a, what in word_moves(symbols, "a", rows)
+                     if k == kind and m == 15})
+    return maps[0], maps[1]
 
 
 def immediates(table: bytes) -> list[tuple[int, int, int, int]]:
@@ -447,6 +533,18 @@ def main():
                         print(label + f"CmdPnt {n} {s}:{row}: {describe(s, path)}")
             print("  CmdPnt entries no request selects: " + ", ".join(
                 f"{n} ({cmdpnt[n][1]}:{cmdpnt[n][0]})" for n in unreached(symbols)))
+            for address in (0x27, 0x2d):
+                print(f"  memory 5 word 0x{address:02x}: " + "; ".join(
+                    f"{s}:{r} {kind} {what}" + (f" ({variable_name(int(what.split()[1]))})" if what.startswith("var") else "")
+                    for s, r, kind, what in accesses(symbols, 5, address)))
+            saved, restored = save_and_restore(symbols)
+            same = [a for a in saved if restored.get(a) == saved[a]]
+            print(f"  request 13 saves {len(saved)} variables in memory 15, request 15 restores {len(restored)}; "
+                  f"{len(same)} match (0x{min(same):x}-0x{max(same):x})")
+            for a in sorted(set(saved) | set(restored)):
+                if saved.get(a) != restored.get(a):
+                    print(f"    0x{a:x}: saved from {variable_name(saved[a]) if a in saved else '-'}, "
+                          f"restored into {variable_name(restored[a]) if a in restored else '-'}")
             print("  YAT entries followed to their first wait, exit or backward jump:")
             for i, row, s, path in states(symbols):
                 print(f"    {i:2} {s}:{row:<5} {describe(s, path)}")
