@@ -4,7 +4,7 @@ from struct import pack, unpack
 
 from gdmt_data import FRAMES, tone_order
 from .training_gain import GainRam, RuntimeFeq
-from .training_runtime import RuntimePath
+from .training_runtime import RuntimeIndicators, RuntimePath
 from .training_timers import TIMER_TASK, MODEM_TASK
 from .training_tx import immediate
 
@@ -72,8 +72,8 @@ class Supervisor:
             n._w32(base + 4, itf)
             for i in range(4):
                 n.cpu.mem_write(base + 8 + i * 8, pack("<II", exchange.irq.bank, offset // 2 + 2 * i))
-        for base, control, program, offset in ((port + 0x10DC, 0x1200, 0x1210, 0x720),
-                                               (port + 0x2578, 0x40F8, 0x4108, 0x722)):
+        for base, control, program, offset in ((port + 0x10DC, 0x1200, 0x1210, 0x612),
+                                               (port + 0x2578, 0x40F8, 0x4108, 0x502)):
             n.cpu.mem_write(base + control, pack("<II", exchange.irq.bank, offset // 2))
             n._w32(base + program, exchange.irq.bank)
         # Capability-driven line interface and trellis enables at the
@@ -82,7 +82,7 @@ class Supervisor:
             n._w32(port + offset + 4, itf)
         for descriptor, offset in ((0x2458, 0x724), (0x2478, 0), (0x6CBC, 0x726)):
             n.cpu.mem_write(port + descriptor, pack("<II", exchange.irq.bank, offset // 2))
-        status = n._alloc(8)
+        status = n._alloc(0x100)
         n._w32(itf + 0x84, status)
         n._w32(status + 4, itf)
         n._w32(self.caps + 4, itf)
@@ -227,6 +227,10 @@ class Supervisor:
         tx_config = remote.c_rates_ra[up - 1].framing("up", remote.mode)
         device.downstream = RuntimePath(self, "rx", rx_config, remote.coded)
         device.upstream = RuntimePath(self, "tx", tx_config, remote.coded)
+        if self.pilot.native_indicators:
+            self.indicators = RuntimeIndicators(self.irq)
+            device.downstream.interleaved_crc = self.indicators
+            remote.maintenance.runtime_indicators = self.indicators
         device.upstream.corrections = self.gains.corrections(remote.up_table)
         self.check(0xFFFFFFFF)
 

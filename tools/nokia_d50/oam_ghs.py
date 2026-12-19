@@ -42,6 +42,55 @@ class OamTransaction:
         self.cpu.hook_add(UC_HOOK_MEM_WRITE, self._address, begin=0x800004, end=0x800007)
         self.cpu.hook_add(UC_HOOK_MEM_READ, self._read_word, begin=0x800000, end=0x800003)
 
+    def start_counters(self):
+        from .dsp_probe import PORT
+        # ARM alarm output at 0x20000c and the RTOS message queue.
+        self.cpu.mem_map(0x200000, 4096)
+        self.alarm_messages = []
+        self.cpu.hook_add(UC_HOOK_CODE, self._board, begin=0x106794, end=0x106794)
+        self.cpu.mem_write(LINE+4, CONFIG.to_bytes(4, 'little'))
+        self.cpu.mem_write(LINE+0x8cd, bytes([3]))
+        self.cpu.mem_write(LINE+0x808, bytes([255]*3+[0]))
+        self.cpu.hook_add(UC_HOOK_MEM_WRITE, self._write_word, begin=0x800000, end=0x800003)
+        self.dsp.memory(0x800086c0, 2, 0)
+        for offset in range(0x5c4, 0x5ec, 4):
+            self.dsp.memory(PORT+offset, 4, 0)
+        self.pending = False
+        self.indicator_words = []
+
+    def _write_word(self, cpu, access, address, size, value, data):
+        from .dsp_probe import PORT
+        if not PORT+0x5c8 <= self.pointer < PORT+0x5ec:
+            raise RuntimeError(f"unexpected OAM indicator write {self.pointer:#x}")
+        self.dsp.memory(self.pointer, 4, value)
+        if self.increment:
+            self.pointer += 4
+
+    def _strobe(self, status):
+        self.dsp.indicator_registers.update({0x4000a8: status, 0x4000b0: 0})
+        self.dsp.execute(training=(0x84d4, False))
+
+    def indicator(self, flags, octets=(255, 255, 255)):
+        """Clock IB0/1/2 separately. IB0 switches banks and publishes the previous one."""
+        first, second, third = octets
+        self._strobe(first << 16 | 4 | flags)
+        if self.pending:
+            self._call(0x115e24, stop=0x115e50)
+        self._strobe(second << 16 | 8)
+        self._strobe(third << 16 | 16)
+        self.indicator_words.append(bytes(octets))
+        self.pending = True
+
+    def read_counters(self):
+        """Publish the last bank and run the ARM performance interval close."""
+        import struct
+        if self.pending:
+            self._strobe(0xff0004)
+            self._call(0x115e24, stop=0x115e50)
+            self.pending = False
+        self._call(0x107f6c)
+        return struct.unpack('<8H', self.cpu.mem_read(LINE+0x8e0, 16))
+
     def _address(self, cpu, access, address, size, value, data):
         self.pointer = value & ~3
         self.increment = not (value & 2)
@@ -53,6 +102,8 @@ class OamTransaction:
             self.pointer += 4
 
     def _board(self, cpu, addr, size, data):
+        if addr == 0x106794:
+            self.alarm_messages.append(bytes(cpu.mem_read(cpu.reg_read(UC_ARM_REG_R1), 12)))
         if addr == 0x10915c:
             line = cpu.reg_read(UC_ARM_REG_R0)
             command = cpu.reg_read(UC_ARM_REG_R1)

@@ -202,6 +202,7 @@ class Profile:
     showtime_superframes: int = 3     # SHOWTIME superframes each receiver checks.
     eoc_script: tuple = ()            # ATU-C EOC procedures (oam.EocMaster).
     r_power_loss: int = None          # ATU-R transmit superframe of a loss of power.
+    crc_fault: str = ""              # Invert the first populated SHOWTIME CRC.
     interference: tuple = ()          # Bench faults: (direction, superframe, bin, amplitude).
     outage: tuple = ()                # Bench faults: (direction, superframe, superframes).
     sync_outage: tuple = ()           # Same format, blanks only the sync symbols.
@@ -872,11 +873,16 @@ class Endpoint:
             self.side, scale, self.n_pcb if self.side == "C" else 0, self.profile.tx_clip_db,
             reduced_next=self.side == "C" and self.profile.c_reduced_next, annex=self.annex)
         # The sync reference level is fixed at initialization (A.1.2.3.4).
-        monitor.g_sync = self.sync_gain(table, downstream=self.side == "C")
+        dsp = self.training_dsp if self.side == "C" and self.training_dsp and self.training_dsp.native_rbg else None
+        if dsp:
+            mapper = dsp.mapper_factors(table)
+            monitor.g_sync = self.training_dsp.rbg_sync / bitloading.UNITY
+        else:
+            monitor.g_sync = self.sync_gain(table, downstream=self.side == "C")
         syncs = {}
         self.tx_frame_times = []        # Sample time each data frame's symbol starts.
         sampler = self.link_out.sampler
-        framer = gdmt_data.Framer(config, overhead=m)
+        framer = gdmt_data.Framer(config, overhead=m, interleaved_crc=dsp.framer.tx_crc if dsp else None)
         direction = "down" if self.side == "C" else "up"
         mux = None
         if self.stm:
@@ -899,6 +905,8 @@ class Endpoint:
             table = m.tx_superframe_start()
             # Initial hardware coefficients no longer apply after a bit swap.
             factors = runtime.corrections if runtime and table == initial_table else None
+            if dsp and table == initial_table:
+                factors = mapper
             if self.side == "R" and m.tx_superframe == self.profile.r_power_loss:
                 self.power_lost = True
                 m.lose_power()
@@ -909,6 +917,8 @@ class Endpoint:
                 frame = -1
                 continue
             for _ in range(frames):
+                if dsp and frame:
+                    dsp.clock_tx()
                 payload = {"fast": b"", "interleaved": b""}
                 if mux:
                     payload["fast"], payload["interleaved"] = mux.frame()
@@ -919,23 +929,29 @@ class Endpoint:
                             break
                         source.submit(*cell)
                     payload[name] += source.take(count)
-                line = framer.push(payload["fast"], payload["interleaved"])
+                corrupt = frame == frames and self.profile.crc_fault in (direction, "both")
+                if dsp and frame % frames == 0:
+                    corrupt = dsp.crc_control(corrupt)
+                line = framer.push(payload["fast"], payload["interleaved"], corrupt_crc=corrupt)
                 bins = (trellis.encode(line, table) if coded
                         else gdmt_data.map_frame(line, table))
                 if factors:
                     for k, factor in factors.items():
                         bins[k] *= factor
                 if pilot is not None:
-                    bins[pilot] = complex(1, 1) * table[pilot - 1].gain / 512
+                    amplitude = dsp.pilot_amplitude if dsp and table == initial_table else table[pilot - 1].gain / 512
+                    bins[pilot] = complex(1, 1) * amplitude
                 samples = monitor.data_symbol(bins, table, with_prefix(synthesize(bins, scale)))
                 if sampler is not None:
                     samples = clock_recovery.Waveform(samples, bins, scale, monitor.clip_level(table))
                 self.tx_frame_times.append(self.tx_time)
                 yield samples, f"{self.side}-SHOWTIME" if frame == 0 else None
                 frame += 1
+            if dsp:
+                dsp.clock_tx(sync=True)
             used = tuple(k for k, e in enumerate(table, 1) if e.gain)
             if used not in syncs:
-                bins = (runtime.sync_bins(table, monitor.g_sync) if factors else
+                bins = (runtime.sync_bins(table, monitor.g_sync) if runtime and factors else
                         psd.sync_bins(self.side, table, monitor.g_sync, self.annex))
                 syncs[used] = bins, with_prefix(synthesize(bins, scale))
             bins, sync = syncs[used]
@@ -952,8 +968,12 @@ class Endpoint:
         frames = runtime.frames if runtime else gdmt_data.FRAMES
         if runtime:
             config, coded = runtime.framing, runtime.coded
+        dsp = self.training_dsp if self.side == "C" and self.training_dsp and self.training_dsp.native_rbg else None
         m.start_receive(config, table)
-        deframer = gdmt_data.Deframer(config)
+        if dsp:
+            m.on_indicators = dsp.receive_indicators
+        crc = dsp.framer.rx_crc if dsp else getattr(runtime, "interleaved_crc", None)
+        deframer = gdmt_data.Deframer(config, interleaved_crc=crc)
         self.rx_config = config
         self.rx_frame_times = {}        # {buffer: {frame: sample time it leaves the deframer}}
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None
@@ -1017,7 +1037,13 @@ class Endpoint:
                 symbol = yield read_symbol()
                 m.observe_power(equalizer.equalize(symbol, bins), loaded, pilot)
                 remaining = (frames - 1) * SYMBOL
-                if sampler:
+                if dsp:
+                    # The firmware is clocked by the line, so keep its 68+1
+                    # symbol counter in step and discard its output.
+                    dsp.data_rx(equalizer, symbol)
+                    for _ in range(frames - 1):
+                        dsp.data_rx(equalizer, (yield read_symbol()))
+                elif sampler:
                     yield ("clock-skip", remaining, 0.0, timing.rate if timing else 0.0)
                 else:
                     yield ("skip", remaining)
@@ -1026,7 +1052,13 @@ class Endpoint:
                         m.receive_report(report)
             for _ in range(0 if blind else frames):
                 symbol = yield read_symbol()
-                points = equalizer.equalize(symbol, bins)
+                if dsp:
+                    points = dsp.data_rx(equalizer, symbol)
+                    if self.final is None:
+                        self.final = "C-SHOWTIME"
+                        self.log(self.rx_pos-SYMBOL, "D50 entered SHOWTIME")
+                else:
+                    points = equalizer.equalize(symbol, bins)
                 if timing and pilot:
                     reference = {pilot: complex(1, 1) * table[pilot - 1].gain / 512}
                     error = timing.observe(points, reference)
@@ -1052,6 +1084,8 @@ class Endpoint:
                    for d, start, length in self.profile.sync_outage):
                 self.link_in.add_outage(self.link_in.taken, SYMBOL)
             symbol = yield read_symbol()
+            if dsp:
+                dsp.data_rx(equalizer, symbol, sync=True)
             score = equalizer.sync_score(symbol, expected)
             if timing and score > 0.5:
                 timing.observe(equalizer.equalize(symbol, expected), expected)
@@ -1219,26 +1253,35 @@ class Central(Endpoint):
 
         down = self.r_msg2["option"]
         code = bitloading.coding(self.coded, self.profile.rs_coding_gain_db[1])
-        allocate = self.training_dsp.allocate if self.training_dsp else bitloading.loading
-        bmax, _, data = allocate(self.snr_up, margin_db=p.up_margin,
-                                           max_bits=self.r_msg1["max_bits"], **code)
-        up = best_option(self.c_rates_ra, "up", data, self.mode, self.r_msg1["dual_up"])
-        pattern = select_pattern(down, up) if up else FAIL
-        margin = 0
-        if up:
-            up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
-            if self.training_dsp:
-                self.up_table, margin = self.training_dsp.fit_upstream(
-                    up_bits, p.up_margin, self.r_msg1["max_bits"], **code)
-            else:
+        if self.training_dsp:
+            dsp = self.training_dsp
+            try:
+                self.up_table, _ = dsp.fit_upstream(None, p.up_margin, self.r_msg1["max_bits"],
+                                                    offers=self.c_rates_ra, mode=self.mode, **code)
+            except MessageError as exc:
+                # The firmware's reply for a failed scan is not modelled.
+                self.reset(str(exc))
+                return
+            msg, bits = dsp.final_messages(self.r_rates2_pattern, p.faults)
+            up = dsp.up_option
+            self.rates.update(up_bmax=msg["bmax"], up_attenuation=msg["attenuation"]/2,
+                              up_margin=msg["margin"])
+        else:
+            bmax, _, data = bitloading.loading(self.snr_up, margin_db=p.up_margin,
+                                               max_bits=self.r_msg1["max_bits"], **code)
+            up = best_option(self.c_rates_ra, "up", data, self.mode, self.r_msg1["dual_up"])
+            pattern = select_pattern(down, up) if up else FAIL
+            margin = 0
+            if up:
+                up_bits = self.c_rates_ra[up - 1].bits("up", self.mode)
                 margin = round(bitloading.margin_for(self.snr_up, up_bits,
-                                                 max_bits=self.r_msg1["max_bits"], **code))
-        attenuation = (13.3 if self.isdn else UP_MAX_POWER) - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
-        msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
-                             bmax=min(511, bmax))
-        self.rates.update(up_bmax=bmax, up_attenuation=attenuation, up_margin=margin)
-        bits = (flipped(with_crc(msg2), "C-MSG2", p.faults)
-                + flipped(with_crc(bits_of(pattern, 8)), "C-RATES2", p.faults))
+                                                     max_bits=self.r_msg1["max_bits"], **code))
+            attenuation = (13.3 if self.isdn else UP_MAX_POWER) - self.rx_dbm(self.power_up, UP_PSD, UP_TONE_POWER)
+            msg2 = C_MSG2.encode(attenuation=half_db(attenuation, 6), margin=min(31, margin),
+                                 bmax=min(511, bmax))
+            self.rates.update(up_bmax=bmax, up_attenuation=attenuation, up_margin=margin)
+            bits = (flipped(with_crc(msg2), "C-MSG2", p.faults)
+                    + flipped(with_crc(bits_of(pattern, 8)), "C-RATES2", p.faults))
         labels = {0: "C-MSG2", 4: "C-CRC3", 6: "C-RATES2", 7: "C-CRC4"}
         if up:
             self.r_msg2_up = up
@@ -1251,10 +1294,8 @@ class Central(Endpoint):
                 self.up_table = bitloading.fit(
                     "c", self.snr_up, up_bits, margin_db=p.up_margin, annex=self.annex,
                     max_bits=self.r_msg1["max_bits"], keep=keep, **code)
-            payload = (self.training_dsp.bg if self.training_dsp else
-                       bitloading.encode("c", self.up_table, annex=self.annex))
-            bg = with_crc(bytes_to_bits(payload))
-            bits += flipped(bg, "C-B&G", p.faults)
+                payload = bitloading.encode("c", self.up_table, annex=self.annex)
+                bits += flipped(with_crc(bytes_to_bits(payload)), "C-B&G", p.faults)
             labels.update({9: "C-B&G", 9 + 2 * len(self.up_table): "C-CRC5"})
         yield from self.send_bytes(bits, labels)
         if not up:
@@ -1270,12 +1311,20 @@ class Central(Endpoint):
                 return
             yield reverb, "C-REVERB5" if n == 0 else None
             n += 1
-        for i in range(SEGUE):
-            yield segue, "C-SEGUE3" if i == 0 else None
-        self.final = "C-SHOWTIME"
-        yield from self.send_data(self.c_rates_ra[down - 1].framing("down", self.mode),
+        dsp = self.training_dsp
+        symbols = dsp.final_segue(self.n_pcb) if dsp else (segue,)*SEGUE
+        for i, signal in enumerate(symbols):
+            yield signal, "C-SEGUE3" if i == 0 else None
+        if dsp and dsp.native_rbg:
+            dsp.configure_frames(self.c_rates_ra, down, self.r_msg2_up, self.mode, self.coded)
+            config, coded = dsp.tx_frame
+            dsp.begin_data()
+        else:
+            self.final = "C-SHOWTIME"
+            config, coded = self.c_rates_ra[down - 1].framing("down", self.mode), self.coded
+        yield from self.send_data(config,
                                   self.down_table, _scale_down(self.n_pcb), 35,
-                                  self.coded, pilot=self.pilot)
+                                  coded, pilot=self.pilot)
 
     def send_bytes(self, bits, labels):
         for i in range(0, len(bits), 8):
@@ -1439,7 +1488,8 @@ class Central(Endpoint):
         bits = self.bytes_8(eq, (yield from self.read_symbols(9)), self.r_msg_bins)
         try:
             msg2 = R_MSG2.decode(check_crc(bits[:48], "R-CRC3"), "R-MSG2")
-            msg2["option"] = parse_pattern(value_of(check_crc(bits[48:], "R-CRC4")))
+            self.r_rates2_pattern = value_of(check_crc(bits[48:], "R-CRC4"))
+            msg2["option"] = parse_pattern(self.r_rates2_pattern)
         except MessageError as exc:
             self.reset(str(exc))
             return
@@ -1452,10 +1502,15 @@ class Central(Endpoint):
         if (yield from self.watch_segue(eq, "R-SEGUE4")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        bits = self.bytes_8(eq, (yield from self.read_symbols(512)), self.r_msg_bins)
+        symbols = yield from self.read_symbols(512)
         try:
-            table = bitloading.decode("r", bits_to_bytes(check_crc(bits, "R-CRC5")))
-            self.check_down_table(table)
+            if self.training_dsp and self.training_dsp.native_rbg:
+                table = self.training_dsp.receive_rbg(eq, symbols)
+                self.check_down_table(table, firmware_sync=self.training_dsp.rbg_sync)
+            else:
+                bits = self.bytes_8(eq, symbols, self.r_msg_bins)
+                table = bitloading.decode("r", bits_to_bytes(check_crc(bits, "R-CRC5")))
+                self.check_down_table(table)
         except (MessageError, ValueError) as exc:
             self.reset(str(exc))
             return
@@ -1463,15 +1518,41 @@ class Central(Endpoint):
         self.r_bg = self.rx_pos
         self.log(self.rx_pos, "received R-B&G")
 
-        if (yield from self.watch_segue(eq, "R-SEGUE5", SHOWTIME_WATCH)) is None:
-            self.done = True
-            return
-        yield ("skip", (SEGUE - 1) * SYMBOL)
+        dsp = self.training_dsp
+        if dsp and dsp.native_rbg:
+            dsp.prepare_transition(self.up_table)
+            # R-REVERB6 continues while C-SEGUE3 owns the shared timer.
+            waited = 0
+            while dsp.data_control is None:
+                if waited == SHOWTIME_WATCH:
+                    self.reset("D50 did not start C-SEGUE3")
+                    return
+                yield ("read", SYMBOL)
+                waited += 1
+            status = 0
+            for _ in range(dsp.field("RSEGUE5A", 12)):
+                status = dsp.transition_rx("RSEGUE5A", eq, (yield ("read", SYMBOL)))
+                if status:
+                    break
+            if status != 1:
+                self.reset("D50 missed R-SEGUE5")
+                return
+            self.log(self.rx_pos-SYMBOL, "D50 detected R-SEGUE5")
+            for _ in range(dsp.field("RSEGUE5B", 12)):
+                if dsp.transition_rx("RSEGUE5B", eq, (yield ("read", SYMBOL))):
+                    self.reset("D50 rejected R-SEGUE5")
+                    return
+        else:
+            if (yield from self.watch_segue(eq, "R-SEGUE5", SHOWTIME_WATCH)) is None:
+                self.done = True
+                return
+            yield ("skip", (SEGUE - 1) * SYMBOL)
         option = self.c_rates_ra[self.r_msg2_up - 1]
-        yield from self.receive_data(eq, option.framing("up", self.mode), self.up_table,
-                                     self.coded, self.profile.showtime_superframes)
+        config, coded = (dsp.rx_frame if dsp and dsp.native_rbg else
+                         (option.framing("up", self.mode), self.coded))
+        yield from self.receive_data(eq, config, self.up_table, coded, self.profile.showtime_superframes)
 
-    def check_down_table(self, table):
+    def check_down_table(self, table, *, firmware_sync=None):
         loaded = [e for e in table if e.bits]
         target = self.c_rates_ra[self.r_msg2["option"] - 1].bits("down", self.mode)
         if table_data_bits(table, self.coded) != target:
@@ -1482,6 +1563,10 @@ class Central(Endpoint):
         pilot = table[self.pilot - 1]
         if pilot.bits or not pilot.gain or not loaded or any(not e.gain for e in loaded):
             raise MessageError("R-B&G has an invalid pilot or data gain")
+        # The firmware's own gsync is an extra check, never a substitute for
+        # the pilot rule (b64 = 0, g64 = gsync, A.1.2.3.4).
+        if firmware_sync is not None and abs(firmware_sync - expected) > 1:
+            raise MessageError("D50 sync gain disagrees with loaded-tone RMS")
         if pilot.gain != expected:
             delta = 20 * math.log10(pilot.gain / expected)
             if abs(delta) > self.down_pilot_tolerance_db:

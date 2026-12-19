@@ -45,3 +45,90 @@ class RuntimePath:
 
     def sync_bins(self, table, gain):
         return {k: z * gain for k, z in self.signs.items() if table[k - 1].gain}
+
+
+class RuntimeStatistics:
+    """Independent 2230 statistics IRQ probe.
+
+    The hardware counter assignments are inferred.
+    """
+
+    def __init__(self, supervisor):
+        self.irq = irq = supervisor.irq
+        self.n = n = supervisor.n
+        self.itf = itf = supervisor.itf
+        self.samples = []
+        self.routes = tuple(irq.rd(addr) for addr in (0x51e, 0x520, 0x522))
+        if self.routes != (0x3248, 0x7fff, 0x3a):
+            raise RuntimeError(f"unsupported SACHEM TX overhead program {self.routes}")
+        with irq.installed(itf):
+            self.stats = n._call(0x15928, 0, itf)
+            n._w32(itf+0x80, self.stats)
+            n._call(0x159c8, self.stats)
+            # The initial callback clears the firmware's startup inhibit.
+            irq.signal(0x148, 4, "statistics start", persistent=True)
+
+    def receive(self, report):
+        if report.buffer != "interleaved" or report.crc_error is None:
+            return
+        # Supply a measured count for this interval, never a prebuilt IB byte.
+        with self.irq.installed(self.itf):
+            self.irq.wr(0x541a, int(report.crc_error))
+            self.irq.signal(0x148, 4, "statistics", persistent=True)
+            self.irq.wr(0x541a, 0)
+        self.samples.append(int.from_bytes(self.n.cpu.mem_read(self.stats+0x6c, 2), "little"))
+
+
+class RuntimeIndicators:
+    """Inferred SACHEM mode-3 CRC comparator and upstream indicator mux.
+
+    The ROM programs matching three-bit selectors in both directions.
+    Restrict the interpretation to the observed interleaved profile.
+    The comparator latch is internal, with no assumed MMIO address.
+    """
+
+    RX = 0x61a
+    TX = 0x51e
+    PROGRAM = (0x3248, 0x7fff, 0x3a)
+
+    def __init__(self, irq):
+        self.irq = irq
+        self.pending = False
+        self.data = bytearray()
+        self.checked = self.errors = 0
+        self.sent = []
+        for base in (self.RX, self.TX):
+            if self.routes(base) != self.PROGRAM:
+                raise RuntimeError(f"unsupported SACHEM overhead at {base:#x}: {self.routes(base)}")
+
+    def routes(self, base):
+        return tuple(self.irq.rd(base+i) for i in (0, 2, 4))
+
+    def update(self, data):
+        self.data.extend(data)
+
+    def finish(self):
+        from gdmt_data import crc8
+        value = crc8(self.data)
+        self.data.clear()
+        return value
+
+    def check(self, received):
+        # First selector is the CRC slot. Erasures call finish without check.
+        if self.irq.rd(self.RX) & 7:
+            raise RuntimeError("SACHEM interleaved CRC slot disabled")
+        mismatch = self.finish() != received
+        self.checked += 1
+        self.errors += mismatch
+        self.pending |= mismatch
+        return mismatch
+
+    def transmit(self, octets):
+        # Slots 1, 34 and 35 use selector 1. IB8 is active low in slot 34.
+        selector = (self.irq.rd(self.TX) >> 6) & 7
+        if selector not in (1, 7):
+            raise RuntimeError(f"unexpected SACHEM IB1 selector {selector}")
+        active = selector == 1 and self.pending
+        octets[1] = (octets[1] | 1) ^ int(active)
+        self.sent.append(active)
+        self.pending = False

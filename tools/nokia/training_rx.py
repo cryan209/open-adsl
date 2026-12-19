@@ -18,7 +18,7 @@ class Receiver:
         n._w32(queue + 0x10, self.control + 2)
         timer = n._r32(itf + 0xC0)
         n._w32(timer + 4, itf)
-        for descriptor, offset in ((clock + 0x98, 0x610), (timer + 0xBC, 0x612)):
+        for descriptor, offset in ((clock + 0x98, 0x610), (timer + 0xBC, 0x72C)):
             n.cpu.mem_write(descriptor, pack("<IIHH", self.irq.bank, offset // 2, 0, 0xFFFF))
         # The exchange task selects each receiver through these slots.
         pilot = device.pilot
@@ -65,7 +65,7 @@ class Receiver:
         if receiver == pilot.medley.ra:
             # 0x17ffc reads the symbol counter, adds the guest request,
             # and programs the next compare through 0x1a370.
-            self.adaptive_delay = (irq.rd(0x612) - irq.rd(0x214)) & 0xFFFF
+            self.adaptive_delay = (irq.rd(0x72C) - irq.rd(0x214)) & 0xFFFF
             if not 0 < self.adaptive_delay <= 4000:
                 raise RuntimeError("invalid adaptive RX compare")
         self.transfers.append((name, tuple(batches)))

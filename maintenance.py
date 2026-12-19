@@ -69,6 +69,8 @@ class Maintenance(gdmt_data.Overhead):
         self._rx_power = self._nominal_power = 0.0
         self.near = {}                  # Counts of near-end anomalies and defects.
         self.far = {}                   # Counts of far-end indicators seen active.
+        self.on_indicators = None
+        self.runtime_indicators = None
         self.reported = {}              # Conditions the next indicator bits carry.
         self.defects = {"los": False, "sef": False, "lcd_i": False, "lcd_f": False}
         self.tx_superframe = self.rx_superframe = 0
@@ -145,10 +147,15 @@ class Maintenance(gdmt_data.Overhead):
 
     def indicators(self):
         status = dict(self.reported)
+        if self.runtime_indicators:
+            status.pop("crc_i", None)
+            status.pop("crc_f", None)
         if self.stm:
             for key in ("ncd_i", "ncd_f", "hec_i", "hec_f"):
                 status.pop(key, None)
         out = list(oam.indicator_bytes(status))
+        if self.runtime_indicators:
+            self.runtime_indicators.transmit(out)
         if self.side == "C" and self.ntr_ppm is not None:
             out[2] = out[2] & 0x0F | (self._ntr_value() & 0xF) << 4
         return tuple(out)
@@ -466,6 +473,8 @@ class Maintenance(gdmt_data.Overhead):
             self._ib[int(role[2])] = byte
             if role == "ib2":
                 if None not in self._ib and not self._ib_damaged:
+                    if self.on_indicators:
+                        self.on_indicators(bytes(self._ib))
                     self._far_now = oam.indicators_from(self._ib)
                     for name in self._far_now:
                         self._count(self.far, name)

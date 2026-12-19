@@ -8,10 +8,126 @@ from .activation import bin_value, tone_power
 from .dsp_probe import DET, RX, Probe, parse
 
 
+class HardwareCRC(unittest.TestCase):
+    def test_streaming(self):
+        from gdmt_data import crc8
+        from .framer import SuperframeCRC
+        for k in (17, 239):
+            engine = SuperframeCRC(k)
+            for seed in (0, 37):
+                data = bytearray()
+                for i in range(68):
+                    frame = bytes((seed+i+j) % 256 for j in range(k-(i == 0)))
+                    data.extend(frame)
+                    engine.update(frame)
+                self.assertEqual(engine.finish(), crc8(data))
+            self.assertEqual(engine.completed, 2)
+            with self.assertRaises(RuntimeError):
+                engine.update(bytes(k))
+            with self.assertRaises(RuntimeError):
+                engine.finish()
+
+
 @unittest.skipUnless(os.getenv("D50_STM"), "set D50_STM to dmt8a4co.stm")
 class FirmwareActivation(unittest.TestCase):
     def setUp(self):
         self.probe = Probe(parse(Path(os.environ["D50_STM"]).read_bytes()))
+
+    def test_framer_setup(self):
+        from gdmt_init import Profile
+        from .training import Training
+        dsp = Training(self.probe)
+        offers = Profile().c_rates1
+        for down, up, coded in ((3, 2, True), (1, 4, False)):
+            dsp.configure_frames(offers, down, up, 3, coded)
+            self.assertEqual(dsp.tx_frame, (offers[down-1].framing("down"), coded))
+            self.assertEqual(dsp.rx_frame, (offers[up-1].framing("up"), coded))
+
+    def test_crc_control(self):
+        from .training import Training
+        from .dsp_probe import PORT
+        dsp = Training(self.probe)
+        self.assertTrue(dsp.crc_control(True))
+        self.assertEqual(self.probe.indicator_registers[0x400174], 4)
+        self.assertEqual(self.probe.memory(PORT+1, 1), 0)
+        self.assertFalse(dsp.crc_control(False))
+
+    @unittest.skipUnless(os.getenv("D50_OAM"), "set D50_OAM to dmt8a4oa.stm")
+    def test_arm_counters(self):
+        from .oam_ghs import OamTransaction
+        oam = OamTransaction(Path(os.environ["D50_OAM"]).read_bytes())
+        oam.attach_dsp(self.probe)
+        oam.start_counters()
+        for flags in (0x80, 0, 0x20, 0x80, 0):
+            oam.indicator(flags)
+        self.assertEqual(oam.read_counters(), (0, 0, 2, 1, 0, 0, 0, 0))
+        oam.indicator(0)
+        self.assertEqual(oam.read_counters(), (0,)*8)
+
+    @unittest.skipUnless(os.getenv("D50_OAM"), "set D50_OAM to dmt8a4oa.stm")
+    def test_arm_far_end_indicators(self):
+        from .oam_ghs import OamTransaction
+        from oam import indicator_bytes
+        oam = OamTransaction(Path(os.environ["D50_OAM"]).read_bytes())
+        oam.attach_dsp(self.probe)
+        oam.start_counters()
+        for status in ({}, {"crc_i": True}, {}, {"crc_f": True}, {}):
+            oam.indicator(0, indicator_bytes(status))
+        self.assertEqual(oam.read_counters(), (1, 1, 0, 0, 0, 0, 0, 0))
+        # An upstream CRC failure invalidates the preceding indicator word.
+        oam.indicator(0, indicator_bytes({"crc_i": True}))
+        oam.indicator(0x80)
+        oam.indicator(0)
+        self.assertEqual(oam.read_counters(), (0, 0, 1, 0, 0, 0, 0, 0))
+
+    @unittest.skipUnless(os.getenv("D50_OAM"), "set D50_OAM to dmt8a4oa.stm")
+    def test_arm_indicator_slots(self):
+        from gdmt_data import Buffer, Deframer, Framer, Framing, Overhead
+        from .oam_ghs import LINE, OamTransaction
+
+        oam = OamTransaction(Path(os.environ["D50_OAM"]).read_bytes())
+        oam.attach_dsp(self.probe)
+        oam.start_counters()
+        config = Framing(3, Buffer(overhead=False), Buffer((8,)))
+        for position in (1, 34, 35):
+            # Keep bit zero high in both other slots and tag all three bytes.
+            markers = bytearray((0xfd, 0xff, 0xfb))
+            markers[(1, 34, 35).index(position)] &= 0xfe
+            overhead = Overhead()
+            overhead.indicators = lambda: tuple(markers)
+            tx, rx = Framer(config, overhead), Deframer(config)
+            reports = [r for _ in range(68) for r in rx.push(tx.push(b"", bytes(8)))
+                       if r.buffer == "interleaved"]
+            received = bytes(reports[i].sync for i in (1, 34, 35))
+            self.assertEqual(received, markers)
+            oam.indicator(0, received)
+            oam.indicator(0)
+            self.assertEqual(oam.cpu.mem_read(LINE + 0x808, 3), markers)
+            oam.indicator(0)
+            self.assertEqual(oam.read_counters()[:2], (int(position == 34), 0))
+
+    def test_framer_dma(self):
+        from gdmt_init import Profile
+        from .framer import FramerRegisters
+        from .training import Training
+        p = self.probe
+        dsp = Training(p)
+        dsp.configure_frames(Profile().c_rates1, 1, 2, 3, True)
+        queue = p.memory(0x80000700)
+        self.assertEqual(p.memory(queue, 2), 0)
+        self.assertEqual(p.memory(queue+8), 0x40015c)
+        source = p.memory(queue+12)
+        # A change in DSP RAM only takes effect on the next transfer.
+        p.memory(source+4*21, 4, 0)
+        self.assertTrue(dsp.framer.tx[1])
+        p.execute(training=(0x9330, False))
+        regs = FramerRegisters(p)
+        self.assertFalse(regs.tx[1])
+        self.assertTrue(regs.rx[1])
+        p.execute(training=(0x9330, False))
+        p.memory(queue+4, 4, 65)
+        with self.assertRaisesRegex(RuntimeError, "DMA"):
+            FramerRegisters(p)
 
     def test_powers(self):
         tones = [8, 6, 10, 17, 15, 19, 17]
@@ -229,8 +345,7 @@ class FirmwareActivation(unittest.TestCase):
         self.assertEqual(dsp.loading[21], 12)
         self.assertEqual((total, used, data), (282, 24, 266))
 
-    def test_native_snr_margin_and_fine_gains(self):
-        import bitloading
+    def measured_upstream(self):
         from .training import Training
         dsp = Training(self.probe)
         dsp.rx_medley = 4096
@@ -243,6 +358,11 @@ class FirmwareActivation(unittest.TestCase):
             self.probe.memory(DET+512+8*k, 4, energy)
             self.probe.memory(DET+516+8*k, 4, energy >> 32)
         snr, _ = dsp.upstream_result(range(7, 30))
+        return dsp, snr
+
+    def test_native_snr_margin_and_fine_gains(self):
+        import bitloading
+        dsp, snr = self.measured_upstream()
         self.assertAlmostEqual(snr[7], 30, delta=0.03)
         self.assertIsNone(snr[30])
         self.assertEqual(dsp.allocate(snr, 6, 12, 7, True), (138, 23, 122))
@@ -252,3 +372,131 @@ class FirmwareActivation(unittest.TestCase):
         self.assertEqual(rows[29:], (bitloading.Entry(0),)*2)
         self.assertGreater(len({row.gain for row in rows if row.bits}), 1)
         self.assertEqual(bitloading.encode("c", rows), dsp.bg)
+
+    def test_dsp_rate_scan_and_final_frames(self):
+        from gdmt_messages import RateOption, bits_to_bytes, check_crc, select_pattern
+        dsp, _ = self.measured_upstream()
+        # The first offer is too large. The second requires 104 payload bits.
+        offers = [RateOption(bf=(0,)*7+(k, 0, 0)) for k in (28, 12, 8, 4)]
+        rows, margin = dsp.fit_upstream(None, 6, 12, 7, True, offers=offers)
+        self.assertEqual(dsp.up_option, 2)
+        self.assertEqual(sum(row.bits for row in rows), 104+16)
+        msg, bits = dsp.final_messages(select_pattern(1))
+        self.assertEqual((msg["margin"], msg["bmax"]), (margin, 138))
+        self.assertEqual(len(bits), 73*8)
+        check_crc(bits[:48], "C-MSG2")
+        self.assertEqual(bits_to_bytes(check_crc(bits[48:72], "C-RATES2")), b"\x12")
+        self.assertEqual(bits_to_bytes(check_crc(bits[72:], "C-B&G")), dsp.bg)
+
+    def test_rbg_independent_pilot_and_backup_crc(self):
+        import bitloading
+        from dmt import synthesize, with_prefix
+        from gdmt_init import Equalizer, byte_bins, r_byte
+        from gdmt_messages import (MessageError, R_MSG_CARRIERS, bits_to_bytes,
+                                   bytes_to_bits, with_crc)
+        from .training import Training
+
+        dsp = Training(self.probe, native_rbg=True)
+        table = tuple(bitloading.Entry(0, 483) if k == 64 else
+                      bitloading.Entry(8, 528) if k > 32 else bitloading.Entry(0)
+                      for k in range(1, 256))
+        frame = bits_to_bytes(with_crc(bytes_to_bits(bitloading.encode("r", table))))
+        ref = byte_bins(0, R_MSG_CARRIERS)
+        eq = Equalizer({k: v/64 for k, v in ref.items()}, ref, ref)
+        symbols = [r_byte(v) for v in frame]
+        self.assertEqual(dsp.receive_rbg(eq, symbols), table)
+        self.assertEqual((dsp.rbg_pilot, dsp.rbg_sync), (483, 528))
+        factors = dsp.mapper_factors(table)
+        self.assertAlmostEqual(factors[33], 1, delta=0.001)
+        self.assertNotIn(64, factors)
+        self.probe.memory(0x80019800+2*33, 2, 0)
+        self.assertEqual(dsp.mapper_factors(table)[33], 0)
+
+        # Damage only the primary carrier bank, then both, leaving R-CRC5 intact.
+        bins = byte_bins(frame[75], R_MSG_CARRIERS)
+        bins[10] = -bins[10]
+        symbols[75] = with_prefix(synthesize(bins, 1/64))
+        self.assertEqual(dsp.receive_rbg(eq, symbols), table)
+        symbols[75] = r_byte(frame[75] ^ 1)
+        with self.assertRaisesRegex(MessageError, "R-CRC5 rejected"):
+            dsp.receive_rbg(eq, symbols)
+        self.assertEqual(dsp.rbg_status, 3)
+
+    def transition_fixture(self, pilot=483):
+        import bitloading
+        from gdmt_init import Equalizer
+        from gdmt_training import r_reverb_bins
+        from .dsp_probe import PORT
+        from .training import Training
+
+        dsp = Training(self.probe, native_rbg=True)
+        self.probe.memory(PORT+72, 4, 0x80018800)
+        self.probe.memory(0x8001907e, 2, pilot << 4)
+        dsp.prepare_transition([bitloading.Entry(8, 512) if 7 <= k <= 29 else bitloading.Entry(0)
+                                for k in range(1, 32)])
+        ref = r_reverb_bins()
+        eq = Equalizer({k: v/64 for k, v in ref.items()}, ref, ref)
+        return dsp, eq
+
+    def test_showtime_transition(self):
+        from gdmt_init import down_signal, up_signal
+        dsp, eq = self.transition_fixture()
+        self.assertEqual(list(dsp.final_segue(4)), [down_signal("segue", 4, low=24)]*10)
+        dsp.begin_data()
+        self.assertEqual(dsp.data_control, (4, 4813*483 >> 9))
+        self.assertEqual(dsp.board[0xc3], 4540 << 4)
+        self.assertEqual(dsp.pilot_amplitude, 4540 / 4813)
+        self.assertNotIn(0x27, dsp.board)
+        self.assertEqual(dsp.transition_rx("RSEGUE5A", eq, up_signal("reverb")), 0)
+        self.assertEqual(dsp.transition_rx("RSEGUE5A", eq, up_signal("segue")), 1)
+        for _ in range(9):
+            self.assertEqual(dsp.transition_rx("RSEGUE5B", eq, up_signal("segue")), 0)
+        self.assertFalse(dsp.online)
+        dsp.transition_rx("SHOWTIME", eq, up_signal("reverb"))
+        self.assertTrue(dsp.online)
+        self.assertEqual(dsp.board[0x27], 1)
+
+    def test_dsp_pilot_register(self):
+        dsp, _ = self.transition_fixture(pilot=512)
+        dsp.begin_data()
+        self.assertEqual(dsp.pilot_amplitude, 1)
+        dsp.board[0xc3] = 2400 << 4
+        self.assertEqual(dsp.pilot_amplitude, 2400 / 4813)
+
+    def test_short_segue_rejected(self):
+        from gdmt_init import up_signal
+        dsp, eq = self.transition_fixture()
+        self.assertEqual(dsp.transition_rx("RSEGUE5A", eq, up_signal("segue")), 1)
+        self.assertEqual(dsp.transition_rx("RSEGUE5B", eq, up_signal("segue")), 0)
+        self.assertEqual(dsp.transition_rx("RSEGUE5B", eq, up_signal("reverb")), 3)
+        self.assertFalse(dsp.online)
+
+    def test_silence_is_not_segue(self):
+        from dmt import SYMBOL
+        dsp, eq = self.transition_fixture()
+        self.assertEqual(dsp.transition_rx("RSEGUE5A", eq, [0.0]*SYMBOL), 3)
+        self.assertFalse(dsp.online)
+
+    def test_continuous_showtime(self):
+        from gdmt_init import up_signal
+        from gdmt_training import r_reverb_bins
+        dsp, eq = self.transition_fixture()
+        dsp.begin_data()
+        for sf in range(2):
+            for i in range(68):
+                if sf or i:
+                    dsp.clock_tx()
+                points = dsp.data_rx(eq, up_signal("reverb"))
+                self.assertEqual(points, {k: r_reverb_bins()[k] for k in dsp.tones})
+            dsp.clock_tx(sync=True)
+            dsp.data_rx(eq, up_signal("reverb"), sync=True)
+            self.assertEqual(dsp.tx_symbols, (sf+1)*69)
+            self.assertEqual(dsp.rx_symbols, dsp.tx_symbols)
+            self.assertEqual(self.probe.memory(0x8001500c), sf+1)
+            self.assertEqual(self.probe.memory(0x8001540c), sf+1)
+        # Prove the decoder consumes the firmware output, including FEQ changes.
+        self.probe.memory(0x8001a200+7*8, 4, 8192 << 16)
+        points = dsp.data_rx(eq, up_signal("reverb"))
+        self.assertEqual(points[7], r_reverb_bins()[7]/2)
+        with self.assertRaisesRegex(RuntimeError, "TX sync phase"):
+            dsp.clock_tx(sync=True)

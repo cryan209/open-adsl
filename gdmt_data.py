@@ -771,6 +771,24 @@ class Overhead:
         return AOC_IDLE
 
 
+class _SuperframeCRC:
+    """Default whole-superframe implementation for the mux and demux."""
+
+    def __init__(self):
+        self.data = bytearray()
+
+    def update(self, data):
+        self.data.extend(data)
+
+    def check(self, received):
+        return self.finish() != received
+
+    def finish(self):
+        value = crc8(self.data)
+        self.data.clear()
+        return value
+
+
 class _Transmit:
     """Mux frames to FEC output frames of one buffer.
 
@@ -779,11 +797,12 @@ class _Transmit:
     N bytes of the codeword stream (7.4.1.2.2).
     """
 
-    def __init__(self, buffer, interleave):
+    def __init__(self, buffer, interleave, crc=None):
         self.buffer = buffer
         self.scrambler = Scrambler()
         self.interleaver = Interleaver(buffer.codewords, buffer.depth) if interleave else None
-        self.crc_bytes = bytearray()
+        self.crc = crc if crc is not None else _SuperframeCRC()
+        self.started = False
         self.last_crc = 0
         self.message = bytearray()
         self.output = bytearray(max(0, buffer.s - 1) * buffer.n)
@@ -792,14 +811,14 @@ class _Transmit:
         b = self.buffer
         if not b.k:
             return b""
-        if position == 0 and self.crc_bytes:
-            self.last_crc = crc8(self.crc_bytes)
-            self.crc_bytes = bytearray()
+        if position == 0 and self.started:
+            self.last_crc = self.crc.finish()
+        self.started = True
         crc = self.last_crc ^ (0xFF if corrupt else 0)
         head = bytes([crc if position == 0 else sync]) if b.overhead else b""
         tail = bytes([aex] * b.aex) + (bytes([lex]) if b.lex else b"")
         mux = head + bytes(payload) + tail
-        self.crc_bytes += mux[len(head):] if position == 0 else mux
+        self.crc.update(mux[len(head):] if position == 0 else mux)
         self.message += self.scrambler(mux)
         if len(self.message) == max(1, b.s) * b.k:
             first = b.codewords[0] - b.parity
@@ -822,11 +841,11 @@ class Framer:
     synchronization control), or a StmFrame carrying a sync control action.
     """
 
-    def __init__(self, config, overhead=None):
+    def __init__(self, config, overhead=None, *, interleaved_crc=None):
         self.config = config
         self.overhead = overhead or Overhead()
         self.buffers = {"fast": _Transmit(config.fast, False),
-                        "interleaved": _Transmit(config.interleaved, True)}
+                        "interleaved": _Transmit(config.interleaved, True, interleaved_crc)}
         self.frame = 0
         self._ib = None
         self._eoc_odd = NO_SYNC_ACTION
@@ -852,7 +871,7 @@ class Framer:
             return {"lex": self.overhead.aoc_idle()}
         return None
 
-    def push(self, fast=b"", interleaved=b""):
+    def push(self, fast=b"", interleaved=b"", *, corrupt_crc=False):
         """Build data frame `self.frame`."""
         c = self.config
         frames = {}
@@ -874,7 +893,7 @@ class Framer:
             else:
                 lex = frame.lex if frame.lex is not None else LEX_IDLE
             line += self.buffers[name].push(position, sync, lex, frame.bearer,
-                                            self.overhead.corrupt_crc, frame.aex)
+                                            corrupt_crc or self.overhead.corrupt_crc, frame.aex)
         self.frame += 1
         return line
 
@@ -923,14 +942,14 @@ class FrameReport:
 
 
 class _Receive:
-    def __init__(self, name, buffer, interleave):
+    def __init__(self, name, buffer, interleave, crc=None):
         self.name, self.buffer = name, buffer
         self.deinterleaver = (Deinterleaver(buffer.codewords, buffer.depth)
                               if interleave else None)
         self.halves = []                           # S = 1/2: first codeword of a pair.
         self.descrambler = Scrambler(descramble=True)
         self.frame = 0
-        self.crc_bytes = bytearray()
+        self.crc = crc if crc is not None else _SuperframeCRC()
         self.crc_erased = False
         self.corrected = self.uncorrectable = 0
         self.crc_checked = self.crc_errors = 0
@@ -990,14 +1009,15 @@ class _Receive:
         head = 1 if b.overhead else 0
         crc_error = None
         if position == 0 and self.frame and head:
-            if not (self.crc_erased or erased):
+            if self.crc_erased or erased:
+                self.crc.finish()
+            else:
                 self.crc_checked += 1
-                crc_error = crc8(self.crc_bytes) != mux[0]
+                crc_error = self.crc.check(mux[0])
                 self.crc_errors += crc_error
-            self.crc_bytes = bytearray()
             self.crc_erased = False
         self.crc_erased |= erased
-        self.crc_bytes += mux[head:] if position == 0 else mux
+        self.crc.update(mux[head:] if position == 0 else mux)
         report = FrameReport(self.name, self.frame, mux[head:head + b.payload],
                              mux[0] if head else None, fixed,
                              mux[-1] if b.lex else None, crc_error, failed,
@@ -1009,10 +1029,10 @@ class _Receive:
 class Deframer:
     """Receive side: line frames back to bearer bytes, with RS and CRC counts."""
 
-    def __init__(self, config):
+    def __init__(self, config, *, interleaved_crc=None):
         self.config = config
         self.buffers = {"fast": _Receive("fast", config.fast, False),
-                        "interleaved": _Receive("interleaved", config.interleaved, True)}
+                        "interleaved": _Receive("interleaved", config.interleaved, True, interleaved_crc)}
 
     def push(self, line, *, erased=False):
         if len(line) != self.config.bytes:

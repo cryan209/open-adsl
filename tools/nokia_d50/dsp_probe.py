@@ -33,10 +33,13 @@ def decode_ranges(im, ranges):
         asm = line[21:].replace('||', '').split(';')[0].strip().lower()
         cond, op, args = re.fullmatch(r'(?:\[(...)\] )?(\w+)(?:\.\w+)?\s*(.*)', asm).groups()
         # Capstone prints the local file for these cross-path shifts.
-        if pc in (0xc964, 0xc9b0, 0x1b728, 0x10344, 0x1040c):
+        if pc in (0x858c, 0xc964, 0xc9b0, 0x1b728, 0x10344, 0x1040c, 0xe5cc, 0x1c700, 0x1359c, 0x138e0, 0x13a2c):
             args = 'a' + args[1:]
-        if pc in (0x1c884, 0x103e8):
+        if pc in (0x95bc, 0x95dc, 0x9674, 0x1c884, 0x103e8, 0x132e4, 0x132f4, 0x13310, 0x13384, 0x13668, 0x13674, 0x13680):
             args = 'b' + args[1:]
+        # Capstone loses the register pair on NEG (SUB 0, long, long).
+        if pc == 0x17c10:
+            args = 'a7:a6, a7:a6'
         code[pc] = word & 1, cond, op, args.split(', ') if args else []
     return code
 
@@ -45,6 +48,7 @@ class Probe:
     def __init__(self, im, centre=17):
         self.im = im
         self.code = decode(im)
+        self.indicator_registers = {}
         self.mem = bytearray(0x20000)
         self.mem[0x7ac:0x7d0] = im.read(0x800007ac, 36)
         self.mem[0x10027] = self.centre = centre
@@ -66,6 +70,11 @@ class Probe:
         self.execute(setup=True)
 
     def memory(self, addr, size=4, value=None):
+        if addr in (0x4000a8, 0x4000b0) and size == 4 and value is None:
+            return self.indicator_registers[addr]
+        if addr in (0x400094, 0x400174) and size == 4 and value is not None:
+            self.indicator_registers[addr] = value
+            return
         off = addr - 0x80000000
         if not 0 <= off <= len(self.mem)-size or off % size:
             raise ValueError(hex(addr))
@@ -205,15 +214,29 @@ class Probe:
             pc, first = training
             if pc not in self.code:
                 self.code.update(decode_ranges(self.im, [
+                    (0x17b14, 0x208), (0x181c0, 0xd0), (0x18360, 0xbbc),
+                    (0x30c, 0x184), (0x490, 0x50), (0x230, 0x1c),
+                    (0x18290, 0x38), (0x1bb20, 0x26c), (0x1c420, 0x274), (0x1bd8c, 0x178),
+                    (0x1a9cc, 0x3cc), (0x1c700, 0xc0), (0xe4b8, 0x3a8), (0x1cc60, 0xc0),
                     (0x101d4, 0x46c), (0x123c4, 0x67c), (0xece8, 0x840), (0x1ba34, 0x7c), (0x1b5fc, 0xa4),
-                    (0x11580, 0x284), (0x1bab0, 0x64), (0x1b748, 0xe8),
+                    (0x8860, 0x50), (0x84d4, 0x160), (0x9330, 0x7c), (0x95a4, 0x21c), (0x9a08, 0x49c),
+                    (0x12a40, 0x12e0), (0x11500, 0x704), (0xe060, 0x164), (0xe434, 0x84),
+                    (0xe878, 0x408), (0x1a5e0, 0x128), (0x1a760, 0x134), (0x1bab0, 0x64), (0x1b748, 0xe8),
                     (0x11360, 0x190), (0x1c860, 0x1a0),
                     (0xfb00, 0x6d4), (0x1a894, 0x138),
                     (0x1774c, 0x3c8), (0x1bf04, 0x11c), (0xbd78, 0x5e8),
                     (0x504, 0x3c), (0x834, 0x6c), (0x1b6e8, 0x60)]))
             r.update(a4=int(first), b4=0x80015400 if pc == 0xbd78 else 0x80015000, a8=PORT, a10=PORT, b8=0x80012000)
-            if pc == 0x11360:
+            if pc in (0x11360, 0x1ab90, 0x181c0, 0x18710):
                 r.update(b8=0x80011000)
+            if pc in (0xe0a8, 0x181c0, 0x18710):
+                r.update(b4=0x80015400)
+            if pc == 0x8860:
+                # Late-frame TX indicator service, line zero.
+                r.update(a0=0x5d, a2=PORT, a5=53, a6=0x25, a11=0x400000, b10=0)
+            if pc == 0x84d4:
+                # Line zero, data frame (sync takes the 0x872c path).
+                r.update(a0=0x400000, a5=PORT, b5=0x800086a0, b6=0, b0=0, b10=0)
             if pc == 0x11580:
                 gap, cap = allocation
                 r.update(a4=0x80018000, b4=MASK, a6=gap, b6=0x80018100,
@@ -236,8 +259,12 @@ class Probe:
                 put(h, v >> 32, delay)
             pending.setdefault(cycle+delay, {})[dst] = v & MASK
 
-        limit = 8000 if pc == 0xece8 else 2000
+        limit = 8000 if pc in (0xece8, 0x126a8, 0xe4b8) else 2000
         while cycle < limit + 64*(frame_length or 0):
+            if pc == 0x8c44 and training and training[0] == 0x8860:
+                return self.indicator_registers[0x400174]
+            if pc == 0x8634 and training and training[0] == 0x84d4:
+                return self.memory(0x800086c0, 2)
             if pc == MASK:
                 if transmit or demod or parser or training:
                     return r['a4']
@@ -251,16 +278,20 @@ class Probe:
             if pc == 0x15e28 and r['a4'] != MASK:
                 self.last_octet = r['a4']
                 self.rx_octets.append(self.last_octet)
-            if training and pc in (0x7bb4, 0x7f94, 0x7d9c, 0x98ec, 0x97c0):
+            if training and pc in (0x7bb4, 0x7f94, 0x7d9c, 0x98ec, 0x97c0, 0x18a0, 0x8078, 0x9470):
                 pc = r['b3']
                 continue
+            if pc == 0x17b14 and training and training[0] == 0x1ab90:
+                r["a4"] = 0
+                pc = r["b3"]
+                continue
             # Model word fill, ignore analogue gain writes and capture log labels.
-            if pc in (0x280, 0x80e4, 0x8e80, 0x7aa0, 0x9ba8):
+            if pc in (0x280, 0x80e4, 0x8e80, 0x7aa0) or (pc == 0x9ba8 and r["a4"] != 4):
                 if pc == 0x9ba8:
                     self.tx_control = r['a4'], r['b4']
                 if pc == 0x280:
                     base, count = r['a4'], r['b4']
-                    assert (base, count) in ((DET, 14), (DET+256, 64), (DET+512, 64))
+                    assert (base, count) in ((DET, 14), (DET+256, 64), (DET+512, 64), (0x80019a00, 32))
                     for i in range(count):
                         self.memory(base+4*i, 4, 0)
                 if pc == 0x8e80:
@@ -330,6 +361,12 @@ class Probe:
                     v = 31 - (x if signed(x) >= 0 else x ^ MASK).bit_length()
                 elif op == 'addah':
                     v = x + 2*y
+                elif op == 'subc':
+                    v = 2*(x-y)+1 if x >= y else 2*x
+                elif op == 'subaw':
+                    v = x - 4*y
+                elif op == 'subah':
+                    v = x - 2*y
                 elif op == 'subab':
                     v = x - y
                 elif op == 'addaw':
@@ -347,9 +384,9 @@ class Probe:
                 elif op == 'cmpeq':
                     v = (x & MASK) == (y & MASK)
                 elif op == 'cmpgt':
-                    v = signed(x) > signed(y)
+                    v = signed(x) > signed(y, 40 if ':' in args[1] else 32)
                 elif op == 'cmplt':
-                    v = signed(x) < signed(y)
+                    v = signed(x) < signed(y, 40 if ':' in args[1] else 32)
                 elif op == 'cmpgtu':
                     v = x > y
                 elif op == 'cmpltu':
@@ -361,10 +398,14 @@ class Probe:
                     v = signed(x, 40 if ":" in args[0] else 32) >> y
                 elif op == 'sshl':
                     v = max(-2**31, min(2**31-1, signed(x) << y))
+                elif op == 'ssub':
+                    v = max(-2**31, min(2**31-1, signed(x)-signed(y)))
                 elif op == 'sadd':
                     v = max(-2**31, min(2**31-1, signed(x)+signed(y)))
                 elif op == 'mpyhslu':
                     v = signed(x >> 16, 16)*(y & 65535)
+                elif op == 'mpylhu':
+                    v = (x & 65535)*(y >> 16)
                 elif op == 'mpyhlu':
                     v = (x >> 16)*(y & 65535)
                 elif op in ('smpy', 'smpyhl', 'smpylh'):
@@ -409,17 +450,31 @@ if __name__ == '__main__':
     parser.add_argument('--profile', type=int, choices=(0, 4), default=4,
                         help='OAM line configuration bits at +0x88 (4 for G.dmt, 0 for mixed)')
     parser.add_argument('--training', action='store_true', help='continue through hybrid G.dmt training')
+    parser.add_argument('--bulk', action='store_true', help='send numbered AAL5 packets at the R04 loopback rates')
+    parser.add_argument('--superframes', type=int, default=3, help='SHOWTIME superframes per direction')
+    parser.add_argument('--native-rbg', action='store_true',
+                        help='use D50 R-CRC5 and mapper with independent sync gain')
     parser.add_argument('--rms-pilot', action='store_true', help='correct M1122 pilot before CRC generation')
     parser.add_argument('--mute-reverb1', action='store_true', help='mute only C-REVERB1 on the wire')
+    parser.add_argument('--crc-fault', choices=('up', 'down', 'both'), default='',
+                        help='invert the first populated SHOWTIME CRC in the selected direction')
     parser.add_argument('--corrupt', choices=('C-RATES1', 'C-MSG1'),
                         help='invert one outgoing payload symbol without updating the CRC')
     args = parser.parse_args()
+    if args.crc_fault and (not args.native_rbg or args.superframes < 2):
+        parser.error('--crc-fault needs --native-rbg and at least two superframes')
+    if args.bulk and not args.training:
+        parser.error('--bulk requires --training')
+    if args.superframes < 1:
+        parser.error('--superframes must be positive')
     if args.corrupt and not args.training:
         parser.error('--corrupt requires --training')
     if args.mute_reverb1 and not args.training:
         parser.error('--mute-reverb1 requires --training')
     if args.training and not args.oam:
         parser.error('--training requires --oam')
+    if args.native_rbg and not args.training:
+        parser.error('--native-rbg requires --training')
     if args.rms_pilot and not args.training:
         parser.error('--rms-pilot requires --training')
     transaction = None
@@ -463,27 +518,68 @@ if __name__ == '__main__':
                 from .training import Training
                 from gdmt_init import Profile
                 down, up = bytes(range(256)), bytes(reversed(range(256)))
-                profile = Profile(aal5_down=(down,), aal5_up=(up,),
+                if args.bulk:
+                    # Six cells per packet. Leave room for cell acquisition and pipeline delay.
+                    n = max(1, args.superframes-2)
+                    down = tuple(i.to_bytes(4, "big")+down[4:] for i in range(48*n))
+                    up = tuple(i.to_bytes(4, "big")+up[4:] for i in range(3*n))
+                else:
+                    down, up = (down,), (up,)
+                profile = Profile(crc_fault=args.crc_fault, showtime_superframes=args.superframes, aal5_down=down, aal5_up=up,
                                   faults=frozenset([args.corrupt] if args.corrupt else []))
-                dsp = Training(probe, mute_first=args.mute_reverb1)
+                dsp = Training(probe, mute_first=args.mute_reverb1, native_rbg=args.native_rbg, oam=transaction)
                 try:
                     result, pilot = run(late_slot1(args.rom.read_bytes()), native_dispatch=True,
                                         handshake=(remote, central), central_training_dsp=dsp, profile=profile,
-                                        rms_pilot=args.rms_pilot)
+                                        rms_pilot=args.rms_pilot, native_indicators=args.native_rbg)
                     print("Native MEDLEY", pilot.medley.symbols, pilot.medley.selections)
                     print("Acquired", pilot.acquisition.confirmed, "cutback", dsp.cutback)
                     if hasattr(pilot, "bigi") and 6 in pilot.bigi.probes:
                         reply = pilot.bigi.probes[6].reply
                         print("R-B&G original, wire, RMS", reply.original_pilot_gain, reply.pilot_gain, reply.rms_gain)
                     if result.showtime:
-                        if result.downstream["aal5_packets"] != (down,) or result.upstream["aal5_packets"] != (up,):
+                        if result.downstream["aal5_packets"] != down or result.upstream["aal5_packets"] != up:
                             raise RuntimeError("AAL5 payload mismatch")
-                        print("Verified 256 AAL5 bytes each way")
+                        if args.native_rbg:
+                            indicators = pilot.supervisor.indicators
+                            print("M1122 SACHEM RX/TX", indicators.routes(indicators.RX),
+                                  indicators.routes(indicators.TX), "FEBE", indicators.sent)
+                            if (indicators.checked, indicators.errors) != (result.downstream["crc_checked"],
+                                                                          result.downstream["crc_errors"]):
+                                raise RuntimeError("M1122 CRC comparator mismatch")
+                            counters = transaction.read_counters()
+                            print("D50 received IB", [word.hex() for word in transaction.indicator_words])
+                            print("D50 ARM events", [msg.hex() for msg in transaction.alarm_messages])
+                            print("D50 ARM febe-i/f crc-i/f ffec-i/f fec-i/f", counters)
+                            # ARM validates the preceding word on the next bank.
+                            # Allow the initial fault time to return over the line.
+                            if args.superframes >= 5 and counters[:2] != (result.downstream["crc_errors"], 0):
+                                raise RuntimeError("D50 ARM far-end count disagrees with downstream CRCs")
+                            if counters[2:4] != (result.upstream["crc_errors"], 0):
+                                raise RuntimeError("D50 ARM and receiver CRC counts disagree")
+                            if args.crc_fault:
+                                for direction, stats in (("up", result.upstream), ("down", result.downstream)):
+                                    if stats["crc_errors"] != int(args.crc_fault in (direction, "both")):
+                                        raise RuntimeError(f"unexpected {direction} CRC count")
+                        print("Verified AAL5 bytes down/up", len(down)*256, len(up)*256)
+                        for name, stats in (("down", result.downstream), ("up", result.upstream)):
+                            print(name, {key: stats[key] for key in ("frames", "cells", "crc_checked", "crc_errors", "corrected",
+                                  "uncorrectable", "hec_errors", "aal5_errors")})
                     print("Training", result.central, result.remote, result.rates,
                           result.central_reason, result.remote_reason, result.trace[-6:])
                 finally:
+                    if dsp.rbg_status is not None:
+                        print("D50 R-CRC5 status", dsp.rbg_status, "pilot", getattr(dsp, "rbg_pilot", None),
+                              "sync", getattr(dsp, "rbg_sync", None))
+                    print("D50 TX/RX symbols", dsp.tx_symbols, dsp.rx_symbols)
+                    print("D50 board writes", getattr(dsp, "board", None))
+                    if hasattr(dsp, "framer"):
+                        print("D50 framing", dsp.framer.words)
+                        print("D50 CRC periods TX/RX", dsp.framer.tx_crc.completed, dsp.framer.rx_crc.completed)
+                    print("D50 data mode", dsp.data_control, "online", dsp.online)
+                    print("D50 final", dsp.final_frames)
                     print("D50 C-B&G", dsp.bg.hex())
-                    print("D50 R-MEDLEY", dsp.rx_medley, "initial bits", dsp.loading)
+                    print("D50 R-MEDLEY", dsp.rx_medley, "symbols")
                     print("D50 message bits", len(dsp.message_bits), "CRC bytes", dsp.checksums)
                     print("D50 training", dsp.calls, dsp.buffers, dsp.count, dsp.gains)
         else:

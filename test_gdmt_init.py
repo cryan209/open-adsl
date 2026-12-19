@@ -509,5 +509,42 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(result.rates["up_bmax"], 0)
 
 
+class DownTableCheckTests(unittest.TestCase):
+    """Central.check_down_table keeps the exact pilot rule on every path."""
+
+    def central(self):
+        from types import SimpleNamespace
+        profile = Profile()
+        return SimpleNamespace(c_rates_ra=profile.c_rates1, r_msg2={"option": 1}, mode=3,
+                               coded=False, profile=profile, pilot=PILOT_BIN, rx_pos=0,
+                               down_pilot_tolerance_db=0.0, log=lambda *_: None)
+
+    def table(self, pilot_gain):
+        import bitloading
+        target = Profile().c_rates1[0].bits("down", 3)
+        rows, left = [], target
+        for k in range(1, 256):
+            if k == PILOT_BIN:
+                rows.append(bitloading.Entry(0, pilot_gain))
+            elif k >= 33 and left:
+                bits = min(8, left) if left - min(8, left) != 1 else 7
+                rows.append(bitloading.Entry(bits, 512))
+                left -= bits
+            else:
+                rows.append(bitloading.Entry(0))
+        self.assertEqual(left, 0)
+        return tuple(rows)
+
+    def test_firmware_sync_does_not_replace_the_pilot_rule(self):
+        from gdmt_init import Central
+        from gdmt_messages import MessageError
+        c = self.central()
+        Central.check_down_table(c, self.table(512), firmware_sync=512)
+        with self.assertRaisesRegex(MessageError, "pilot entry must be"):
+            Central.check_down_table(c, self.table(483), firmware_sync=512)
+        with self.assertRaisesRegex(MessageError, "D50 sync gain"):
+            Central.check_down_table(c, self.table(512), firmware_sync=528)
+
+
 if __name__ == "__main__":
     unittest.main()

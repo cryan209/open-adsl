@@ -24,6 +24,236 @@ class NokiaTrainingTests(unittest.TestCase):
 
         return NativePilot(NativeHandshake(self.image))
 
+    def test_sachem_overhead_programs(self):
+        from gdmt_data import Buffer, Framing, roles
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        itf = n._r32(pilot.training + 4)
+        irq = Interrupt(pilot)
+        base = n._alloc(0x4200)
+        # The two dispatchers select the same routine for modes 0 and 1.
+        directions = (
+            (0x1200, 0x612, 0x61a, 1, (0xd0f0, 0xd090, 0xd014)),
+            (0x40f8, 0x502, 0x51e, 5, (0x1072c, 0x106c8, 0x10648)),
+        )
+        with irq.installed(itf):
+            for desc, ctrl, table, shift, entries in directions:
+                for i, addr in enumerate((ctrl, ctrl + 2, table)):
+                    n._call(0x17100, base + desc + 8*i, itf, addr)
+                for mode, fast, inter in ((3, 0, 1), (3, 1, 0), (2, 1, 1), (1, 1, 1), (0, 1, 1)):
+                    with self.subTest(table=table, mode=mode, fast=fast):
+                        for offset in (0, 2, 4):
+                            irq.wr(table + offset, 0xdead)
+                        irq.wr(ctrl, 0xffff)
+                        n._call(entries[max(0, mode-1)], base, fast, inter, 0)
+                        self.assertEqual(irq.rd(ctrl), 0xffff if mode < 2 else 0xffff ^ (15 << shift))
+                        if mode < 2:
+                            self.assertEqual(irq.rd(ctrl + 2), 0xffa)
+                        config = Framing(mode, Buffer(overhead=mode != 3 or bool(fast)),
+                                         Buffer(overhead=mode != 3 or bool(inter), lex=mode < 2))
+                        for index, name in enumerate(("interleaved", "fast")):
+                            word = irq.rd(table + 2*index)
+                            other = (irq.rd(table + 4) >> (3*index)) & 7
+                            # Compare the proposed grouping with the independent
+                            # framer. The three IB fields are indistinguishable.
+                            for frame in range(68):
+                                role = roles(config, name, frame)[0]
+                                expected = {None: 7, "crc": 0, "ib0": 1, "ib1": 1, "ib2": 1,
+                                            "aoc": 2, "eoc0": 3, "eoc1": 3, "sync": 7}[role]
+                                slot = {0: 0, 1: 1, 34: 2, 35: 3}.get(frame, 4 if frame % 4 >= 2 else 5)
+                                self.assertEqual(other if slot == 5 else (word >> (3*slot)) & 7,
+                                                 expected, (name, frame, role))
+
+    def test_sachem_alarm_and_overhead_irqs(self):
+        from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_WRITE, UC_HOOK_MEM_READ
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_timers import TimedPilot, MODEM_TASK
+
+        def trace(crc):
+            n = NativeHandshake(self.image)
+            pilot = TimedPilot(n)
+            itf = n._r32(pilot.training + 4)
+            irq = Interrupt(pilot)
+
+            def child(offset, size=0x100):
+                p = n._alloc(size)
+                n._w32(p + 4, itf)
+                n._w32(itf + offset, p)
+                return p
+
+            alarm = n._alloc(0x100)
+            n._w32(alarm + 4, itf)
+            child(0x40, 0x7000)
+            child(0x7c)
+            child(0x70)
+            n._w32(child(0x74) + 8, 2)
+            eoc = child(0xf8, 0x1100)
+            aoc = child(0x100, 0x140)
+            aoc_tx = child(0x104)
+            logger = child(0xd8, 0xd00)
+            n._w32(child(0x78) + 12, itf)
+            sender = child(0xf4, 0x4100)
+            # Isolate timers, startup registration and the AOC consumer.
+            for pc in (0x197f8, 0x1975c, 0x198a4, 0x7154, 0x1afc4):
+                n.cpu.hook_add(UC_HOOK_CODE, lambda *_: n._return(), begin=pc, end=pc)
+            with irq.installed(itf):
+                for p, addr in ((eoc+0x107c, 0x612), (eoc+0x1074, 0x610), (eoc+0x106c, 0x140),
+                                (eoc+0x1084, 0x618), (aoc+0x120, 0x60e), (aoc+0x128, 0x60a),
+                                (logger+0xc88, 0x600), (sender+0x408c, 0x502)):
+                    n._call(0x17100, p, itf, addr)
+                for i, addr in enumerate((0x500, 0x508, 0x518, 0x51a)):
+                    n._call(0x17100, sender + 0x406c + 8*i, itf, addr)
+                n._call(0x2b7d4, alarm)
+                # Sweep one bit at a time through the periodic alarm monitor.
+                found = {}
+                for addr in (0x602, 0x612, 0xc00):
+                    for bit in range(16):
+                        irq.wr(addr, 1 << bit)
+                        n.log.clear()
+                        n._call(0x2b8f4, alarm)
+                        if n.log:
+                            found[addr, bit] = n.log[0].split()
+                        irq.wr(addr, 0)
+                        n._call(0x2b8f4, alarm)
+                self.assertEqual(found, {(0x602, 8): ["FELOF", "ON"], (0x612, 6): ["FELOS", "ON"]})
+                irq.wr(0x612, 0x20)  # EOC FIFO empty
+                n._call(0x1cb40, eoc)
+                n._call(0x1b154, aoc)
+                n.cpu.mem_write(n._r32(itf+8) + 0x301, b"\x09")
+                n._call(0x1b6e4, aoc_tx)
+                n._call(0x1d5f4, sender)
+                n.cpu.mem_write(aoc_tx + 0x24, b"\x56\x34")
+                n.cpu.mem_write(aoc_tx + 0x44, b"\x02")
+                n.cpu.mem_write(sender + 0x4054, b"\x01")
+                n.cpu.mem_write(sender + 0x10, b"\x34\x12")
+                n.cpu.mem_write(sender + 0x35, b"\x05")
+                irq.wr(0x541a, crc)
+                writes, callbacks, reads = [], [], []
+                for pc in (0x10528, 0x10530, 0x10538, 0x104f4, 0x2be98,
+                           0x1cc48, 0x1ceb4, 0x1d78c, 0x1b8a8, 0x1b248, 0x1b510, 0x1b44c):
+                    n.cpu.hook_add(UC_HOOK_CODE, lambda cpu, addr, *_: callbacks.append(addr),
+                                   begin=pc, end=pc)
+                n.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda cpu, op, a, s, v, *_: writes.append((a-irq.bank, v)),
+                               begin=irq.bank, end=irq.bank+0x54ff)
+                n.cpu.hook_add(UC_HOOK_MEM_READ, lambda cpu, op, a, *_: reads.append(a-irq.bank),
+                               begin=irq.bank, end=irq.bank+0x54ff)
+                for status, bits in ((0x148, (1, 2, 3, 0)), (0x140, (0, 1, 3, 2)), (0x110, (0, 2, 1, 3))):
+                    for bit in bits:
+                        if (status, bit) == (0x110, 2):
+                            irq.wr(0x60a, 0x5a)
+                            irq.wr(0x60e, 1)
+                            n.cpu.hook_add(UC_HOOK_MEM_READ, lambda *_: irq.wr(0x60e, 0),
+                                           begin=irq.bank+0x60a, end=irq.bank+0x60b)
+                        irq.post(status, bit, "overhead")
+                        if pilot.message is not None:
+                            n._call(MODEM_TASK, pilot.task)
+                self.assertEqual(callbacks, [0x10528, 0x10530, 0x10538, 0x104f4, 0x2be98,
+                                             0x1cc48, 0x1ceb4, 0x1d78c, 0x1b8a8, 0x1b248, 0x1b510, 0x1b44c])
+                self.assertEqual(n.cpu.mem_read(aoc+0x20, 1), b"\x5a")
+                self.assertNotIn(0x541a, reads)
+                self.assertEqual([(a, v) for a, v in writes if 0x500 <= a < 0x600],
+                                 [(0x502, 4), (0x500, 0x1234), (0x508, 5), (0x50a, 0x3456), (0x516, 0x1200)])
+                self.assertIn("DGasp occurred", n.log)
+                return reads, writes
+
+        self.assertEqual(trace(0), trace(1))
+
+    def test_sachem_tx_queue_registers(self):
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        itf = n._r32(pilot.training + 4)
+        irq = Interrupt(pilot)
+        tx = n._alloc(0x4100)
+        n._w32(tx + 4, itf)
+        with irq.installed(itf):
+            for i, addr in enumerate((0x500, 0x508, 0x518, 0x51a, 0x502)):
+                n._call(0x17100, tx + 0x406c + 8*i, itf, addr)
+            n._call(0x1d5f4, tx)
+            self.assertEqual((irq.rd(0x518), irq.rd(0x51a)), (0xc0c, 0xe7bf))
+            # Seed the first queue and run the registered callback directly.
+            n.cpu.mem_write(tx + 0x4054, b"\x01")
+            n.cpu.mem_write(tx + 0x10, b"\x34\x12")
+            n.cpu.mem_write(tx + 0x35, b"\x05")
+            n._call(0x1d78c, tx)
+            self.assertEqual((irq.rd(0x500), irq.rd(0x508)), (0x1234, 5))
+            self.assertEqual((irq.rd(0x518), irq.rd(0x51a)), (0xc0c, 0xe7bf))
+
+    def test_runtime_crc_irq_and_indicator(self):
+        from types import SimpleNamespace
+        from unicorn import UC_HOOK_MEM_WRITE
+        from gdmt_data import FrameReport, crc8
+        from maintenance import Maintenance
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_runtime import RuntimeIndicators, RuntimeStatistics
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        itf = n._r32(pilot.training + 4)
+        irq = Interrupt(pilot)
+        port = n._alloc(0x7000)
+        n._w32(itf + 0x40, port)
+        for offset in (0x70, 0x74, 0x84):
+            obj = n._alloc(0x100)
+            n._w32(itf + offset, obj)
+            n._w32(obj + 4, itf)
+            n._w32(obj + 8, 2)
+        with irq.installed(itf):
+            # Original mode-3 program for a single interleaved path.
+            rx = port + 0x10dc
+            n._call(0x17100, rx + 0x1200, itf, 0x612)
+            n._call(0x17100, rx + 0x1210, itf, 0x61a)
+            n._call(0xd014, rx, 0, 1)
+            tx = port + 0x2578
+            n._call(0x17100, tx + 0x40f8, itf, 0x502)
+            n._call(0x17100, tx + 0x4108, itf, 0x51e)
+            n._call(0x10648, tx, 0, 1)
+        runtime = RuntimeIndicators(irq)
+        m = Maintenance("R")
+        m.runtime_indicators = runtime
+        faults = (False, True, False)
+        payload = b"interleaved mux"
+        for bad in faults:
+            runtime.update(payload)
+            self.assertEqual(runtime.check(crc8(payload) ^ int(bad)), bad)
+            # Both alternative sources contradict the comparator.
+            n._w32(0x3f65c, int(not bad))
+            m.reported["crc_i"] = not bad
+            self.assertEqual(m.indicators()[1], 0xfe if bad else 0xff)
+        self.assertEqual(runtime.sent, list(faults))
+        irq.wr(0x51e, 0x3248 | (7 << 6))
+        runtime.update(payload)
+        self.assertTrue(runtime.check(crc8(payload) ^ 1))
+        self.assertEqual(m.indicators()[1], 0xff)
+        irq.wr(0x51e, 0x3248)
+        self.assertEqual(m.indicators()[1], 0xff)
+        self.assertNotIn("statistics", irq.events)
+
+        # Exercise the independent statistics observer after transmission.
+        stats = RuntimeStatistics(SimpleNamespace(n=n, itf=itf, irq=irq))
+        writes = []
+        hook = n.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda cpu, op, addr, *args: writes.append(addr - irq.bank),
+                              begin=irq.bank, end=irq.bank + 0x54ff)
+        try:
+            for i, bad in enumerate(faults, 1):
+                stats.receive(FrameReport("interleaved", 68*i, b"", 0, 0, crc_error=bad))
+        finally:
+            n.cpu.hook_del(hook)
+        self.assertEqual(writes, [])
+        self.assertEqual(stats.samples, [0, 1, 0])
+        self.assertEqual(bytes(n.cpu.mem_read(stats.stats + 14, 2)), b"\x01\x00")
+        self.assertEqual(irq.events.count("statistics"), 3)
+
     def test_logger_reads_signed_xy_power_and_status_from_sachem_aperture(self):
         from struct import pack, unpack
 

@@ -159,10 +159,12 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
         native_rate_ra=False, native_rate1=False, shared_capabilities=False, mask_upstream=True,
-        central_request_detector=None, rms_pilot=False, handshake=None, **options):
+        central_request_detector=None, rms_pilot=False, handshake=None, native_indicators=False, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
 
+    if native_indicators and not native_dispatch:
+        raise ValueError("M1122 indicator reporting requires native dispatch")
     if native_dispatch:
         native_timers = native_reverb = native_rate1 = native_rate_ra = native_rate2 = True
         native_rbg = shared_capabilities = True
@@ -210,6 +212,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
             detector.messages.dispatcher = detector
             detector.exchange = RateExchange(detector, detector.native._r32(detector.messages.message + 4))
             from .training_showtime import Supervisor
+            detector.native_indicators = native_indicators
             detector.supervisor = Supervisor(detector.exchange)
             from .training_sachem import TrainingSachem
             detector.sachem = TrainingSachem(detector)

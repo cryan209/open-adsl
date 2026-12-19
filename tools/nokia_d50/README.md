@@ -1275,3 +1275,371 @@ With `--training --rms-pilot`, strict validation reached 7616/512
 kbit/s SHOWTIME, three superframes per direction without CRC errors
 and 256 verified AAL5 bytes each way. With `--training` alone the
 same C-B&G was produced but R-B&G still failed the pilot check.
+
+### D50 rate selection and final messages
+
+The live `--training` path now starts 0x126a8 with its entry flag set.
+The bench supplies the four C-RATES-RA offers it already sent, framing
+mode, coding flag, bit limit, margin policy and the M1122 carrier plan.
+The DSP scans the 30-byte records from iteration −4. It uses 0x11804
+and 0x11500 to evaluate the offering and framing, then runs its margin
+and gain handlers. The bench checks the DSP target against the selected
+option after selection. A synthetic regression makes the first option
+too large and checks that the DSP selects option 2 and emits 0x12
+for downstream option 1.
+
+0xea34 builds C-MSG2 using the line measurements and 0xe878 consumes
+the checked R-RATES2 byte and builds C-RATES2. The probe skips the
+notification at 0x18a0. Records 0x80018968, 0x80018988 and 0x800189a8
+call 0x1a760 to emit 6, 3 and 64 symbols including the DSP's CRCs.
+The bench checks the two mode-1 banks at tones 43 and 91 for agreement
+and renders their sign bits with its usual pilot, IFFT and prefix.
+
+The R04 run selected option 1 both ways. C-MSG2 with CRC was
+`e6 00 06 cc a0 a7` and C-RATES2 with CRC was `11 08 01`. The DSP
+reported Bmax 230, margin 6 dB and attenuation 25.5 dB. The previous
+bench estimate was 3.27 dB. The scale of the ADC energy and gain
+inputs to 0xe060 remains uncalibrated. No attenuation override was
+applied. Strict validation with `--rms-pilot` reached 7616/512 kbit/s,
+verified 256 AAL5 bytes each way and checked three superframes each
+way without CRC errors. Without the correction the exchange stopped
+at R-B&G (483 versus 528).
+
+### D50 R-B&G reception with the original M1122 pilot
+
+Add `--training --native-rbg` to the ROM/OAM probe command, leaving
+`--rms-pilot` off. The bench finds R-SEGUE4, supplies the 512 timed
+FFT windows and equalizes the two upstream banks. The probe stages
+these complex values with a unity channel reference. REVERB5C
+(0x1ab90) calls 0x1c700 for tones 10–13 and 20–23 and 0x1a9cc for
+the two CRCs and backup selection. The separate 0x17b14 signal
+monitor is stubbed to zero. The regression corrupts one bank and
+checks byte-exact recovery, then corrupts both and gets status 3.
+
+REVERB5D (0xe4b8) expands 32 rows per call, finishing on call eight.
+The hardware upload at 0x8078 is stubbed. The bench compares all
+255 bit counts with the received table and checks payload size,
+constellation limits and valid gains. The firmware computes a separate
+sync gain from loaded tones at offset 18 of the block pointed to by
+port +4. The bench checks that result against RMS within one Q3.9
+unit and uses it for downstream sync symbols. It keeps the received
+pilot gain for data symbols. This models the board output, which
+has not been measured on hardware.
+
+R04 sent 483 unchanged. R-CRC5 passed (status 0), the DSP calculated
+528 for sync and the hybrid link reached 7616/512 kbit/s SHOWTIME.
+Both directions verified 256 AAL5 bytes and three superframes without
+CRC errors. The control run with only `--training` still rejected
+483 against 528. The firmware result demonstrates interoperability
+in this model and does not establish strict pilot equality.
+
+### Final SEGUE and SHOWTIME entry
+
+Run the same `--training --native-rbg` exchange without `--rms-pilot`.
+The bench clocks the last training records and assumes zero extra
+hardware delay. The REVERB5I/C-SEGUE3 timer at 0xe0a8 starts the
+transition and returns completion after ten calls in C-SEGUE3.
+The DSP writer at 0x1774c requests mode 2, gain −4813. The bench
+renders the prefixed PCM using the returned mask. The M1122 must
+observe all ten reversals before sending R-SEGUE5.
+
+On entry to RSEGUE5A, 0x18360 selects mode 4. The probe stages the
+packed R-B&G pilot word at A10 + 0x11e in its split context. With
+gain 483 the control word was 4540 (4813 × 483 shifted right nine).
+The bench continues to synthesize data with the negotiated table.
+Register services 0x9470, 0x9660 and 0x95a4 are stubbed.
+
+The bench supplies equalized FFT windows, a linked list of loaded
+upstream tones in ascending order and a matching REVERB reference.
+The original 0x181c0 handler calls 0x17b14 on each window here.
+The earlier R-B&G monitor stub applies only inside 0x1ab90.
+In RSEGUE5A the fourth window returned 1. In RSEGUE5B all nine
+remaining windows returned 0 as required. A premature return to
+REVERB and silence both produced status 3 in separate tests.
+
+On the first upstream data symbol, the probe executes the SHOWTIME
+receive entry 0x18710. It requires a normal return and an increment
+of the line counter at +8 before reporting C-SHOWTIME. This tests
+the entry path only. The bench supplies scratch buffers, framing,
+and subsequent central data processing. R04 reached 7616/512 kbit/s
+and verified 256 AAL5 bytes and three CRC-clean superframes each way.
+
+### Continuous SHOWTIME handlers
+
+For the sustained R04 test, append
+`--training --native-rbg --superframes 64 --bulk` to the ROM/OAM
+probe command. Leave `--rms-pilot` off. The default run retains three
+superframes and one 256-byte AAL5 packet each way. Bulk mode queues
+numbered 256-byte packets for the 7616/512 kbit/s profile, leaving
+room for cell synchronization and interleaver delay.
+
+The probe now clocks 0x18360 and 0x18710 for every downstream and
+upstream symbol respectively, checking the DSP's 68 data / 1 sync
+phase against the line schedule. The mode-4 entry is the first TX
+data call. The TX handler maintains the frame counter and services
+pending changes. For the initial table the board model uses the
+mantissas and packed exponents written by 0xe4b8, normalized against
+the firmware 4-QAM coefficient. The data pilot retains its negotiated
+gain. No bit swaps were requested in this test.
+
+Upstream, the bench FFT and channel equalizer feed 0x1c420 with
+signed fixed-point values (4096 units per amplitude, shifted left
+eight bits). The DSP starts with unity coefficients and its complex
+output at port pointer +76, scaled by 1/256, feeds the trellis decoder.
+Sync symbols use the REVERB scaling and the firmware sync path.
+The bench also checks sync independently. Framing, trellis coding,
+the mapper hardware model, ATM/AAL5 and CRC accounting remain outside
+the D50 DSP. This is a routine-level run on the simulated line.
+
+The 64-superframe run clocked 4430 TX and 4416 RX symbols including
+the TX lead. It verified 2976 downstream and 186 upstream packets
+(761856 and 47616 bytes), in order and byte for byte. The deframers
+reported 63 CRC checks each way, zero CRC errors, zero corrected or
+uncorrectable codewords, zero HEC errors and zero AAL5 errors.
+
+### D50 framing setup at 0x139cc
+
+With `--training --native-rbg --superframes 64 --bulk`, the probe now
+runs 0x139cc before data mode. The adapter supplies the four C-RATES-RA
+records at port + 0x5f8, zero-based upstream and downstream selections
+at +0x690 and +0x6a8, and negotiated trellis and mode at +0x69b and
++0x6a0. The board descriptor and completion mailbox are simulated.
+The DSP writes 2 to the mailbox after returning from 0x132a4.
+
+The adapter reads the record pointed to by port + 0x2b4. For this
+mode-3 interleaved AS0/LS0 profile with S=1, the following word
+indices drive the bench framer and deframer. Each layout must agree
+with the corresponding negotiated option before the transfer starts.
+
+| Field | Downstream word | Value | Upstream word | Value |
+| --- | ---: | ---: | ---: | ---: |
+| Mux bytes including sync | 19 | 239 | 37 | 17 |
+| RS parity bytes | 14 | 16 | 32 | 4 |
+| Encoded bytes | 20 | 255 | 38 | 21 |
+| Interleave depth | 17 | 32 | 35 | 8 |
+| Trellis enabled | 21 | 1 | 39 | 1 |
+
+The 64-superframe repeat matched the byte counts and zero-error
+results above. In a separate eight-superframe control, a temporary
+bench hook inverted the first populated CRC byte in each transmitter
+before scrambling and FEC. Each receiver flagged exactly one of seven
+checks and all AAL5 payloads matched.
+
+This establishes firmware configuration only. The bench still muxes
+the bytes, runs the trellis codec and computes and checks CRC-8.
+No per-frame D50 implementation of those operations was identified.
+
+### SHOWTIME board command queue
+
+On the native R-B&G path the DSP now executes 0x9ba8 in mode 4,
+0x9660 and 0x95a4. Other transmit modes still use the argument hook.
+The probe supplies a line-zero queue at 0x8001b100 through the pointer
+at 0x80000704 and copies the mode table from 0x8000aa34. Each entry
+after the four-byte header holds a 16-bit address and a 32-bit value
+at offset four. The model checks command order and clears the count
+after each batch.
+
+TX entry writes C1, C2, C0, C3, 92 and 94 (hex). For the initial
+table, the data pilot uses (C3 >> 4) / 4813. With the M1122 pilot
+word 483 the DSP queued 72640, giving 4540 / 4813 after truncation.
+RX entry writes 2B and 27. The probe requires 27 to be one before
+accepting RX entry. Other writes are recorded without modeling their
+electrical effects. The board and per-frame codec are still simulated.
+
+The 64-superframe transfer repeated at 7616/512 kbit/s with all
+761856 downstream and 47616 upstream bytes verified and 0/63 CRC
+failures each way. The eight-superframe corruption control again
+reported 1/7 failures each way.
+
+### Line-zero framing DMA and CRC model
+
+The native R-B&G run now calls 0x9330 after 0x139cc. This executes
+the transfer builder called at 0x14d70. The harness schedules it and
+provides an empty queue via 0x80000700. The DSP emits a five-word
+descriptor with a count of 66 words, destination 0x0040015c, source
+from port + 0x2b4 and control 0x03000051. The model snapshots the
+source when it consumes the descriptor. Changes to DSP RAM alone
+do not reprogram the peripheral.
+
+For this interleaved mode-3 profile, the model reads TX/RX mode
+at words 0/23, AS0/LS0 at 2/25 and S at 15/34, alongside the fields
+listed above. Words 21/39 select the existing trellis codecs. The
+negotiated options are an independent check on the latched values.
+Remaining words are retained without assigning undocumented behavior.
+
+Each D50 direction uses a streaming reflected CRC-8 accumulator
+(0xb8). It clocks K-1 bytes on frame zero and K on frames 1–67,
+using the programmed mux length K. CRC insertion and checking follow
+the mode-3 sync slot. This is inferred hardware behavior. No separate
+firmware-controlled CRC enable, polynomial or error counter register
+has been verified. The peer continues to use the whole-superframe CRC.
+
+With 64 superframes and bulk traffic, the D50 model completed 64 TX
+and 63 RX CRC periods due to TX lead. Both receivers checked 63 CRCs
+with no failures. All 761856 downstream and 47616 upstream bytes
+matched. In the eight-superframe control, inverting the first populated
+CRC byte at each transmitter produced exactly one failure in seven
+checks in each direction, with every AAL5 packet intact.
+
+### CRC status and original ARM counters
+
+Use `--training --native-rbg --bulk --superframes 8 --crc-fault up`
+with the R04 and OAM images. Substitute `down` or `both` to exercise
+the D50 TX path. The fault changes the first populated CRC byte before
+scrambling and FEC, leaving the bearer bytes intact.
+
+* On TX the harness requests a single error by setting port byte +1
+  (OAM name bCorruptCRC) to 4. The DSP block at 0x8860 writes that
+  byte to 0x400174 and clears the request when bit 2 is set. The model
+  interprets this as inversion of the next CRC. The exact electrical
+  corruption pattern is unknown.
+* On RX the modeled CRC comparator drives bit 7 of line-zero status
+  0x4000a8 for an interleaved mismatch. The DSP block at 0x84d4
+  extracts bits 5–7 and ORs them into byte 3 of the active indicator
+  bank at port + 0x5cc or + 0x5dc. The harness now supplies separate
+  strobes from the decoded upstream indicator bytes. The next bank
+  switch publishes the completed bank at port + 0x5c8.
+* ARM dispatch at 0x115e24 reads the bank index via HPI. The original
+  0x116e3c handler increments 16-bit CONFIG + 0x348 (crc-i) for bit 7
+  or +0x34a (crc-f) for bit 5, then acknowledges the bank via HPI.
+  Counter names follow the 0x10999c diagnostic and its 0x11e838 table.
+  The probe calls 0x107f6c once at run end to publish the interval at
+  LINE + 0x8e0 and clear the working counts. These are ARM RAM
+  counters. The harness does not copy bench counts into them.
+  The RTOS queue submission at 0x106794 is captured, not delivered.
+
+The clean 64-superframe run passed 63 checks per direction with zero
+ARM errors. An upstream-only eight-superframe run gave one crc-i,
+zero crc-f and an ARM event with argument 0xf00. A downstream-only
+run gave one peer CRC error and zero D50 local CRC errors. Both short
+runs verified 73728 downstream and 4608 upstream AAL5 bytes. The
+separate D50_STM/D50_OAM test injects both status bits and checks
+interval reset. The original alarm test used idle indicators and omitted the first
+indicator word. The current runs below include that word.
+
+### Far-end CRC feedback over SHOWTIME PCM
+
+Repeat the eight-superframe bulk run with no fault, then with
+`--crc-fault down`, `--crc-fault up` and `--crc-fault both`.
+The M1122-side maintenance model sets active-low bit 8 on detection
+of a downstream interleaved CRC failure. Its framer sends the three
+indicator bytes in mux frames 1, 34 and 35. The D50 adapter takes
+the bytes recovered by the upstream deframer before the bench decodes
+their meaning. It replays the three strobes (4, 8, 16) at 0x4000a8
+when a complete word is available. The first also carries local CRC
+status. No downstream error count is passed to the D50.
+
+The original DSP fills the alternating banks. The ARM handler at
+0x116e3c saves the indicator word at LINE + 0x808. On the following
+valid CRC it calls 0x1171dc, which counts active-low bits 8 and 10
+at CONFIG + 0x344 and +0x346. The last word needs a later CRC to
+be counted. An isolated firmware test also checks rejection when
+that CRC fails.
+
+| Injected CRC | Third upstream word | ARM febe-i | ARM crc-i |
+| --- | --- | ---: | ---: |
+| None | FF FF FF | 0 | 0 |
+| Downstream | FF FE FF | 1 | 0 |
+| Upstream | FF FF FF | 0 | 1 |
+| Both | FF FE FF | 1 | 1 |
+
+Each run verified 73728 downstream and 4608 upstream AAL5 bytes.
+No queued ARM alarm messages were observed in these four runs.
+The M1122-side CRC and indicator generation are modeled. The
+D50 DSP and ARM indicator handling execute the original images.
+
+### M1122 SACHEM overhead routing and FEBE
+
+With `--training --native-rbg`, the M1122 R04 routines at 0xd014
+(RX) and 0x10648 (TX) program the mode-3 overhead tables. The
+descriptor offsets follow the constructors at 0xcf44 and 0x10574.
+
+| Direction | Control | Three 16-bit registers | Interleaved-only values |
+| --- | --- | --- | --- |
+| RX | 0x612 | 0x61a, 0x61c, 0x61e | 0x3248, 0x7fff, 0x003a |
+| TX | 0x502 | 0x51e, 0x520, 0x522 | 0x3248, 0x7fff, 0x003a |
+
+The writes are observed. The selector meanings are inferred. Reading
+0x3248 as five three-bit fields from the low end gives 0,1,1,1,3.
+The model interprets the first field as CRC and the next three as
+indicator slots 1, 34 and 35. It checks the complete program on
+startup and reads the CRC and slot 34 selectors live. Only this
+interleaved profile is supported.
+
+The modeled comparator checks the previous downstream mux bytes
+against the received CRC-8. A mismatch sets an internal latch until
+the next upstream indicator word, where selector 1 sends active-low
+IB8. No separate latch address has been identified. The transfer
+does not start the statistics IRQ probe or read snapshot 0x3f65c.
+The independent test of the 0x15a68 handler uses inferred interval
+counter 0x541a and IRQ 0x148 bit 4.
+
+Repeating the four eight-superframe transfers reproduced the table
+and byte counts above. In a negative control, changing TX 0x51e to
+0x33c8 after setup selected 7 (modeled disabled) for slot 34. The
+same downstream mismatch then produced FF FF FF and zero D50 FEBE,
+triggering the expected probe count failure. This checks the modeled
+routing dependency. Physical SACHEM selector behavior remains unverified.
+
+#### R04 selector and latch probes
+
+`test_sachem_overhead_programs` executes both sets of Thumb routines
+with isolated register descriptors. The observed words are in ascending
+address order starting at RX 0x61a or TX 0x51e.
+
+| Mode and path | RX / TX routine | Interleaved | Fast | Extra fields |
+| --- | --- | --- | --- | --- |
+| 3 interleaved | 0xd014 / 0x10648 | 3248 | 7fff | 3a |
+| 3 fast | 0xd014 / 0x10648 | 7fff | 3248 | 17 |
+| 2 both | 0xd090 / 0x106c8 | 2490 | 3248 | 1a |
+| 0 or 1 both, fourth argument zero | 0xd0f0 / 0x1072c | 7ff8 | 3248 | 1f |
+
+The candidate decode agrees with `gdmt_data.roles` over 68 frames.
+Selector 0 occurs in the proposed CRC field even in 7ff8, where
+the other four fields are 7. Selector 1 follows the group of three
+indicator bytes. The split mode suggests 2 for AOC and 3 for EOC.
+The low and high three-bit fields of the last word track interleaved
+and fast respectively. Selector 7 also appears where the framer
+generates sync in full overhead mode, so it need not silence a byte.
+The tables alone cannot distinguish permutations of the three IB
+slots. In particular, bits 8:6 selecting frame 34 remains a hypothesis.
+
+`test_sachem_tx_queue_registers` executes 0x1d5f4, which initializes
+0x518 and 0x51a to 0x0c0c and 0xe7bf. Calling its registered handler
+0x1d78c with a seeded queue sends the data and count to 0x500 and
+0x508 through 0x1d75c. Neither initialization word changed in this test.
+`test_runtime_crc_irq_and_indicator` watches guest writes across the
+modeled SACHEM bank (0x0000–0x54ff) during three statistics interrupts.
+The samples were 0, 1, 0 with no guest bank writes. These probes
+do not establish a CPU-visible FEBE latch or rule out an internal
+hardware connection or another interrupt path.
+
+#### R04 alarm, AOC and EOC interrupts
+
+`test_sachem_alarm_and_overhead_irqs` runs the original dispatcher
+at 0x11a28 and the modem task for deferred callbacks. It uses isolated
+objects, stubs timer services, startup registration and the higher-level
+AOC consumer, and supplies a one-byte AOC FIFO and empty EOC RX FIFO.
+
+| Status | Bits in execution order | Thumb callbacks in the same order |
+| --- | --- | --- |
+| 0x148 | 1, 2, 3, 0 | 10528, 10530, 10538, 104f4 |
+| 0x140 | 0, 1, 3, 2 | 2be98, 1cc48, 1ceb4, 1d78c |
+| 0x110 | 0, 2, 1, 3 | 1b8a8, 1b248, 1b510, 1b44c |
+
+The periodic monitor at 0x2b8f4 logged FELOF for 0x602 bit 8
+and FELOS for 0x612 bit 6 during single-bit sweeps including 0xc00.
+The dying-gasp callback set 0x502 bit 2. The two seeded TX queues
+wrote EOC data/count at 0x500/508 and AOC data/control at 0x50a/516.
+These were the only writes in 0x500–0x5ff. All twelve callbacks
+had identical register read addresses and writes with 0x541a set to
+zero and one. None read that counter. This comparison changes the
+counter alone and cannot emulate an unknown hardware interrupt source.
+
+`test_arm_indicator_slots` tags the modeled interleaved slots with
+distinct bytes and moves an active-low bit 0 through frames 1, 34
+and 35. The D50 DSP and ARM preserve the bytes in that order at
+LINE + 0x808. Only frame 34 increments FEBE-I. This verifies the
+bench mapping through the D50 adapter, which supplies strobes 4, 8
+and 16. The M1122 selector fields all contain 1, so the firmware
+writes observed here cannot distinguish their individual ordering.

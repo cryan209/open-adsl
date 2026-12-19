@@ -11,8 +11,8 @@ class Interrupt:
         self.n = pilot.native
         self.irq = self.n._alloc(0xC20)
         # SACHEM map RAM extends through the TX window at 0x3800.
-        # Reserve another two pages for the modeled runtime program ports.
-        self.bank = self.n._alloc(0x4400)
+        # Include the runtime program ports and the statistics bank at 0x5400.
+        self.bank = self.n._alloc(0x5500)
         self.events = []
 
     def wr(self, offset, word):
@@ -36,7 +36,7 @@ class Interrupt:
             for entry in (0x7024, 0x7030):  # RTOS lock/unlock
                 hooks.append(n.cpu.hook_add(UC_HOOK_CODE, lambda *_: n._return(), begin=entry, end=entry))
             hooks.append(n.cpu.hook_add(UC_HOOK_MEM_READ, lambda *_: self.wr(0x104, 0),
-                                        begin=self.bank + 0x118, end=self.bank + 0x169))
+                                        begin=self.bank + 0x110, end=self.bank + 0x169))
             yield self
         finally:
             for hook in hooks:
