@@ -5,9 +5,27 @@ Its only firmware-directory item is a PDF that refers updates to Xtra.
 A [2007 owner report][early] identifies gateway firmware
 `V3.00B01T01.TX.20060517`. A second [2008 owner report][later] lists
 `V3.00B01T01.TX.20070418` with Annex A DSP `7.03.01.00` and an ADSL2+
-connection. [Another report][revc] identifies a Rev C unit with Xtra
-firmware. The reports do not identify shipping hardware for every
-firmware version or establish any matching binary.
+connection. A separate [as-delivered owner report][xtra-gen2] names
+that same April 2007 build on an **Xtra DSL-502T Gen II**. Another
+participant in that thread describes a non-Gen-II Xtra unit, and a
+[separate report][revc] identifies a Rev C unit with Xtra firmware.
+The vendor's Rev A directory is not a complete hardware map. These
+reports do not establish the exact PCB revision of the April 2007
+unit or provide its firmware bytes.
+
+The Gen II owner reported that the normal updater rejected generic
+NZ `V3.02B01T01.NZ.20071119`. D-Link's [generic release directory][nz07]
+lists a 2,584,584-byte single image, but its direct download returned
+404 when checked. It remains an offline comparison lead, not an Xtra
+backup or an upgrade recommendation.
+
+If an original Xtra unit turns up, record the label, hardware revision,
+gateway and DSL versions, and preserve the existing image by read-only
+means if available. For a PPP-free copper test, use documented true
+1483 bridging on a generic stock modem, or capture only the PHY on the
+Xtra unit first. The [reported half-bridge setup][half] followed a change
+to generic AU firmware and still terminated PPP on the modem; it does
+not establish true bridge support on the shipped Xtra image.
 
 The exact [Telecom support URL][old] was recovered from the [2009
 thread that links to it][thread], but that URL and its newer RightNow
@@ -53,6 +71,9 @@ No firmware is bundled.
 [xtra]: https://files.dlink.com.au/DSL-502T_TX/REV_A/Firmware/
 [early]: https://www.geekzone.co.nz/forums.asp?forumid=64&topicid=18034
 [later]: https://www.geekzone.co.nz/forums.asp?forumid=39&topicid=21336
+[xtra-gen2]: https://www.geekzone.co.nz/forums.asp?forumid=49&topicid=19171
+[nz07]: https://files.dlink.com.au/DSL-502T-GenII_NZ/REV_C/Firmware/Firmware_V3.02B01T01.NZ.20071119_WEB/
+[half]: https://www.geekzone.co.nz/forums.asp?forumid=49&topicid=18700
 [revc]: https://www.geekzone.co.nz/forums.asp?forumid=39&topicid=24286
 [old]: http://telecom.custhelp.com/cgi-bin/telecom.cfg/php/enduser/std_adp.php?p_faqid=1361
 [thread]: https://www.gpforums.co.nz/big-time-ping-today-t363227-s50.html
