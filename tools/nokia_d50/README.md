@@ -346,7 +346,7 @@ No ITU-T recommendation defines CAP RADSL. All the ITU ADSL recommendations (G.9
 | B.5.6.5: alerting, analogue front-end training, timing, echo-canceller and equaliser training, Tomlinson coefficient exchange on a 4-point CAP signal, then trellis-coded data | handshake behind the memory 4 doorbell, rate choice through `YAT_tbl`, then training in the chosen rate set |
 | B.5.3.6: one fixed symbol rate per bit rate, 233.6 or 386.667 kbaud | four rates chosen at startup: 136, 340, 680 and 952 kbaud, with the far end's requested rate and capability in words `0x21`–`0x22` |
 | B.5.6.6: a retrain always starts again from silence and alerting | the bit-15 path resumes data mode without training, so it has no counterpart in Annex B |
-| 5.6.1.1: start-up detects and compensates tip-ring polarity reversal and pair interchanges | a plausible meaning for `ATT_LINE_SWAP_STATUS` (2), but `StatusXCVR`'s case for it is empty and nothing links it to status 28 |
+| 5.6.1.1: start-up detects and compensates tip-ring polarity reversal and pair interchanges | a plausible meaning for `ATT_LINE_SWAP_STATUS` (2), but this host never implements it (see [Status 2](#status-2-att_line_swap_status)) |
 
 So the ITU text confirms what the SQ, power and vendor statuses mean in CAP terms, and shows the overall shape of a CAP startup. It doesn't settle any of the open chip words. RADSL's rate negotiation, its handshake and the resume path are outside every ITU CAP specification. The `WARM` strings in the CAP4 host (`cap4WarmInit`, "WARM start not yet implemented") are about restarting the card's software, not the line.
 
@@ -423,6 +423,17 @@ The host uses almost none of it:
 - Status 28 has no name. The name tables and both printers (`PrintStatusRequested`, `PrintStarStatusResult`) stop at 27, so `sec` shows it as "Unknown Value", and none of the `sec` status groups asks for it. Nothing in the host requests it either. Only a status request that passes the code through can reach it: the HIP serial path (`ATTGetStatus`) or `SctGetStatusCommandMsgHandler`.
 
 So word `0x1f` carries at least one handshake flag in bit 6 that a remote manager could poll as status 28. Which flag it is isn't recorded anywhere in this host. The only named status with an empty case is 2, `ATT_LINE_SWAP_STATUS`, but nothing links the two. R5.1.2 has the same reads and the same case 28.
+
+### Status 2, `ATT_LINE_SWAP_STATUS`
+
+The host names status 2 but never implements it:
+
+- **`StatusXCVR` returns success with nothing filled in.** Entry 2 of its jump table points straight at the common exit, `li r3, 3`, so it returns `ATT_OK` (3) without writing to the caller's 4-byte result. No other status shares that entry. Codes above 28 return `ATT_NOT_SUPPORTED` (6) instead, so a caller can't tell status 2 apart from a real answer by its result code.
+- **Callers get an echo and stack bytes.** A caller puts the status code in byte 0 before the call, so that byte comes back as 2. `GetStarStatusCmd` sets nothing else and copies all four bytes into the reply, so bytes 1–3 are whatever was on its stack. `ATTGetStatus`, the HIP serial path, sets byte 1 from the HIP mailbox (or 0) and sends bytes 2–3 unset.
+- **The debug printers mark it unimplemented.** `sec`'s printer shows "2 ATT_LINE_SWAP_STATUS = Unimplemented". Status group 98 (All Statuses) asks for it, but group 97 (All Applicable Statuses) leaves it out, along with 11, 16, 18, 19 and 20.
+- **No other code is involved.** No script row, port variable or other host function deals with line swaps. The only "swap" strings in the host belong to the DMT cards' bit swap.
+
+R5.1.2 is the same. The name comes from AT&T's status list, which the host copies whole (`ATT_FW_REL` 0 to `ATT_RMT_GAIN_STATUS` 27). The chip may detect a swapped line, as G.991.1 requires of CAP HDSL for tip-ring reversal, but this host never reads or reports it. `empty_statuses` finds the empty case from the jump table.
 
 ### Saving and restoring the startup variables
 

@@ -144,6 +144,17 @@ class Cap4Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cap4.readbacks(bytes(17))
 
+    def test_status_cases_follow_the_jump_table(self):
+        # Two instructions, bctr, then a 29-entry table, then the two cases.
+        table_start = 12
+        exit_at = table_start + 4 * cap4.STATUS_CODES
+        cases = [exit_at + 4 if n != 2 else exit_at for n in range(cap4.STATUS_CODES)]
+        code = (pack(">III", 0x60000000, 0x60000000, cap4.BCTR)
+                + b"".join(pack(">i", c - table_start) for c in cases)
+                + pack(">II", cap4.LI_R3 | cap4.ATT_OK, 0x981c0000))
+        self.assertEqual(cap4.status_cases(code), cases)
+        self.assertEqual(cap4.empty_statuses({"StatusXCVR": code}), [2])
+
     def test_register_loads_run_to_the_end_row(self):
         table = (bytes((0, 0x40, 0, 0)) + pack(">I", 0x800a) + bytes((0, 0x1a, 0, 0)) + pack(">I", 0x8000)
                  + bytes((255, 0, 0, 0, 0, 0, 0, 0)))
@@ -346,6 +357,12 @@ class Cap4ArchiveTests(unittest.TestCase):
             self.assertFalse({v for v, _, o, isvar in tests} & {104, 106}, s)
             self.assertFalse({o for v, _, o, isvar in tests if isvar} & {104, 106}, s)
             self.assertFalse({v for v, _ in cap4.assignments(symbols[f"IMMR_tbl_{s}"])} & {104, 106}, s)
+
+    def test_line_swap_status_is_empty(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        self.assertEqual(cap4.empty_statuses(symbols), [2])
+        cases = cap4.status_cases(symbols["StatusXCVR"])
+        self.assertEqual(cases.count(cases[2]), 1)
 
 
 if __name__ == "__main__":

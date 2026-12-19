@@ -178,6 +178,10 @@ def transfers(symbols: dict[str, bytes]) -> list[tuple[str, int, str, int, str]]
 # a major error. The names are the host's ATT result list.
 EXITS = {1: 0, 2: 1, 18: 8}
 RESULTS = {0: "ATT_COMPLETE_PASS", 1: "ATT_COMPLETE_FAIL", 8: "ATT_ILLEGAL_PARAM"}
+# StatusXCVR's own results, from PrintAttResult's list.
+ATT_OK, ATT_NOT_SUPPORTED = 3, 6
+STATUS_CODES = 29          # StatusXCVR's jump table covers status 0 to 28
+BCTR, LI_R3 = 0x4e800420, 0x38600000
 NEXT = 0xffff
 WAITS = range(0xfff3, 0xffff)   # select a Starlet and wait for its next state word
 MEMLOAD, IMMR, IF = 6, 13, 16
@@ -335,6 +339,22 @@ def variable_name(var: int) -> str:
         if var in variables:
             return name
     return VARIABLES.get(var) or PARAM_VARIABLES.get(var) or f"var {var}"
+
+
+def status_cases(code: bytes) -> list[int]:
+    """Offsets into StatusXCVR's code of the case for each status. Its jump table
+    follows the first bctr; each entry is relative to the table's start."""
+    words = [unpack_from(">I", code, i)[0] for i in range(0, len(code) - 3, 4)]
+    base = 4 * (words.index(BCTR) + 1)
+    return [base + unpack_from(">i", code, base + 4 * i)[0] for i in range(STATUS_CODES)]
+
+
+def empty_statuses(symbols: dict[str, bytes]) -> list[int]:
+    """Status codes whose case is the common exit: StatusXCVR returns ATT_OK
+    without writing anything to the caller's result."""
+    code = symbols["StatusXCVR"]
+    return [n for n, off in enumerate(status_cases(code))
+            if unpack_from(">I", code, off)[0] == LI_R3 | ATT_OK]
 
 
 def register_loads(table: bytes, index: int) -> list[tuple[int, int, int]]:
@@ -571,6 +591,8 @@ def main():
                         path = follow(commands(symbols[f"CmdTable_{s}"]), assignments(symbols[f"IMMR_tbl_{s}"]),
                                       row, writes=dict(state_writes(symbols, s)))
                         print(label + f"CmdPnt {n} {s}:{row}: {describe(s, path)}")
+            print("  StatusXCVR returns ATT_OK with no result for status " +
+                  ", ".join(str(n) for n in empty_statuses(symbols)))
             print("  CmdPnt entries no request selects: " + ", ".join(
                 f"{n} ({cmdpnt[n][1]}:{cmdpnt[n][0]})" for n in unreached(symbols)))
             for address in (0x1f, 0x20, 0x27, 0x2d):
