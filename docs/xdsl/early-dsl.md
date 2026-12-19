@@ -29,7 +29,7 @@ Period documents help separate the labels:
 
 The last row shows why comparing baud alone is misleading. **2B1Q** maps two bits to one of four levels (`00 → −3`, `01 → −1`, `11 → +1`, `10 → +3`). **128-CAP** has seven label bits, but its eight-state trellis encoder adds one redundant bit. That leaves six input bits per symbol: `2,320 / 6 ≈ 386.667 kbaud`. The lower symbol rate does not establish longer reach: constellation spacing, pulse shape and noise matter too. Annex B also specifies Tomlinson precoding to compensate for channel distortion.
 
-Try the [2B1Q and DS1 frame lab](hdsl-lab.md) or send the same core through the [sampled 64/128-CAP link](hdsl-cap.md). The 64-CAP transmitter must carry bits across frame boundaries; even its nominal 6 ms frame isn't a whole number of symbols.
+HDSL borrowed 2B1Q from the ISDN basic-rate U interface; the [basic-rate frame lab](isdn-lab.md) runs it alongside the older MMS43 code. Try the [2B1Q and DS1 frame lab](hdsl-lab.md) or send the same core through the [sampled 64/128-CAP link](hdsl-cap.md). The 64-CAP transmitter must carry bits across frame boundaries; even its nominal 6 ms frame isn't a whole number of symbols.
 
 **HDSL2** is a separate single-pair specification. [RFC 4319](https://www.rfc-editor.org/rfc/rfc4319.html) manages it alongside [SHDSL](shdsl.md) but distinguishes their pair capabilities. And G.992.1 **SSDSL** is [synchronized DMT](gdmt-annexes.md), not either of these.
 
