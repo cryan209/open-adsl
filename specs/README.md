@@ -56,12 +56,14 @@ document.
 
 | Edition | Subject | Official file |
 | --- | --- | --- |
-| [G.991.1 (1998)](https://www.itu.int/rec/T-REC-G.991.1-199810-I/en) | [HDSL 2B1Q lab](../docs/xdsl/hdsl-lab.md): §§5.3–5.4, 6.2, Tables 2–6 and 18–19 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.991.1-199810-I%21%21PDF-E&lang=e&type=items) |
+| [G.961 (1993)](https://www.itu.int/rec/T-REC-G.961-199303-I/en) | [Basic-rate frame lab](../docs/xdsl/isdn-lab.md): Appendices I and II, MMS43 and 2B1Q | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.961-199303-I%21%21PDF-E&lang=e&type=items) |
+| [G.991.1 (1998)](https://www.itu.int/rec/T-REC-G.991.1-199810-I/en) | [HDSL 2B1Q lab](../docs/xdsl/hdsl-lab.md): §§5.3–5.4, 6.2, Tables 2–6 and 18–19, Annex A; [CAP](../docs/xdsl/hdsl-cap.md) Annex B | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.991.1-199810-I%21%21PDF-E&lang=e&type=items) |
 | [G.991.2 (2003)](https://www.itu.int/rec/T-REC-G.991.2-200312-I/en) | [SHDSL symbol bench](../docs/xdsl/shdsl-lab.md): §§6.1–2, 7.1–2 and Annex F (activation frame, synchronous PMS-TC, TC-PAM and precoder) | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.991.2-200312-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.2 (1999)](https://www.itu.int/rec/T-REC-G.992.2/en) | [G.lite fast retrain](../docs/xdsl/glite-lab.md): §§7, 11–12, Tables 5, 8, 25 and 42–44 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.2-199907-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.3 (2009)](https://www.itu.int/rec/T-REC-G.992.3/en) | ADSL2 | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.3-200904-I%21%21ZPF-E&lang=e&type=items) |
 | [G.992.4 (2002)](https://www.itu.int/rec/T-REC-G.992.4/en) | Splitterless ADSL2 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.4-200207-I%21%21PDF-E&lang=e&type=items) |
 | [G.992.5 (2009)](https://www.itu.int/rec/T-REC-G.992.5/en) | ADSL2+ | [PDF archive](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.992.5-200901-I%21%21ZPF-E&lang=e&type=items) |
+| [G.993.1 (2004)](https://www.itu.int/rec/T-REC-G.993.1-200406-I/en) | [QAM VDSL](../docs/xdsl/radsl-lab.md): I.2.2.3.1–2, Tables I.6–7 | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.1-200406-I%21%21PDF-E&lang=e&type=items) |
 | [G.993.2 (2019)](https://www.itu.int/rec/T-REC-G.993.2/en) | VDSL2. Table 6-1 profiles, 10.4 DMT sizing and Annex B band plans in `phy.py`, `vdsl2_link.py`; clause 9 PMS-TC in `vdsl2_pmstc.py`; L.3 PTM-TC (with G.992.3 Annex N) in `ptm_tc.py` | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.2-201902-I%21%21PDF-E&lang=e&type=items) |
 | [G.993.5 (2019)](https://www.itu.int/rec/T-REC-G.993.5-201902-I/en) | [VDSL2 self-FEXT vectoring](../docs/xdsl/vectoring.md): 6.2 pilot sequences, 7.2 and 7.4 error feedback, 10.1 initialization | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.993.5-201902-I%21%21PDF-E&lang=e&type=items) |
 | [G.996.1 (2001)](https://www.itu.int/rec/T-REC-G.996.1/en) | DSL transceiver testing | [PDF](https://www.itu.int/rec/dologin_pub.asp?id=T-REC-G.996.1-200102-I%21%21PDF-E&lang=e&type=items) |

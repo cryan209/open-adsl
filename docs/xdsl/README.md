@@ -33,7 +33,8 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | How far can ADSL reach? How do branches affect the line? | [Loop lengths, handshake and packet tests](loop-reach.md) |
 | Can one pair carry 2 Mbit/s each way? | [SHDSL, TC-PAM and regenerators](shdsl.md) |
 | Why can SHDSL pick the wrong amplitude but recover the right bits? | [Run the 16- and 32-TCPAM lab](shdsl-lab.md) |
-| How did HDSL split one 2 Mbit/s core over three pairs? | [HDSL 2B1Q frames, delayed CRC and pair labels](hdsl-lab.md) |
+| How can a crossed DS1 circuit pass both CRCs? | [HDSL 2B1Q frames, DS1 and pair labels](hdsl-lab.md) |
+| Why does a 64-CAP frame end in the middle of a symbol? | [Sampled 64/128-CAP HDSL and trellis decoding](hdsl-cap.md) |
 | How fast could G.lite retrain without a full startup? | [G.lite fast retrain: FR1, FR2 and stored profiles](glite-lab.md) |
 | Are 8, 12 and 24 Mbit/s absolute limits? | [Speed limits: tones, framing and net rates](speed-limits.md) |
 | Will ADSL2+ double my speed? What does Annex M change? | [ADSL, ADSL2 and ADSL2+](adsl.md) |

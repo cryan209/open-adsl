@@ -1,7 +1,7 @@
 """G.991.1 (10/1998) §§5.3–5.4, 6.2: the 2304 kbit/s core over 2B1Q.
 
 One frame per call, aligned integer symbols, no analogue front end or activation.
-Not the different 1544 kbit/s Annex A format or the CAP option of Annex B.
+DS1 maps the 1544 kbit/s Annex A format. See hdsl_cap.py for Annex B symbols.
 """
 from dataclasses import dataclass
 
@@ -128,7 +128,8 @@ class Line:
     def _check(self, data):
         return crc6(b for i, b in enumerate(data) if i not in self.skip)
 
-    def encode(self, payload, *, z=b'\xff'*6, eoc=0x1fff, stuffed=False):
+    def pack(self, payload, *, z=b'\xff'*6, eoc=0x1fff):
+        """Common binary frame body, before line coding, excluding sync and stuff."""
         if len(payload) != self.width*48 or len(z) != 6:
             raise ValueError('wrong stripe or Z channel length')
         data = [1] * (2*(self.short-len(SYNC)))
@@ -141,6 +142,10 @@ class Line:
             block = payload[i*self.width:(i+1)*self.width]
             data[pos+1:pos+1+8*self.width] = bits(int.from_bytes(block, 'big'), 8*self.width)
         self.previous = self._check(data)
+        return data
+
+    def encode(self, payload, *, z=b'\xff'*6, eoc=0x1fff, stuffed=False):
+        data = self.pack(payload, z=z, eoc=eoc)
         self._transform(data, False)
         quats = tuple(LEVELS[2*a+b] for a, b in zip(data[::2], data[1::2]))
         return SYNC + quats + ((1, -1) if stuffed else ())
@@ -152,6 +157,11 @@ class Line:
             raise ValueError('invalid 2B1Q symbol')
         data = [b for q in symbols[7:self.short] for b in divmod(LEVELS.index(q), 2)]
         self._transform(data, True)
+        return self.unpack(data, stuffed=len(symbols) > self.short)
+
+    def unpack(self, data, *, stuffed=False):
+        if len(data) != 2*(self.short-len(SYNC)) or any(b not in (0, 1) for b in data):
+            raise ValueError('invalid HDSL frame body')
         overhead = tuple(data[i] for i in self.hoh)
         check = number(overhead[i] for i in CRC)
         ok = None if self.previous is None else check == self.previous
@@ -159,8 +169,41 @@ class Line:
         z = number(data[i] for i in self.blocks).to_bytes(6, 'big')
         payload = b''.join(number(data[i+1:i+1+8*self.width]).to_bytes(self.width, 'big')
                            for i in self.blocks)
-        return Received(payload, z, number(overhead[i] for i in EOC), ok,
-                        len(symbols) > self.short, overhead)
+        return Received(payload, z, number(overhead[i] for i in EOC), ok, stuffed, overhead)
+
+
+@dataclass(frozen=True)
+class DS1Frame:
+    payload: bytes       # forty-eight 24-byte DS1 frames without the F bits
+    framing: bytes       # forty-eight F bits, first transmitted in the MSB
+    previous_ok: tuple   # one delayed CRC result per physical pair
+
+
+class DS1:
+    """Annex A, Figure A.1. Fixed pair order, no Z-bit identification.
+
+    Each of the two 392-kbaud lines uses the same 97-bit block geometry
+    and idle HOH layout as a single stripe of the main three-pair system.
+    The bit otherwise occupied by Z carries the same DS1 F bit on both.
+    """
+    def __init__(self, sender='LTU'):
+        self.lines = (Line(3, sender), Line(3, sender))
+
+    def encode(self, payload, framing, *, stuffed=False):
+        if len(payload) != 48*24 or len(framing) != 6:
+            raise ValueError('expected 48 DS1 frames: 1152 data bytes and 48 F bits')
+        return tuple(line.encode(b''.join(payload[j:j+12] for j in range(offset, len(payload), 24)),
+                                 z=framing, stuffed=stuffed)
+                     for line, offset in zip(self.lines, (0, 12)))
+
+    def decode(self, wires):
+        if len(wires) != 2:
+            raise ValueError('DS1 requires two lines')
+        a, b = (line.decode(wire) for line, wire in zip(self.lines, wires))
+        if a.z != b.z:
+            raise ValueError('DS1 framing bits disagree')
+        payload = b''.join(a.payload[j:j+12]+b.payload[j:j+12] for j in range(0, 576, 12))
+        return DS1Frame(payload, a.z, (a.previous_ok, b.previous_ok))
 
 
 if __name__ == '__main__':
@@ -172,3 +215,6 @@ if __name__ == '__main__':
             frame = rx.decode(q)
             print(f'{count} pair(s), {baud//1000} kbaud, {len(q)} quats, '
                   f'{len(payload)} bytes, intact={frame.payload == payload}, prior CRC={frame.previous_ok}')
+    application = bytes(range(24))*48
+    wires = DS1().encode(application, b'\xaa'*6)
+    print('DS1, two 392 kbaud pairs, 48 x 193 bits, intact=', DS1().decode(wires).payload == application)
