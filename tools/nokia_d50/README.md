@@ -335,6 +335,21 @@ Still open:
 
 The ATT identifiers do not appear in any public document this search found. The closest is the ANSI T1 RADSL technical report ([T1.TR.59](https://www.csd.uoc.gr/~hy530/docs/RADSL.pdf)), which does not define them.
 
+### What the ITU recommendations cover
+
+No ITU-T recommendation defines CAP RADSL. All the ITU ADSL recommendations (G.992.x) use DMT. G.994.1 has no code points for CAP or QAM ADSL, so the CAP4's handshake is not G.hs. The G-series overview (G.Sup50) mentions CAP only as one of G.991.1's two HDSL line codes. The one ITU CAP specification is [G.991.1](../../specs/README.md) Annex B, CAP-based HDSL, from the same AT&T modulation family. Its relevant parts:
+
+| G.991.1 Annex B | The CAP4 card |
+| --- | --- |
+| B.5.6.1.4: Signal Quality (SQ) is CAP's equivalent of noise margin, estimated from signal to interference ratio including residual echo | `ATT_SQ_AVER_STATUS` (22), `ATT_RMT_SQ_AVER_STATUS` (26), and the `SignalQualityMarginToUse` and remote-margin parameters |
+| B.5.6.5.2, B.5.6.5.6: each end picks high or low transmit power from the alerting signal's loss and tells the far end in the Tomlinson-exchange control field. That field also carries a regenerator bit and a vendor-specific word. | transmit power and remote transmit power parameters, `ATT_RMT_XMIT_POWER_STATUS` (25), `ATT_RMT_VENDOR_ID_STATUS` (18), and the remote "spec" words (19, 20) |
+| B.5.6.5: alerting, analogue front-end training, timing, echo-canceller and equaliser training, Tomlinson coefficient exchange on a 4-point CAP signal, then trellis-coded data | handshake behind the memory 4 doorbell, rate choice through `YAT_tbl`, then training in the chosen rate set |
+| B.5.3.6: one fixed symbol rate per bit rate, 233.6 or 386.667 kbaud | four rates chosen at startup: 136, 340, 680 and 952 kbaud, with the far end's requested rate and capability in words `0x21`–`0x22` |
+| B.5.6.6: a retrain always starts again from silence and alerting | the bit-15 path resumes data mode without training, so it has no counterpart in Annex B |
+| 5.6.1.1: start-up detects and compensates tip-ring polarity reversal and pair interchanges | a plausible meaning for `ATT_LINE_SWAP_STATUS` (2), but `StatusXCVR`'s case for it is empty and nothing links it to status 28 |
+
+So the ITU text confirms what the SQ, power and vendor statuses mean in CAP terms, and shows the overall shape of a CAP startup. It doesn't settle any of the open chip words. RADSL's rate negotiation, its handshake and the resume path are outside every ITU CAP specification. The `WARM` strings in the CAP4 host (`cap4WarmInit`, "WARM start not yet implemented") are about restarting the card's software, not the line.
+
 ### Memory 5 parameter words
 
 Before each startup hands over to the chip, the script copies its parameter variables into memory 5 with `INDL` rows. An `INDL_tbl` row is 8 bytes: chip, memory, address and variable. Both roles write most of the same words:
