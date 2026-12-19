@@ -330,7 +330,8 @@ Seven `CmdPnt` entries have scripts that no request selects: 14, 15, 18, 19, 20,
 
 Still open:
 - which state words the chip reports, since the chip's own microcode decides;
-- what the chip's microcode does when bit 15 of word `0x27` changes.
+- what the chip's microcode does when bit 15 of word `0x27` changes;
+- which handshake flag bit 6 of word `0x1f` is, and what word `0x20` holds.
 
 The ATT identifiers do not appear in any public document this search found. The closest is the ANSI T1 RADSL technical report ([T1.TR.59](https://www.csd.uoc.gr/~hy530/docs/RADSL.pdf)), which does not define them.
 
@@ -365,10 +366,10 @@ The variable numbers come from `ParamTXLevel`, `ParamRmtTXPwr`, `ParamInitiate`,
 Bit 15 is a command to a chip that is already running. Four facts from the scripts:
 
 1. **Only one pair of rows on each role sets or clears it.** The rows are a:1168/a:1169 on the CO and a:1261/a:1262 on the CPE. The first row of each pair writes 0 and is the entry for request 14, and for 13 and 22 at 680 kbaud. The second writes `0x8000` and is the entry for request 17, and for 16 at 680 kbaud.
-2. **The chip picks the next row.** After each write the row's argument hands over to the chip and waits. `GetNextState` then reads the chip's answer for the next row. Apart from the `0x7f` doorbell, which is always written with `0x8000`, `0x27` is the only word any script writes and then waits on. Every other parameter word is just set before the doorbell rings.
+2. **The chip picks the next row.** After each write the row's argument hands over to the chip and waits. `GetNextState` then reads the chip's answer for the next row. Apart from the two doorbells, memory 5 word `0x7f` and memory 4 word `0x1a`, which are always written with `0x8000`, `0x27` is the only word any script writes and then waits on. Every other parameter word is just set before a doorbell rings.
 3. **Only the chip can continue the sequence.** No script row jumps to a:1169, a:1170, a:1262 or a:1263. The rows after a:1168 run only if the chip answers with a:1169 and then a:1170 (a:1262 and a:1263 on the CPE).
 4. **The continuation resumes data mode without training.** At a:1170 and a:1263 the script:
-   - reads words `0x1f`–`0x20` into variable 104, which status 28 returns;
+   - reads words `0x1f`–`0x20` into variables 104 and 106 (see [Words `0x1f`–`0x20`](#words-0x1f0x20-and-status-28));
    - reloads part of the IPU code;
    - on the CO, reads all 36 words of the memory-15 block back (a:1172–1178), and writes `0x40` to word `0x69` if `FIX_BIT` is set;
    - rings the doorbell.
@@ -384,6 +385,29 @@ The CO's restore at a:1172–1178 drifts from request 13's save in the same way 
 - the CP-filter variable gets the remote margin.
 
 Only `0x59` (the CO filter) matches again. At 680 kbaud request 13 enters at a:1168 and saves nothing, so this restore reads whatever an earlier 340 kbaud request 13 left in memory 15.
+
+### Words `0x1f`–`0x20` and status 28
+
+A `REGL` row names a list in `REGL_tbl`: 8-byte rows of chip, address, two padding bytes and a 32-bit word, ended by a row whose chip is 255. `ParseREGL` writes the low 16 bits of each word to memory 4 at that address. Memory 4 word `0x1a` is a second doorbell. It is always written with `0x8000`, and every one of its 14 writes hands over to the chip. Six are in set a: a:127, a:264, a:631, a:1033, a:1121 and a:1215. The others follow each rate set's `0x2d` reads (b:19, b:225, c:26, c:239, f:24, f:357), or come just before the `CONTEX` 11 return (b:364, c:378).
+
+Each startup reads words `0x1f`–`0x20` straight after the memory 4 doorbell at a:264 (CO) or a:631 (CPE). Before that doorbell the script writes memory 4 words `0x40` ← `0x800a` and `0x42` ← `0x880a`. After it, the reads are:
+
+| Words | Variables | Status |
+| --- | --- | --- |
+| `0x4e`, `0x4f` | 98, 100 | 21 `ATT_PROTOCOL_STATUS` |
+| `0x1f`, `0x20` | 104, 106 | 28 (unnamed) returns bit 6 of 104 |
+| `0x21`, `0x22` | 108, 110 | 23 `ATT_RMT_BAUD_STATUS`: requested rate (108 & `0x0f`) and capability (110 & `0x7f`) |
+| `0x23` (CPE only) | 112 | none |
+| `0x01`, `0x02` (CPE only) | 124, 126 | none |
+
+Then the script loads a short IPU block and rings the `0x7f` doorbell, and the chip's answer picks the rate set through `YAT_tbl`. So this is the moment between the handshake, where each end learns the other's protocol and symbol rates, and training at the chosen rate. Words `0x1f`–`0x20` are read as part of that handshake result. The bit-15 continuation (a:1170, a:1263) reads them again, but not `0x21`–`0x23`.
+
+The host uses almost none of it:
+- `StatusXCVR` case 28 returns `byte 244 & 0x40`, bit 6 of the low byte of word `0x1f`, with the other three result bytes zero. Port byte 244 is variable 104, and this is the only place the host reads it.
+- Variable 106 (word `0x20`) and variable 112 are never read: no status case, no `IF` row and no `IMMR` row uses them.
+- Status 28 has no name. The name tables and both printers (`PrintStatusRequested`, `PrintStarStatusResult`) stop at 27, so `sec` shows it as "Unknown Value", and none of the `sec` status groups asks for it. Nothing in the host requests it either. Only a status request that passes the code through can reach it: the HIP serial path (`ATTGetStatus`) or `SctGetStatusCommandMsgHandler`.
+
+So word `0x1f` carries at least one handshake flag in bit 6 that a remote manager could poll as status 28. Which flag it is isn't recorded anywhere in this host. The only named status with an empty case is 2, `ATT_LINE_SWAP_STATUS`, but nothing links the two. R5.1.2 has the same reads and the same case 28.
 
 ### Saving and restoring the startup variables
 

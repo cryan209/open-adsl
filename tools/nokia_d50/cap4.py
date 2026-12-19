@@ -321,7 +321,9 @@ STATUS_VARIABLES = {1: ("ATT_LAST_FAILED_STATUS", (6,)), 13: ("ATT_RMT_CONST_REQ
                     18: ("ATT_RMT_VENDOR_ID_STATUS", (78,)), 19: ("ATT_RMT_SPEC_1_2_STATUS", (80, 82)),
                     20: ("ATT_RMT_SPEC_3_4_STATUS", (84, 86)), 21: ("ATT_PROTOCOL_STATUS", (98, 100)),
                     23: ("ATT_RMT_BAUD_STATUS", (108, 110)), 25: ("ATT_RMT_XMIT_POWER_STATUS", (62,)),
-                    26: ("ATT_RMT_SQ_AVER_STATUS", (66,)), 27: ("ATT_RMT_GAIN_STATUS", (64, 88))}
+                    26: ("ATT_RMT_SQ_AVER_STATUS", (66,)), 27: ("ATT_RMT_GAIN_STATUS", (64, 88)),
+                    # Unnamed: both printers stop at 27. Returns only bit 6 of the low byte.
+                    28: ("status 28", (104,))}
 # The Param* helpers ParamXCVR calls for startup and spectrum requests.
 PARAM_VARIABLES = {24: "TransmitPowerToUse", 26: "WhichEndWillInitiateStartup (high byte)",
                    28: "SignalQualityMarginToUse", 30: "BaudRateToUse", 38: "InterleaveDepthToUse",
@@ -333,6 +335,19 @@ def variable_name(var: int) -> str:
         if var in variables:
             return name
     return VARIABLES.get(var) or PARAM_VARIABLES.get(var) or f"var {var}"
+
+
+def register_loads(table: bytes, index: int) -> list[tuple[int, int, int]]:
+    """Decode the REGL_tbl list starting at `index`: (chip, address, value) per
+    8-byte row until chip 255. ParseREGL writes each value to memory 4."""
+    if len(table) % 8:
+        raise ValueError("REGL table is not a whole number of 8-byte rows")
+    out = []
+    for i in range(8 * index, len(table), 8):
+        if table[i] == 255:
+            return out
+        out.append((table[i], table[i + 1], unpack_from(">I", table, i + 4)[0] & 0xffff))
+    raise ValueError("REGL list has no end row")
 
 
 def indirects(table: bytes) -> list[tuple[int, int, int, int]]:
@@ -352,7 +367,8 @@ def readbacks(table: bytes) -> list[tuple[int, int, int, int, int]]:
 
 
 def word_moves(symbols: dict[str, bytes], s: str, rows=None) -> list[tuple[int, str, int, int, str]]:
-    """(row, "write" or "read", memory, address, what) for IMML, INDL and MEMR rows."""
+    """(row, "write" or "read", memory, address, what) for IMML, INDL, REGL and MEMR rows."""
+    regl = symbols.get(f"REGL_tbl_{s}", b"")
     imml = immediates(symbols[f"IMML_tbl_{s}"])
     indl = indirects(symbols[f"INDL_tbl_{s}"])
     memr = readbacks(symbols[f"MEMR_tbl_{s}"])
@@ -364,6 +380,8 @@ def word_moves(symbols: dict[str, bytes], s: str, rows=None) -> list[tuple[int, 
             out.append((r, "write", imml[i][1], imml[i][2], f"0x{imml[i][3]:04x}"))
         elif op == 15:
             out.append((r, "write", indl[i][1], indl[i][2], f"var {indl[i][3]}"))
+        elif op == 4:
+            out.extend((r, "write", 4, a, f"0x{v:04x}") for _, a, v in register_loads(regl, i))
         elif op == 5:
             _, memory, first, last, var = memr[i]
             out.extend((r, "read", memory, a, f"var {var + 2 * k}") for k, a in enumerate(range(first, last + 1)))
@@ -555,9 +573,9 @@ def main():
                         print(label + f"CmdPnt {n} {s}:{row}: {describe(s, path)}")
             print("  CmdPnt entries no request selects: " + ", ".join(
                 f"{n} ({cmdpnt[n][1]}:{cmdpnt[n][0]})" for n in unreached(symbols)))
-            for address in (0x27, 0x2d):
+            for address in (0x1f, 0x20, 0x27, 0x2d):
                 print(f"  memory 5 word 0x{address:02x}: " + "; ".join(
-                    f"{s}:{r} {kind} {what}" + (f" ({variable_name(int(what.split()[1]))})" if what.startswith("var") else "")
+                    f"{s}:{r} {kind} {what}" + (f" ({variable_name(int(what.split()[1]))})" if what.startswith("var") and variable_name(int(what.split()[1])) != what else "")
                     for s, r, kind, what in accesses(symbols, 5, address)))
             saved, restored = save_and_restore(symbols)
             same = [a for a in saved if restored.get(a) == saved[a]]

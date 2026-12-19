@@ -144,6 +144,16 @@ class Cap4Tests(unittest.TestCase):
         with self.assertRaises(ValueError):
             cap4.readbacks(bytes(17))
 
+    def test_register_loads_run_to_the_end_row(self):
+        table = (bytes((0, 0x40, 0, 0)) + pack(">I", 0x800a) + bytes((0, 0x1a, 0, 0)) + pack(">I", 0x8000)
+                 + bytes((255, 0, 0, 0, 0, 0, 0, 0)))
+        self.assertEqual(cap4.register_loads(table, 0), [(0, 0x40, 0x800a), (0, 0x1a, 0x8000)])
+        self.assertEqual(cap4.register_loads(table, 1), [(0, 0x1a, 0x8000)])
+        with self.assertRaises(ValueError):
+            cap4.register_loads(table[:16], 0)
+        with self.assertRaises(ValueError):
+            cap4.register_loads(table[:7], 0)
+
     def test_record_stores_follow_the_record_pointer(self):
         code = pack(">7I",
                     0x39400001,   # li r10, 1
@@ -292,8 +302,10 @@ class Cap4ArchiveTests(unittest.TestCase):
     def test_bit_15_of_0x27_is_a_chip_command(self):
         (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
         waited = cap4.waited_writes(symbols)
-        # Besides the 0x7f doorbell, 0x27 is the only word written before handing over to the chip.
-        self.assertEqual({(m, a) for _, _, m, a, _ in waited}, {(5, 0x27), (5, 0x7f)})
+        # Besides the two doorbells, always rung with 0x8000, 0x27 is the only word
+        # written before handing over to the chip.
+        self.assertEqual({(m, a) for _, _, m, a, _ in waited}, {(5, 0x27), (5, 0x7f), (4, 0x1a)})
+        self.assertEqual({w for _, _, m, a, w in waited if a != 0x27}, {"0x8000"})
         self.assertEqual([(s, r, w) for s, r, m, a, w in waited if a == 0x27],
                          [("a", 1168, "0x0000"), ("a", 1169, "0x8000"),
                           ("a", 1261, "0x0000"), ("a", 1262, "0x8000")])
@@ -310,6 +322,30 @@ class Cap4ArchiveTests(unittest.TestCase):
         saved, _ = cap4.save_and_restore(symbols)
         self.assertEqual(sorted(back), list(range(0x36, 0x5a)))
         self.assertEqual([a for a in saved if back[a] != saved[a]], list(range(0x52, 0x59)))
+
+    def test_words_0x1f_0x20_are_read_with_the_handshake_results(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        self.assertEqual([(s, r, k, w) for s, r, k, w in cap4.accesses(symbols, 5, 0x1f)],
+                         [("a", r, "read", "var 104") for r in (267, 634, 1170, 1263)])
+        self.assertEqual([r for _, r, _, w in cap4.accesses(symbols, 5, 0x20) if w == "var 106"],
+                         [267, 634, 1170, 1263])
+        moves = cap4.word_moves(symbols, "a")
+        cmds = cap4.commands(symbols["CmdTable_a"])
+        for wait, first in ((264, 265), (631, 632)):
+            # The memory 4 doorbell, then the protocol words and the remote baud words.
+            self.assertIn(cmds[wait][2], cap4.WAITS)
+            self.assertEqual([(m, a, w) for r, _, m, a, w in moves if r == wait], [(4, 0x1a, "0x8000")])
+            reads = {(a, w) for r, k, m, a, w in moves if first <= r < first + 3 and m == 5}
+            self.assertTrue({(0x4e, "var 98"), (0x4f, "var 100"), (0x21, "var 108"), (0x22, "var 110")} <= reads)
+        self.assertEqual(cap4.STATUS_VARIABLES[21][1], (98, 100))
+        self.assertEqual(cap4.STATUS_VARIABLES[23][1], (108, 110))
+        self.assertEqual(cap4.STATUS_VARIABLES[28][1], (104,))
+        # No script row tests or writes the variables those words fill.
+        for s in "abcf":
+            tests = cap4.conditions(symbols[f"IF_tbl_{s}"])
+            self.assertFalse({v for v, _, o, isvar in tests} & {104, 106}, s)
+            self.assertFalse({o for v, _, o, isvar in tests if isvar} & {104, 106}, s)
+            self.assertFalse({v for v, _ in cap4.assignments(symbols[f"IMMR_tbl_{s}"])} & {104, 106}, s)
 
 
 if __name__ == "__main__":
