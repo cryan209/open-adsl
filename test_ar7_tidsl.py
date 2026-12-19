@@ -697,7 +697,11 @@ class ResetTests(unittest.TestCase):
         self.assertEqual({v for _, v in loaded}, {700})
         self.assertEqual({next_base, base}, {0x8000CE54, 0x8000D294})
         quiet = replay(latest, waveform("quiet", 2208000, 12000), 3)
-        tones = replay(latest, waveform("c-tones", 2208000, 12000), 3)
+        wave = waveform("c-tones", 2208000, 12000)
+        tones = replay(latest, wave, 3)
+        live = []
+        self.assertEqual(replay(latest, wave, 3, progress=lambda *x: live.append(x)), tones)
+        self.assertEqual(live[0], ("heartbeat", 0, 4, 0, "0xf9b8"))
         self.assertEqual((quiet.frames, tones.frames), (3, 3))
         self.assertNotEqual(tones.native_contribution_sum, quiet.native_contribution_sum)
         self.assertEqual(quiet.matching_reads, tones.matching_reads)

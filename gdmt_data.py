@@ -1029,10 +1029,14 @@ class _Receive:
 class Deframer:
     """Receive side: line frames back to bearer bytes, with RS and CRC counts."""
 
-    def __init__(self, config, *, interleaved_crc=None):
+    def __init__(self, config, *, interleaved_crc=None, descrambler_state=0):
+        if not isinstance(descrambler_state, int) or not 0 <= descrambler_state < (1 << 23):
+            raise ValueError("initial descrambler state must fit in 23 bits")
         self.config = config
         self.buffers = {"fast": _Receive("fast", config.fast, False),
                         "interleaved": _Receive("interleaved", config.interleaved, True, interleaved_crc)}
+        for buffer in self.buffers.values():
+            buffer.descrambler.state = descrambler_state
 
     def push(self, line, *, erased=False):
         if len(line) != self.config.bytes:

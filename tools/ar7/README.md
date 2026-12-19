@@ -475,3 +475,161 @@ saw the DSP write state 116 at frame 37651 before the interrupt stopped
 at PC `0x375c` on the unmodeled hardware read `0x02000308`. Sustained
 data transfer, a modem-side link-up notification and copper operation
 remain unverified.
+
+### Data-mode interrupt after the 502T's rate exchange
+
+A separate diagnostic resumed the frame-37673 checkpoint with the existing
+synthetic DSP-RAM and peripheral fixtures. The exact stop without an
+additional reply is PC `0x5070`, reading `0x02010008` (32 bits). An
+explicit test reply of zero allows the interrupted frame to return; replies
+of one and all-ones also return. This is not an identification of the
+hardware reset value. Without an explicit `0x02090148` byte reply the
+next frame stops on that read at PC `0x5620`. Byte replies of 0, 1, 128
+and 255 all let four consecutive data-frame interrupts return in state 116
+with identical TX samples for the same input.
+
+The guest arms `0x8000e901` with 35 bytes and `0x8000e951` with
+238 bytes. Those are the negotiated upstream and downstream byte budgets
+per data symbol (1120 and 7616 kbit/s respectively at 4000 data symbols/s).
+On three runs of the same interrupted frame, the guest read the injected
+35-byte upstream test pattern. All three runs returned 136 TX samples,
+including the prefix, and the sample streams differed. This establishes a
+native data-buffer-to-line-samples path for one symbol; it does not prove
+correct coding, peer payload decode, ATM transfer, or link-up notification.
+
+`tools/ar7/data_dma.py` identifies both buffers from the guest's observed
+register writes and rejects incomplete or stale descriptors. Its ordinary
+unit tests use captured register values only and do not need the firmware.
+
+### Peer-decoded ATM and downstream buffer comparison
+
+With an additional explicit zero diagnostic reply at `0x02090048`, the
+checkpoint replay completed three peer Showtime superframes. The software
+DSLAM received 121 consecutive numbered user cells upstream (5,808 exact
+payload bytes), two idle cells, no header errors or uncorrectable RS
+codewords, and one failure in two DSL framing CRC checks. The hardware
+meaning of the new status reply has not been established.
+
+A separate per-symbol capture compared the modem's downstream DMA output
+with the software DSLAM's emitted ATM byte stream, not with a synthetic
+receiver. After the deinterleaver filled, seven distinct consecutive
+238-byte source blocks (indices 32–38) matched byte for byte. The modem
+also exposed source block 36 twice, on frames 37709 and 37710, and the
+next error burst started at the end of block 39. Its first bad position
+moved from byte 231 to 223 to 215 and kept moving eight bytes earlier per
+block. This is consistent with a bad input propagating through the
+deinterleaver, not a persistent rate or byte offset error. A separate
+numbered ATM check recovered exact cells downstream but also found
+damaged cells and header errors. Neither direction is a clean link
+qualification. The repeated DMA entry near the first sync symbol and the
+first erroneous deinterleaver input need to be traced separately.
+
+The timed comparison excludes the known first sync frame (37710), where
+the DMA output repeats the preceding block. The burst remains after
+excluding that repeat. Between frames 37713 and 37742 there are 29
+captured damaged blocks and one missing DMA arm (frame 37719), then
+21 consecutive matching blocks (4,998 bytes, frames 37743–37763).
+Corruption therefore begins before the frame-37719 register stop and
+cannot be explained solely by that read or by counting the stale
+sync-frame buffer as a new block.
+
+### Localizing the first downstream burst
+
+In the longer baseline, two more bursts began at IRQs 37770 and 37839.
+Both began nine IRQs before the next scheduled receive-side sync slot.
+These starts alone do not identify the input symbol: the depth-32
+deinterleaver releases the affected bytes later.
+
+A focused replay recorded the 255-byte writes at firmware PC 0x10c0 and
+the deinterleaved codewords at 0x1120. The software decoder recovered
+the transmitted line bytes from the same quantized receive FFT input.
+The native 0x10c0 writes matched those bytes at IRQ 37708 and IRQs
+37711–37715. At IRQ 37709 the exchange sent its sync symbol, but the
+firmware wrote 255 bytes to the data ring anyway. At IRQ 37710 the
+exchange sent data and the firmware did not advance that ring.
+
+Substituting the 255 native bytes from IRQ 37709 for the missing data
+at IRQ 37710 in the software deinterleaver exactly reproduced the
+firmware's observed 0x1120 output: codeword 36 clean, then codewords
+37–42 with 7 to 8 altered bytes each. The software Reed–Solomon decoder
+corrected those codewords. This localizes the first error to the bench's
+receive-symbol timing and exposes a second discrepancy: the firmware
+replay did not deliver equally corrected payload to DMA. The reason is
+not yet known. This trace does not diagnose every later burst.
+
+The reference test uses the negotiated framing (238 bearer bytes,
+one overhead byte, 16 parity bytes, depth 32). One completely corrupted
+data symbol is corrected; two adjacent corrupted symbols produce a
+30-block burst with the observed 231, 223, 215 byte-position progression.
+That two-symbol control illustrates the geometry; it is not a diagnosis
+of two corrupt native symbols.
+
+For DMA buffers 37713–37725 that armed, simply descrambling the affected
+codewords without correction reproduced every byte written by the
+guest. The native code also points register 0x02010040 at each 0x1120
+codeword buffer and writes 0x21ff to 0x02010000. These are candidates
+for a missing accelerator operation; the trace alone does not prove
+their hardware meaning.
+
+Moving the software peer's sync waveform one IRQ later (swapping it
+with the immediately following data waveform) removed the first burst
+without changing payload order or decoder logic. In that replay, all
+63 captured data blocks from IRQ 37705 through 37769 matched (14,994
+bytes). The sync slot was excluded, and the capture still lacked one
+record at IRQ 37719. The last 50 data blocks in that span were
+consecutive with no missing record.
+
+Later errors remained with timing fixed. The independent receiver
+traced one to input IRQ 37767: two PCM samples clipped at the bench's
+signed-16-bit conversion and 57 of 255 decoded line bytes differed.
+The same recorded peer replay had four affected symbols (183 bad
+bytes total); both halving the pre-FFT gain with matching receiver
+normalization and widening the intermediate PCM eliminated all 183
+in the independent decoder. This is a software input-path control,
+not yet a complete native downstream pass.
+
+The completed replay with both changes matched all 147 observed
+downstream blocks in its comparison window (34,986 bytes, IRQs
+37705–37856 inclusive). It excluded three sync slots and had no capture
+record at IRQs 37719 and 37788, exactly one superframe apart. It did not
+verify those slots. The peer's upstream counter still measured 121
+numbered cells without payload errors and one DSL framing CRC failure.
+
+TrainingPeer.emit(wide_showtime_pcm=True) exposes the verified headroom
+behavior as an opt-in for FFT-backed replay. It retains the signed
+16-bit FFT output and leaves training samples unchanged. The explicit
+one-IRQ sync swap remains specific to the diagnostic capture schedule.
+
+The apparent gap at IRQ 37719 was a capture filter, not missing payload.
+The native trace arms a 238-byte downstream DMA but takes a different
+upstream path (writes at 0x02090050 and 0x02090054, no usual 35-byte TX
+arm). The downstream buffer matched the expected block, and 136 native
+upstream waveform samples were still returned. Nine diagnostic replies
+to 0x02090048 left this distinction unchanged. Capture RX and TX arm
+events independently; absent TX alone is not a downstream failure.
+
+The upstream CRC failure occurs on the first tested superframe (wire
+CRC 0xc0, software 0x66), not the second (both 0xfc). The first decoded
+upstream block preceded the initial regular TX injection; subsequent
+numbered ATM payload passed. This locates the discrepancy to startup
+but does not yet show how to reproduce the hardware CRC initialization.
+
+The first upstream CRC also has a reproducible cause. At the first TX
+data frame the native scrambler loads 0x00400000 at PC 0x1c1fc from
+0x80003484, the bit-reversed 23-bit history represented as 1 by the
+software decoder. Native input payload is zero; with initial history
+zero, the peer falsely decodes 0x42 into its second payload byte. That
+single bit-history difference accounts for the entire CRC mismatch.
+
+Starting the software peer with the traced history
+(Profile(ar7_up_descrambler_state=1)) makes the same unmodified native
+waveform pass both upstream framing CRC checks (0xc0 and 0xfc), keeping
+all 121 numbered ATM cells exact, with no skipped checks. The default
+history stays zero. A firmware-free test reproduces the first-block
+0x42 and first CRC failure with the wrong history.
+
+For cold-run troubleshooting, add `--live` to the negotiating CLI. It
+flushes the simulated frame counter, guest state changes, both sides'
+observed G.hs signals, and decoded octets as they happen. A live counter
+during a quiet tone interval means interrupts still return; it is not
+equivalent to a valid G.hs transaction or line synchronization.

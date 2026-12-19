@@ -223,6 +223,7 @@ class Profile:
     clock_recovery: bool = True       # False for a free-running control run.
     clock_start: str = "acquisition" # Apply drift from startup, or just during SHOWTIME.
     annex: str = "A"                 # G.dmt band plan after the G.hs handoff.
+    ar7_up_descrambler_state: int = 0  # Explicit startup history for the AR7 firmware bench.
     atm_up_offset: int = 0           # Simulate loss of T-R byte alignment in framing mode 0.
     aal5_down: tuple = None          # Optional packets on the first downstream bearer (0/35).
     aal5_up: tuple = None            # Optional packets on the first upstream bearer (0/36).
@@ -973,7 +974,8 @@ class Endpoint:
         if dsp:
             m.on_indicators = dsp.receive_indicators
         crc = dsp.framer.rx_crc if dsp else getattr(runtime, "interleaved_crc", None)
-        deframer = gdmt_data.Deframer(config, interleaved_crc=crc)
+        seed = self.profile.ar7_up_descrambler_state if self.side == "C" else 0
+        deframer = gdmt_data.Deframer(config, interleaved_crc=crc, descrambler_state=seed)
         self.rx_config = config
         self.rx_frame_times = {}        # {buffer: {frame: sample time it leaves the deframer}}
         demux = stm.Demux(config, 4 if self.side == "R" else 0) if self.stm else None

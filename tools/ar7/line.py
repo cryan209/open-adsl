@@ -217,7 +217,13 @@ class TrainingPeer:
         self.request = next(self.rx)
         self.written = 0
 
-    def emit(self):
+    def emit(self, *, wide_showtime_pcm=False):
+        """Return the full FFT period; optionally widen the software intermediate.
+
+        The replay FFT still packs signed sixteen-bit I/Q outputs. This option
+        removes an earlier, artificial time-domain clamp during SHOWTIME
+        without changing training, pilot calibration, or the FFT gain.
+        """
         c = self.central
         if c.tx_time == self.down.taken:
             samples, label = next(self.tx)
@@ -226,8 +232,11 @@ class TrainingPeer:
             c.tx_time += self.down.write(samples)
         # Strip the 32-sample prefix before packing the 512-bin RX FFT.
         # Match the bench's 4000-count single-tone pilot.
-        return tuple(max(-32768, min(32767, round(x * 16000)))
-                     for x in self.down.read(544 if c.cp_tx else 512)[-512:])
+        period = self.down.read(544 if c.cp_tx else 512)[-512:]
+        counts = (round(x * 16000) for x in period)
+        if wide_showtime_pcm and c.final == "C-SHOWTIME":
+            return tuple(counts)
+        return tuple(max(-32768, min(32767, x)) for x in counts)
 
     def observe(self, samples):
         if len(samples) not in (128, 136):
@@ -348,7 +357,8 @@ class Result:
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
-           handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False):
+           handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
+           progress=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -369,7 +379,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("transaction peer requires duplex FFT input")
     peer = (CapabilityPeer(flag_delay_blocks) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
+    seen = {}
     for frame in range(frames):
+        if progress and frame % 64 == 0:
+            progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
         del cpu.trace[:]
         del cpu.probe_reads[:]
         bank = next_frame(cpu)
@@ -396,6 +409,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                     octet = cpu.reg[0][4]
                     if octet is not None and 0 <= octet <= 255:
                         native_octets.append((frame + 1, octet))
+                        if progress:
+                            progress("DSP-octet", frame + 1, f"0x{octet:02x}")
                 cpu.step()
                 if cpu.irq_returns != returned:
                     completed += 1
@@ -466,6 +481,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             tx_nonzero += sum(v != 0 for v in emitted)
         if state != last_state:
             transitions.append((frame + 1, last_state, state))
+            if progress:
+                progress("state", frame + 1, last_state, state)
             if negotiate and peer.training is None and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
                 reason = "guest left the G.hs FFT states"
             last_state = state
@@ -473,7 +490,21 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if wire != last_replies:
             replies.append((frame + 1, wire))
             last_replies = wire
+        if progress:
+            logs = {"signal-rx": upstream.events}
+            if peer is not None:
+                logs["signal-tx"] = peer.events
+            if negotiate:
+                logs["G.hs"] = peer.negotiation.trace
+                if peer.training is not None:
+                    logs["G.dmt"] = peer.training.central.trace
+            for name, log in logs.items():
+                for event in log[seen.get(name, 0):]:
+                    progress(name, *event)
+                seen[name] = len(log)
         if reason != "frame count reached":
+            if progress:
+                progress("stop", frame + 1, f"0x{cpu.pc:x}", reason)
             break
     central = peer.training.central if negotiate and peer.training else None
     rates = central.rates if central and reason == "C-SHOWTIME" else {}
@@ -524,6 +555,7 @@ def main():
                    help="probe the G.hs decoder with packed RX FFT pairs in states 9–11")
     p.add_argument("--flag-delay-blocks", default=0, type=int, choices=range(65),
                    metavar="0–64", help="hold GALF across additional blocks before C-FLAG")
+    p.add_argument("--live", action="store_true", help="flush state, signals and frame progress as they occur")
     p.add_argument("--negotiate", action="store_true",
                    help="negotiate G.hs and start G.dmt training after cleardown")
     args = p.parse_args()
@@ -533,6 +565,9 @@ def main():
         p.error("a handshake needs --respond-to-tx without scripted phase changes")
     if args.negotiate and (args.handshake != "duplex" or not args.fft_input):
         p.error("--negotiate needs --handshake duplex and --fft-input")
+    progress = (lambda *event: print(*event, flush=True)) if args.live else None
+    if progress:
+        progress("reset", "starting native firmware")
     cpu = boot(parse(args.image.read_bytes()))
     print("Original overlay ready at state 4, without skipped frames.", flush=True)
     for case in args.cases:
@@ -542,7 +577,7 @@ def main():
                             phase_after=args.phase_after, rate=args.rate,
                             respond_to_tx=args.respond_to_tx, handshake=args.handshake,
                             fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
-                            negotiate=args.negotiate)
+                            negotiate=args.negotiate, progress=progress)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
