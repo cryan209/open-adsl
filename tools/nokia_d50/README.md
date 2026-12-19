@@ -258,7 +258,7 @@ a:189 and a:564 are the rows just after each startup entry. The rows they skip, 
 | ---: | --- | --- | --- |
 | 0, 1 | a:270, a:639 | CO, CPE branch | the next row, one load, then a wait: carry on at 340 kbaud |
 | 2, 3 | a:189, a:564 | `CONTEX` in b, c, f | that role's startup again: 29 loads of set a, last failure kept |
-| 4, 5 | a:493, a:894 | CO, CPE branch | `IMML` 88 and a `MEMR`, then back to a:196 or a:569 |
+| 4, 5 | a:493, a:894 | CO, CPE branch | state word set to `ATT_IDLE_OP` and a `MEMR`, then back to a:196 or a:569 |
 | 6 | a:498 | CO branch | last failure 251 (`ATT_CP_BAUD_ILLEGAL`), then result 8 |
 | 7, 8 | c:0, c:206 | CO, CPE branch | 952 kbaud code, then a wait |
 | 9, 10 | b:0, b:192 | CO, CPE branch | 680 kbaud code, then a wait |
@@ -280,11 +280,59 @@ The CO/CPE split for entries 4–6 follows from where they lead.
 
 The chip can name those rows directly; `YAT` 6 is the one the branch table offers. The CPE's counterparts are a:912 (252) and a:914 (240), which end at a:919. Before that, a:905 tests the CPE retry flag: the first time it sets the flag and goes back to a:578, and the second time it clears the flag and goes back to a:575. Sets b, c and f each follow their `CONTEX` blocks with a failure block that stores 252 and ends with result 8.
 
-**Entry 11.** a:1126 is the tail of the script that `CmdPnt` 46, 34 and 40 start (a:1044, a:1072, a:1076). It reloads the same 340 kbaud blocks as the CO startup (a:225–260) and ends with a pass. The rate sets reach it from b:358 and c:372, which send registers, wait for the chip once, load their own coefficient blocks and then use `CONTEX` 11. Set f has no such block. `ParamXCVR` gives `CmdPnt` 46 to request 24 on a CO port, 34 to request 16 and 40 to requests 13 and 22. Those requests are missing from the host's debug list of names.
+**Entry 11.** a:1126 is the tail of the script that `CmdPnt` 46, 34 and 40 start (a:1044, a:1072, a:1076). It reloads the same 340 kbaud blocks as the CO startup (a:225–260) and ends with a pass. The rate sets reach it from b:358 and c:372, which send registers, wait for the chip once, load their own coefficient blocks and then use `CONTEX` 11. Set f has no such block. The requests that start that script are covered in [The unnamed requests](#the-unnamed-requests).
+
+### The operational-state word
+
+The scripts set the chip's operational state by writing word `0x6a` of Starlet memory 5. That word holds what `PrintOperationalStateStatus` names. In `IMML_tbl` rows the word follows the address, low byte first. Bit 8 marks a running BERT:
+
+| Value | Name | Value | Name |
+| ---: | --- | ---: | --- |
+| 0 | `ATT_IDLE_OP` | 25 | `ATT_STBY_CONFIG_OP` |
+| 1 | `ATT_DATA_OP` | 32 | `ATT_RMT_GO_STBY_OP` |
+| 2 | `ATT_STBY_OP` | 33 | `ATT_RMT_GO_WARM_OP` |
+| 8 | `ATT_BOOTUP_LOAD` | 34 | `ATT_RMT_GO_FULL_OP` |
+| 16 | `ATT_HANDSHAKE_OP` | 35 | `ATT_PRE_STBY_OP` |
+| 24 | `ATT_TRAINING_OP` | 128, 131, 132 | `ATT_LL_TEST_OP`, `ATT_DL_TEST_OP`, `ATT_TX_TEST_OP` |
+
+The scripts write only a few of these values:
+- **Spectrum.** Every spectrum script, in all four rate sets, writes 132 (`ATT_TX_TEST_OP`). So the spectrum request is the transmit test.
+- **Abort, disconnect and the failure exits** write 0 (idle).
+- **BERT start** (`CmdPnt` 5) reads the word into variable 16. It accepts data mode or either loopback (1, 128 or 131) and sets bit 8; BERT stop clears it.
+- **Pre-standby.** a:1042 and a:1202 write 35 (`ATT_PRE_STBY_OP`), and so do b:384 and c:397, which the script reaches only through a row number reported by the chip.
+
+No row writes the standby, warm or full-power values; presumably the chip sets those itself.
+
+### The unnamed requests
+
+`ParamXCVR` accepts requests up to 24, but the host's list of names stops at the nine above. Two things decide whether a request can run at all:
+- **What issues it.** `SctCommonCommandMsgHandler` turns message types 10–22 into requests 2, 3, 19, 20, 6, 7 and 5. `ValidateCommandValue` lets the `sec` debug command issue 2, 3, 5–8 and 13–22. So 13–22 come only from `sec`, whose help lists none of them, and nothing issues 23 or 24.
+- **Whether parameters are loaded.** `ParamXCVR`'s second jump table (`0x32f3c`) skips `ParamBitFields`, `ParamConstellation` and the other parameter calls for 2, 3, 8 and 13–23. So these requests run on whatever variables the last startup or spectrum request left.
+
+Following each `CmdPnt` script to its first wait, exit or backward jump gives:
+
+| Request | CO | CPE | What the script does |
+| ---: | --- | --- | --- |
+| 13, 22 | 340 kbaud: a:1076; 680: a:1168 | a:1209; a:1261 | At 340 kbaud: clear the last failure, select chip 0, write 0 to memory 5 word `0x2d` and reload part of the IPU code. The CO then waits at a:1121; the rows after that lead into the a:1126 reload. The CPE waits at a:1215; the rows after that reload all of set a, kick the chip (word `0x7f` ← `0x8000`) and pass. At 680 kbaud it is the same as 14. |
+| 14 | a:1168 | a:1261 | write 0 to memory 5 word `0x27` and hand over to the chip |
+| 15 | a:1194 | a:562 | CO: read memory 15 words `0x36`–`0x54` into variables from 20 to 116, then restart at a:189. Those include the interrupt flag, both constellations, `FIX_BIT` and `PWR_DN`. CPE: the CPE startup entry itself. |
+| 16 | 340: a:1072; 680: a:1169 | a:1205; a:1262 | At 340 kbaud: a few register writes and a three-word BE write, then as 13. At 680 kbaud it is the same as 17. |
+| 17 | a:1169 | a:1262 | write `0x8000` to word `0x27` and hand over to the chip |
+| 18, 21 | none | none | `ParamXCVR` returns 5 (`ATT_FAIL`) |
+| 23 | a:164 | a:164 | host-interface test: write `0x1234`, `0xaa55`, `0x00ff`, then `0x1234`, `0x5678`, `0x9abc`, read them back, then pass or fail |
+| 24 | a:1044 | none | CO only: a startup-style header (chip selects, clock and interrupt choice), word `0x2d` ← `0x8000`, then the same path as 13 |
+
+At 952 kbaud the `CmdPnt` entries for 13, 16 and 22 are empty, so `ParamXCVR` returns 6 (`ATT_NOT_SUPPORTED`). There is no 136 kbaud choice, so that rate returns 5.
+
+So 14 and 17 are an off/on pair on bit 15 of word `0x27`, and 13 and 16 reduce to that pair at 680 kbaud. 15 is a retrain on the current settings. The host's code doesn't say what bits `0x27` and `0x2d` control.
+
+Seven `CmdPnt` entries have scripts that no request selects: 14, 15, 18, 19, 20, 32 and 33. Entries 32 (a:1041, CO) and 33 (a:1201, CPE) are the pre-standby scripts: each sends a register, sets `ATT_PRE_STBY_OP` and passes. Together with the standby bit-field and the standby states the host can print, this suggests the chip supports a standby mode that this host never requests. Whether 14/17 or 13/16 are its "go standby" and "wake" requests is a guess the code doesn't settle.
 
 Still open:
 - which state words the chip reports, since the chip's own microcode decides;
-- what requests 13–17 and 22–24 are.
+- what words `0x27` and `0x2d` of memory 5 control.
+
+The ATT identifiers do not appear in any public document this search found. The closest is the ANSI T1 RADSL technical report ([T1.TR.59](https://www.csd.uoc.gr/~hy530/docs/RADSL.pdf)), which does not define them.
 
 ### The port's role
 

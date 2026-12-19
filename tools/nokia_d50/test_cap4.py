@@ -115,6 +115,16 @@ class Cap4Tests(unittest.TestCase):
         self.assertEqual(cap4.describe("a", path),
                          "6 rows, 2 loads; last failure 252 (ATT_CP_CONST_ILLEGAL); waits at a:3; rejoins a:1")
 
+    def test_immediates_state_names_and_request_entries(self):
+        self.assertEqual(cap4.immediates(bytes((0, 5, 0x6a, 0x80, 0x01, 0, 0, 0, 0))), [(0, 5, 0x6a, 0x180)])
+        self.assertEqual(cap4.state_text(0x180), "ATT_LL_TEST_OP + BERT")
+        self.assertEqual(cap4.state_text(0x23), "ATT_PRE_STBY_OP")
+        self.assertEqual(cap4.request_entries(14), [("", 42, 43)])
+        self.assertEqual(cap4.request_entries(18), [("", None, None)])
+        self.assertEqual(cap4.request_entries(16)[1], ("680 kbaud", 36, 37))
+        with self.assertRaises(ValueError):
+            cap4.immediates(bytes(10))
+
     def test_record_stores_follow_the_record_pointer(self):
         code = pack(">7I",
                     0x39400001,   # li r10, 1
@@ -190,9 +200,50 @@ class Cap4ArchiveTests(unittest.TestCase):
         cmds = cap4.commands(symbols["CmdTable_a"])
         self.assertEqual([imm[cmds[r][1]] for r in (188, 562)], [(6, 0), (6, 0)])
         conds = cap4.conditions(symbols["IF_tbl_a"])
+        # Entries 4 and 5 start by setting the chip's state word to idle.
+        writes = dict(cap4.state_writes(symbols, "a"))
+        self.assertEqual((writes[493], writes[894]), (0, 0))
         self.assertEqual([cap4.test_text(conds[t]) for t in (0, 7, 20, 21, 41)],
                          ["PWR_DN (0x02, CO only) == 0", "Starlet interrupt enabled == 1",
                           "crystal clock (0x04) != 0", "FIX_BIT (0x80) == 0", "line driver (0x01) == 0"])
+
+    def test_unnamed_requests(self):
+        (_, symbols), = cap4.objects(ARCHIVES / "d50-fw-r5.1.2.tar.bz2")
+        cmdpnt = cap4.entries(symbols["CmdPnt_tbl"])
+        a = cap4.commands(symbols["CmdTable_a"])
+        imm = cap4.assignments(symbols["IMMR_tbl_a"])
+        imml = cap4.immediates(symbols["IMML_tbl_a"])
+        writes = dict(cap4.state_writes(symbols, "a"))
+
+        def path(n):
+            return cap4.follow(a, imm, cmdpnt[n][0], writes=writes)
+
+        # Only `sec` reaches 13-22; nothing issues 23 or 24.
+        self.assertEqual([r for r in range(13, 25) if r in cap4.SEC_REQUESTS], list(range(13, 23)))
+        self.assertFalse({13, 14, 15, 16, 17, 18, 21, 22, 23, 24} & set(cap4.MESSAGE_REQUESTS.values()))
+        # 14 and 17 (and 13/16 at 680 kbaud) write word 0x27 and hand over at once.
+        for n, value in ((42, 0), (43, 0), (36, 0x8000), (37, 0x8000)):
+            op, i, arg = a[cmdpnt[n][0]]
+            self.assertEqual((op, imml[i][1:], arg in cap4.WAITS), (12, (5, 0x27, value), True), n)
+        # No 952 kbaud scripts for 13 and 16.
+        self.assertEqual([cmdpnt[n] for n in (38, 39, 44, 45)], [(None, None)] * 4)
+        # 15: the CO reads chip memory 15 into variables and restarts; the CPE starts up.
+        self.assertEqual(path(21).rejoins, (189,))
+        self.assertEqual(cmdpnt[22], (562, "a"))
+        # 23 is a host-interface pattern test that passes or fails without waiting.
+        self.assertEqual((path(10).exits, path(10).waits), ((0, 1), ()))
+        # BERT start marks the state word, stop clears the mark.
+        self.assertEqual(path(5).states, (0x101, 0x180, 0x183))
+        self.assertEqual(path(6).states, (0x1, 0x80, 0x83))
+        # The pre-standby scripts exist but no request selects them.
+        self.assertEqual(cap4.unreached(symbols), [14, 15, 18, 19, 20, 32, 33])
+        self.assertEqual((path(32).states, path(33).states), ((0x23,), (0x23,)))
+        # Every spectrum script sets the transmit-test state.
+        for s, row in (("a", 0), ("b", 144), ("c", 158), ("f", 271)):
+            setw = dict(cap4.state_writes(symbols, s))
+            p = cap4.follow(cap4.commands(symbols[f"CmdTable_{s}"]), cap4.assignments(symbols[f"IMMR_tbl_{s}"]),
+                            row, writes=setw)
+            self.assertIn(0x84, p.states, s)
 
 
 if __name__ == "__main__":

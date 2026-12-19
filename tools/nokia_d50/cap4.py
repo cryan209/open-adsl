@@ -111,6 +111,34 @@ ROLE_SETUP = {"CO": "SctSetupForOperationAsCo", "CPE": "SctSetupForOperationAsCp
 BRANCH = (0xfff4, 0xfff3)  # GetNextState consults YAT_tbl after these arguments
 CONTEX = 17
 
+# ParamXCVR's CmdPnt choice for the other requests, as (CO, CPE). Requests 13,
+# 16 and 22 also depend on BaudRateToUse; None means no entry, so ParamXCVR
+# returns 5 (ATT_FAIL), and an empty CmdPnt_tbl entry returns 6.
+REQUEST_CMDPNT = {
+    2: (9, 9), 3: (9, 9), 6: (7, 7), 7: (8, 8), 8: (4, 4),
+    13: {340: (40, 41), 680: (42, 43), 952: (44, 45)},
+    14: (42, 43), 15: (21, 22),
+    16: {340: (34, 35), 680: (36, 37), 952: (38, 39)},
+    17: (36, 37), 18: None, 19: (5, 5), 20: (6, 6), 21: None,
+    22: {340: (40, 41), 680: (42, 43), 952: (44, 45)},
+    23: (10, 10), 24: (46, None)}
+# ParamXCVR's jump table at 0x32f3c: these requests skip ParamBitFields,
+# ParamConstellation and the other Param* calls, so they run on the variables
+# the last startup or spectrum request left.
+KEEP_PARAMETERS = (2, 3, 8, *range(13, 24))
+# Who can issue a request: ValidateCommandValue (0x12e14) for the `sec` debug
+# command, and SctCommonCommandMsgHandler's message-type table (0x84f4).
+SEC_REQUESTS = (2, 3, 5, 6, 7, 8, *range(13, 23))
+MESSAGE_REQUESTS = {10: 2, 12: 3, 14: 19, 16: 20, 18: 6, 20: 7, 22: 5}
+# Starlet memory 5, word 0x6a holds the operational state that
+# PrintOperationalStateStatus names; bit 8 is set while a BERT runs.
+STATE_WORD = (5, 0x6a)
+OP_STATES = {0: "ATT_IDLE_OP", 1: "ATT_DATA_OP", 2: "ATT_STBY_OP", 8: "ATT_BOOTUP_LOAD",
+             16: "ATT_HANDSHAKE_OP", 24: "ATT_TRAINING_OP", 25: "ATT_STBY_CONFIG_OP",
+             32: "ATT_RMT_GO_STBY_OP", 33: "ATT_RMT_GO_WARM_OP", 34: "ATT_RMT_GO_FULL_OP",
+             35: "ATT_PRE_STBY_OP", 128: "ATT_LL_TEST_OP", 131: "ATT_DL_TEST_OP",
+             132: "ATT_TX_TEST_OP"}
+
 
 def entries(table: bytes) -> list[tuple[int, str | None]]:
     """Decode CmdPnt_tbl or YAT_tbl: 8-byte rows of start row and set number."""
@@ -206,18 +234,20 @@ class Path:
     rejoins: tuple            # rows reached by a backward jump
     contex: tuple             # YAT entries left through by CONTEX
     tests: tuple = ()         # IF_tbl rows tested on the way
+    states: tuple = ()        # operational-state words written on the way
 
 
 def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: int,
-           limit: int = 400) -> Path:
+           limit: int = 400, writes: dict[int, int] | None = None) -> Path:
     """Walk a script from one row until it waits, exits, jumps back or leaves.
 
     Every row's argument is its successor: `NEXT` for the following row, a row
     number for a jump (taken by IF only when its test holds), or a wait. IF
-    rows are followed both ways.
+    rows are followed both ways. `writes` maps rows to the state word they
+    write (see state_writes).
     """
     seen, todo = set(), [start]
-    loads, failures, exits, waits, rejoins, contex, tests = 0, set(), set(), set(), set(), set(), set()
+    loads, failures, exits, waits, rejoins, contex, tests, states = (0, *(set() for _ in range(7)))
     while todo and len(seen) < limit:
         r = todo.pop()
         if r in seen or r >= len(cmds):
@@ -227,6 +257,8 @@ def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: 
         loads += op == MEMLOAD
         if op == IF:
             tests.add(index)
+        if writes and r in writes:
+            states.add(writes[r])
         if op == IMMR and imm[index][0] == FAILURE_VAR:
             failures.add(imm[index][1])
         if op in EXITS:
@@ -241,7 +273,7 @@ def follow(cmds: list[tuple[int, int, int]], imm: list[tuple[int, int]], start: 
             todo.append(r + 1 if arg == NEXT else arg)
             if op == IF and arg != NEXT:
                 todo.append(r + 1)
-    return Path(len(seen), loads, *(tuple(sorted(x)) for x in (failures, exits, waits, rejoins, contex, tests)))
+    return Path(len(seen), loads, *(tuple(sorted(x)) for x in (failures, exits, waits, rejoins, contex, tests, states)))
 
 
 def states(symbols: dict[str, bytes]) -> list[tuple[int, int, str, Path]]:
@@ -263,11 +295,55 @@ def test_text(condition: tuple[int, str, int, bool]) -> str:
 def describe(s: str, path: Path) -> str:
     parts = [f"{path.rows} rows, {path.loads} loads"]
     parts += [f"last failure {v} ({FAILURES.get(v, 'Undocumented Value')})" for v in path.failures if v]
+    parts += [f"state {state_text(v)}" for v in path.states]
     parts += [f"ends {r} ({RESULTS[r]})" for r in path.exits]
     parts += [f"waits at {s}:{r}" for r in path.waits]
     parts += [f"rejoins {s}:{r}" for r in path.rejoins]
     parts += [f"CONTEX {i}" for i in path.contex]
     return "; ".join(parts)
+
+
+def immediates(table: bytes) -> list[tuple[int, int, int, int]]:
+    """Decode the first word of each 9-byte IMML_tbl row: (chip, memory, address, value).
+
+    For 16-bit memories ParseIMML writes byte 2 to register 4, byte 1 to
+    register 5 and then the word, low byte first.
+    """
+    if len(table) % 9:
+        raise ValueError("IMML table is not a whole number of 9-byte rows")
+    return [(table[i], table[i + 1], table[i + 2], table[i + 3] | table[i + 4] << 8)
+            for i in range(0, len(table), 9)]
+
+
+def state_writes(symbols: dict[str, bytes], s: str) -> list[tuple[int, int]]:
+    """(row, value) for every IMML row of set s that writes the operational-state word."""
+    imm = immediates(symbols[f"IMML_tbl_{s}"])
+    return [(r, imm[i][3]) for r, (op, i, _) in enumerate(commands(symbols[f"CmdTable_{s}"]))
+            if op == 12 and imm[i][1:3] == STATE_WORD]
+
+
+def state_text(value: int) -> str:
+    name = OP_STATES.get(value & 0xff, f"state {value & 0xff}")
+    return name + (" + BERT" if value & 0x100 else "")
+
+
+def request_entries(request: int) -> list[tuple[str, int | None, int | None]]:
+    """(symbol rate or "", CO CmdPnt, CPE CmdPnt) for one request."""
+    choice = REQUEST_CMDPNT.get(request)
+    if choice is None:
+        return [("", None, None)]
+    if isinstance(choice, dict):
+        return [(f"{baud} kbaud", *pair) for baud, pair in choice.items()]
+    return [("", *choice)]
+
+
+def unreached(symbols: dict[str, bytes]) -> list[int]:
+    """CmdPnt_tbl entries with a script that no ParamXCVR request selects."""
+    used = {*STARTUP_CMDPNT, *SPECTRUM_CMDPNT.values(), 3, 16, 17}   # CPE and odd spectrum codes
+    for request in REQUEST_CMDPNT:
+        for _, co, cpe in request_entries(request):
+            used.update(n for n in (co, cpe) if n is not None)
+    return [n for n, (row, _) in enumerate(entries(symbols["CmdPnt_tbl"])) if row is not None and n not in used]
 
 
 def record_stores(code: bytes) -> dict[int, int]:
@@ -353,6 +429,24 @@ def main():
                 print(f"  {role} startup a:{row} to its first wait: {describe('a', path)}")
                 for t in path.tests:
                     print(f"    IF {t:2}: {test_text(conds[t])}")
+            print("  requests (CO / CPE scripts to their first wait, exit or backward jump):")
+            for request in sorted(REQUEST_CMDPNT):
+                who = ", ".join(w for w, ok in (("sec", request in SEC_REQUESTS),
+                                                ("messages", request in MESSAGE_REQUESTS.values())) if ok)
+                params = "keeps parameters" if request in KEEP_PARAMETERS else "loads parameters"
+                print(f"    {request:2} {REQUESTS.get(request, 'unnamed')}; issued by {who or 'nothing'}; {params}")
+                for rate, *pair in request_entries(request):
+                    for role, n in zip(ROLE_SETUP, pair):
+                        label = f"      {rate + ' ' if rate else ''}{role}: "
+                        if n is None or cmdpnt[n][0] is None:
+                            print(label + ("no CmdPnt (ATT_FAIL)" if n is None else f"CmdPnt {n} empty (ATT_NOT_SUPPORTED)"))
+                            continue
+                        row, s = cmdpnt[n]
+                        path = follow(commands(symbols[f"CmdTable_{s}"]), assignments(symbols[f"IMMR_tbl_{s}"]),
+                                      row, writes=dict(state_writes(symbols, s)))
+                        print(label + f"CmdPnt {n} {s}:{row}: {describe(s, path)}")
+            print("  CmdPnt entries no request selects: " + ", ".join(
+                f"{n} ({cmdpnt[n][1]}:{cmdpnt[n][0]})" for n in unreached(symbols)))
             print("  YAT entries followed to their first wait, exit or backward jump:")
             for i, row, s, path in states(symbols):
                 print(f"    {i:2} {s}:{row:<5} {describe(s, path)}")
