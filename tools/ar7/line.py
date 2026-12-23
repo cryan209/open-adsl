@@ -203,9 +203,10 @@ class TrainingPeer:
 
     def __init__(self, selection):
         from gdmt_init import Central, Link, Profile
+        # The AU firmware starts its upstream scrambler from history 1.
         self.up = Link(0, 1, 0, 15)
         self.down = Link(0, 1, 0, 72)
-        self.central = Central(selection, Profile(), self.up, self.down, [])
+        self.central = Central(selection, Profile(ar7_up_descrambler_state=1), self.up, self.down, [])
         self.central.eoc_clear = bool(selection & AnnexA.EOC_CLEAR)
         self.central.stm = bool(selection & AnnexA.STM)
         # The AU 502T advertises unity (512) for a measured RMS of 509.
@@ -327,6 +328,124 @@ class CapabilityPeer(PostSilencePeer):
         return values if phase > 0 else tuple(-v for v in values)
 
 
+class Showtime:
+    """AU 502T mode 3. Service one ATM DMA per data symbol in each direction."""
+
+    def __init__(self, central, count):
+        from dataclasses import replace
+        import atm
+        from gdmt_init import traffic
+        self.central = central
+        central.profile = replace(central.profile, showtime_superframes=count)
+        self.count = count
+        self.previous = None
+        self.symbols = self.rx_frames = self.tx_frames = 0
+        self.source = atm.CellSource(lead_in=8)
+        self.cells = traffic(36, None)
+        self.reference = atm.CellSource(lead_in=8)
+        self.expected = traffic(35, None)
+        self.receiver = atm.Delineator()
+        self.receiver.on_cell = self.check_cell
+        self.errors = self.damaged = 0
+        self.sequence = None
+
+    def check_cell(self, cell):
+        import atm
+        from gdmt_init import test_payload
+        seq = int.from_bytes(cell[5:9], "big")
+        self.damaged += (cell != atm.header(0, 35) + test_payload(seq) or
+                         self.sequence is not None and seq != self.sequence)
+        self.sequence = (seq + 1) & 0xffffffff
+
+    @staticmethod
+    def take(source, cells, size):
+        import atm
+        while len(source.queue) < size // atm.CELL + 2:
+            source.submit(*next(cells))
+        return source.take(size)
+
+    def input(self, cpu, values):
+        if self.central.final != "C-SHOWTIME":
+            self.previous = values
+            return values
+        if not self.symbols:
+            if self.previous is None or self.central.stm or self.central.mode != 3:
+                raise ValueError("need the mode 3 ATM handoff from C-SEGUE3")
+            # Status inputs and uninitialized scratch observed on this image.
+            for addr in (0x02000308, 0x02090144, 0x02010008, 0x02090148, 0x02090048):
+                cpu.irq_status.setdefault(addr, 0)
+            for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
+                               (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
+                               (0xe468, 0xe470), (0xe8fe, 0xe900), (0xebcc, 0xebcd),
+                               (0xf0e8, 0xf0ea), (0xf584, 0xf58c)):
+                for offset in range(start, end):
+                    cpu.sparse_ram.setdefault(0x80000000 + offset, 0)
+        # State 115 consumes one more segue. The first RX DMA follows a
+        # symbol later, then the firmware skips every 69th FFT for sync.
+        self.symbols += 1
+        values, self.previous = self.previous, values
+        return values
+
+    def service(self, cpu, writes, state):
+        if not self.symbols:
+            return
+        if state != (115 if self.symbols <= 10 else 116):
+            raise ValueError("502T lost Showtime state")
+        pending = {}
+        for _, addr, value in writes:
+            if addr in (0x02090080, 0x02090180):
+                pending[addr] = value
+            if addr in (0x02090084, 0x02090184) and value & 0x80000000:
+                ptr = pending.pop(addr - 4, None)
+                if (ptr, value) == (0x8000e901, 0x80000023) and addr == 0x02090084:
+                    data = self.take(self.source, self.cells, 35)
+                    cpu.ram_bytes.update((ptr + i, b) for i, b in enumerate(data))
+                    self.tx_frames += 1
+                elif (ptr, value) == (0x8000e951, 0x800000ee) and addr == 0x02090184:
+                    self.rx_frames += 1
+                    block = [cpu.guest_byte(ptr + i) for i in range(238)]
+                    if None in block:
+                        raise ValueError("unknown 502T RX DMA byte")
+                    self.receive(bytes(block))
+                else:
+                    raise ValueError("unexpected 502T ATM DMA descriptor")
+        for elapsed, actual in ((self.symbols - 1, self.rx_frames),
+                                (max(0, self.symbols - 10), self.tx_frames)):
+            if actual != elapsed - elapsed // 69:
+                raise ValueError("502T ATM DMA cadence lost")
+
+    def receive(self, data):
+        # The D=32 receive pipeline needs two passes before all lanes are valid.
+        if self.rx_frames <= 32:
+            return
+        expected = self.take(self.reference, self.expected, 238)
+        if self.rx_frames > 64:
+            self.errors += sum(a != b for a, b in zip(data, expected))
+            self.receiver.push(data)
+
+    def report(self):
+        return dict(rx_frames=self.rx_frames, tx_frames=self.tx_frames,
+                    cells=self.receiver.user_cells, hec_errors=self.receiver.hec_errors,
+                    damaged_cells=self.damaged, byte_errors=self.errors,
+                    cell_state=self.receiver.state)
+
+    def outcome(self):
+        up = getattr(self.central, "data", None)
+        down = self.report()
+        if self.central.showtime_exit or not up or self.symbols != 10 + 69 * self.count:
+            return "incomplete Showtime"
+        for stats in (up, down):
+            if (not stats["cells"] or stats["cell_state"] != "SYNC" or
+                    stats["hec_errors"] or stats["damaged_cells"]):
+                return "ATM verification failed"
+        if (self.errors or up["sequence_gaps"] or up["uncorrectable"] or
+                up["crc_checked"] != self.count - 1 or
+                up["crc_errors"] or
+                self.central.maintenance._sync_hits < self.count):
+            return "Showtime verification failed"
+        return "sustained Showtime"
+
+
 @dataclass(frozen=True)
 class Result:
     frames: int
@@ -353,17 +472,22 @@ class Result:
     training_events: tuple = ()
     downstream_kbps: int = 0
     upstream_kbps: int = 0
+    downstream_data: dict | None = None
+    upstream_data: dict | None = None
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
-           progress=None):
+           progress=None, showtime_superframes=0):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
     if fft_input and (samples != BANK_SAMPLES or rate != 2 * FS):
         raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
+    if showtime_superframes and (not negotiate or showtime_superframes < 3):
+        raise ValueError("data verification needs negotiation and at least three superframes")
+    bench = None
     cpu = deepcopy(initial_cpu)
     transitions, replies = [], []
     last_state = cpu.guest_byte(STATE)
@@ -395,10 +519,21 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                              frame, phase_case, phase_after, rate)
         if peer is not None:
             try:
-                values = peer.emit(values, frame, rate)
+                # Verification needs the crest headroom the training clamp removes.
+                values = (training.emit(wide_showtime_pcm=True) if training and showtime_superframes
+                          else peer.emit(values, frame, rate))
             except StopIteration:
                 reason = "central transmitter finished"
                 break
+        if training and showtime_superframes:
+            if bench is None:
+                bench = Showtime(training.central, showtime_superframes)
+            try:
+                values = bench.input(cpu, values)
+            except ValueError as exc:
+                reason = str(exc)
+                break
+        mmio_start = len(cpu.mmio)
         if use_fft:
             values = fft_bank(values)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
@@ -441,11 +576,17 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 break
             if training is not None:
                 try:
+                    if bench:
+                        bench.service(cpu, cpu.mmio[mmio_start:], state)
                     training.observe(emitted)
                 except ValueError as exc:
                     reason = str(exc)
                 if training.central.final and reason == "frame count reached":
-                    reason = training.central.reason or training.central.final
+                    if bench and training.central.final == "C-SHOWTIME":
+                        if training.central.done:
+                            reason = bench.outcome()
+                    else:
+                        reason = training.central.reason or training.central.final
             elif negotiate:
                 peer.observe(frame + 1, observed, upstream.receiver.galf)
                 if peer.training is not None:
@@ -507,7 +648,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 progress("stop", frame + 1, f"0x{cpu.pc:x}", reason)
             break
     central = peer.training.central if negotiate and peer.training else None
-    rates = central.rates if central and reason == "C-SHOWTIME" else {}
+    rates = central.rates if central and central.final == "C-SHOWTIME" else {}
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
                   contribution_sum, rejected, accepted, cpu.pc, reason, tx_samples, tx_nonzero, first_tx_bins,
                   tuple(flips), first_silence, first_restart,
@@ -515,7 +656,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   tuple(upstream.segments), tuple(native_octets),
                   tuple(peer.negotiation.trace) if negotiate else (),
                   tuple(central.trace) if central else (),
-                  rates.get("down_kbps", 0), rates.get("up_kbps", 0))
+                  rates.get("down_kbps", 0), rates.get("up_kbps", 0),
+                  bench.report() if bench else None, getattr(central, "data", None) if bench else None)
 
 
 def boot(image):
@@ -558,7 +700,11 @@ def main():
     p.add_argument("--live", action="store_true", help="flush state, signals and frame progress as they occur")
     p.add_argument("--negotiate", action="store_true",
                    help="negotiate G.hs and start G.dmt training after cleardown")
+    p.add_argument("--showtime-superframes", type=int, default=0,
+                   help="check numbered ATM cells for at least 3 superframes (0 stops at training)")
     args = p.parse_args()
+    if args.showtime_superframes and (not args.negotiate or args.showtime_superframes < 3):
+        p.error("--showtime-superframes requires --negotiate and a count of at least 3")
     if not 1 <= args.frames <= 100000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
         p.error("require 1–100000 frames with onset and phase change inside replay")
     if args.handshake and (not args.respond_to_tx or args.phase_case != ["steady"]):
@@ -577,7 +723,8 @@ def main():
                             phase_after=args.phase_after, rate=args.rate,
                             respond_to_tx=args.respond_to_tx, handshake=args.handshake,
                             fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
-                            negotiate=args.negotiate, progress=progress)
+                            negotiate=args.negotiate, progress=progress,
+                            showtime_superframes=args.showtime_superframes)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

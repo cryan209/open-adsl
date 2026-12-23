@@ -318,6 +318,115 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(peer.emit((100,) * 512, 5, 2208000), (-100,) * 512)
         self.assertEqual(peer.emit((100,) * 512, 11, 2208000), (100,) * 512)
 
+    def test_native_showtime_arithmetic(self):
+        for opcode, left, right, result in (
+                (0x460, 0x12340000, 0x12340001, 0x0000ffff),
+                (0xae0, (4 << 5) | 24, 0x0fe00000, 0xfe),
+                (0xbe0, (4 << 5) | 24, 0x0fe00000, 0xfffffffe),
+                (0xdd8, None, 0x12345678, 0xedcba987)):
+            with self.subTest(opcode=opcode):
+                src = 1 if left is not None else 31
+                data = struct.pack("<I", (2 << 18) | (src << 13) | opcode)
+                cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))
+                cpu.reg[0][1:3] = [left, right]
+                cpu.step()
+                self.assertEqual(cpu.reg[0][0], result)
+
+    def test_showtime_superframe_100_register_readback(self):
+        for addr, pc in ((0x02090140, 0x1b2e0), (0x02090340, 0x1b2f8)):
+            with self.subTest(addr=addr):
+                cpu = CPU(parse(fixture([(0, 4, 28, 0)])), probe_308c=0)
+                cpu.pc = pc
+                cpu.reg[1][4] = addr
+                load = 0x029002e6  # LDW *B4,B5
+                with self.assertRaisesRegex(ValueError, "no guest-written value"):
+                    cpu.word(load)
+                cpu.mmio.extend([(0xe090, addr, 0x0380c1c8), (pc - 4, addr, 0x0381c1c8)])
+                cpu.word(load)
+                self.assertEqual(cpu.probe_reads[-1], (pc, addr, 0x0381c1c8))
+                with self.assertRaisesRegex(ValueError, "unmodeled read"):
+                    cpu.word(load)
+
+    def test_showtime_delay_and_dma(self):
+        from types import SimpleNamespace
+        from gdmt_init import Profile
+        from tools.ar7.line import Showtime
+        central = SimpleNamespace(profile=Profile(), final=None, stm=False, mode=3)
+        bench = Showtime(central, 4)
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0)
+        self.assertEqual(bench.input(cpu, (1,)), (1,))
+        central.final = "C-SHOWTIME"
+        rx = [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)]
+        tx = [(0, 0x02090080, 0x8000e901), (0, 0x02090084, 0x80000023)]
+        for i in range(1, 80):
+            self.assertEqual(bench.input(cpu, (i + 1,)), (i,))
+            writes = [] if i in (1, 70) else rx
+            if 11 <= i < 79:
+                writes = writes + tx
+            bench.service(cpu, writes, 115 if i <= 10 else 116)
+        self.assertEqual((bench.rx_frames, bench.tx_frames), (77, 68))
+        self.assertEqual(set(cpu.ram_bytes), set(range(0x8000e901, 0x8000e924)))
+        with self.assertRaisesRegex(ValueError, "lost Showtime"):
+            bench.service(cpu, [], 117)
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            bench.service(cpu, tx[1:], 116)
+        bench.input(cpu, (81,))
+        with self.assertRaisesRegex(ValueError, "cadence"):
+            bench.service(cpu, [], 116)
+
+    def test_showtime_numbered_downstream(self):
+        from types import SimpleNamespace
+        import atm
+        from gdmt_init import Profile, traffic
+        from tools.ar7.line import Showtime
+        bench = Showtime(SimpleNamespace(profile=Profile()), 4)
+        source, cells = atm.CellSource(lead_in=8), traffic(35, None)
+        for i in range(1, 101):
+            bench.rx_frames = i
+            bench.receive(bytes(238) if i <= 32 else bench.take(source, cells, 238))
+        self.assertGreater(bench.report()["cells"], 100)
+        self.assertEqual(bench.report()["cell_state"], "SYNC")
+        self.assertEqual((bench.damaged, bench.errors), (0, 0))
+        block = bytearray(bench.take(source, cells, 238))
+        block[20] ^= 1
+        bench.receive(block)
+        self.assertEqual(bench.errors, 1)
+
+    def test_showtime_fft_headroom_and_initial_scrambler(self):
+        from gdmt_data import Scrambler
+        from ghs_negotiation import AnnexA
+        from tools.ar7.line import TrainingPeer
+        peer = TrainingPeer(AnnexA.R_ACK1 | AnnexA.ATM)
+        peer.central.cp_tx = True
+        peer.central.final = "C-SHOWTIME"
+        peer.tx = iter([((0.0,) * 32 + (3.0,) + (0.0,) * 511, None)])
+        self.assertEqual(fft_bank(peer.emit(wide_showtime_pcm=True))[:2], (375, 0))
+        descrambler = Scrambler(descramble=True)
+        descrambler.state = peer.central.profile.ar7_up_descrambler_state
+        self.assertEqual(descrambler(bytes.fromhex("000042")), bytes(3))
+
+    def test_showtime_verification_requires_sync_and_clean_crcs(self):
+        from types import SimpleNamespace
+        from gdmt_init import Profile
+        from tools.ar7.line import Showtime
+        stats = dict(cells=80, cell_state="SYNC", hec_errors=0, damaged_cells=0,
+                     crc_errors=0, crc_checked=2, uncorrectable=0, sequence_gaps=0)
+        central = SimpleNamespace(profile=Profile(), showtime_exit=None, data=stats,
+                                  maintenance=SimpleNamespace(_sync_hits=3))
+        bench = Showtime(central, 3)
+        bench.symbols = 217
+        bench.receiver.user_cells = 500
+        bench.receiver.state = "SYNC"
+        self.assertEqual(bench.outcome(), "sustained Showtime")
+        for key in ("crc_errors", "uncorrectable", "sequence_gaps", "damaged_cells", "hec_errors"):
+            stats[key] = 1
+            self.assertIn("failed", bench.outcome())
+            stats[key] = 0
+        central.maintenance._sync_hits = 2
+        self.assertIn("failed", bench.outcome())
+        central.showtime_exit = (1, "C-SILENT1", "loss")
+        self.assertEqual(bench.outcome(), "incomplete Showtime")
+
     def test_l_unit_register_xor_in_native_crc(self):
         data = struct.pack("<I", 0x00100DF8)  # XOR .L1 A0,A4,A0
         cpu = CPU(parse(fixture([(0, len(data), 28, 0)], data)))

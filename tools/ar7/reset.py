@@ -500,6 +500,19 @@ class CPU:
             value = self.read(side ^ ((w >> 12) & 1), src2)
             update = 32 - (value if src1 else value ^ MASK).bit_length()
             name = "LMBD"
+        elif w & 0xffc == 0x460:
+            lhs = self.data_operand(side, src1)
+            rhs = self.data_operand(side ^ ((w >> 12) & 1), src2)
+            unknown_result = lhs is None or rhs is None
+            if not unknown_result:
+                update = ((lhs - rhs) & 0xffff) | (((lhs >> 16) - (rhs >> 16)) << 16)
+            name = "SUB2"
+        elif w & 0xffc in (0xAE0, 0xBE0):
+            control = self.read(side, src1)
+            value = self.read(side ^ ((w >> 12) & 1), src2)
+            shifted = (value << ((control >> 5) & 31)) & MASK
+            update = (signed(shifted, 32) if w & 0x100 else shifted) >> (control & 31)
+            name = "EXT" if w & 0x100 else "EXTU"
         elif w & 0xfc in (0x08, 0x48):  # EXTU/EXT immediate
             left, right = (w >> 13) & 31, (w >> 8) & 31
             shifted = (self.read(side, src2) << left) & MASK
@@ -529,6 +542,9 @@ class CPU:
             if not unknown_result:
                 update = operand << shift
             name = "SHL"
+        elif w & 0xffc == 0xdd8:
+            update = signed(src1, 5) ^ self.read(side ^ ((w >> 12) & 1), src2)
+            name = "XOR"
         elif w & 0xffc == 0xdf8:  # Register XOR on the .L unit.
             update = self.read(side, src1) ^ self.read(side ^ ((w >> 12) & 1), src2)
             name = "XOR"
@@ -587,6 +603,10 @@ class CPU:
             post = mode in (10, 11, 14, 15)
             adjusted = self.adjust_address(base_bank, src2, base, size * offset * (1 if mode & 1 else -1))
             addr = base if post else adjusted
+            # AU trellis packer backs up A14 by a byte. Model the
+            # halfword bus on these two LDHU only, preserving postincrement.
+            if pc in (0xc14, 0xc30) and op == 0x04 and self.probe_308c is not None:
+                addr &= ~1
             if addr % size:
                 raise ValueError(f"unaligned access at {addr:08x}")
             name = {0x04: "LDHU", 0x14: "LDBU", 0x24: "LDB", 0x34: "STB", 0x44: "LDH", 0x54: "STH", 0x64: "LDW", 0x74: "STW"}[op]
@@ -622,7 +642,12 @@ class CPU:
                 elif pc == 0x220 and size == 4 and (addr & ~0x1000) in (0x02030180, 0x02030184, 0x02030188) and self.probe_308c is not None:
                     value = None  # Pipeline drain past the coefficient bank.
                 elif size == 4 and self.probe_308c is not None and (
-                    (addr, pc) in ((0x02030010, 0x1aa60), (0x0201048C, 0x196D0), (0x0201088C, 0x1C83C), (0x02090014, 0x3BA0), (0x02090184, 0x3BF0)) or
+                    # At superframe 100 the AU data overlay updates bits
+                    # 16 and 15 of both channels by read-modify-write.
+                    (addr == 0x02090140 and pc in (0x1B2E0, 0x1B310, 0x1B348, 0x1B378)) or
+                    (addr == 0x02090340 and pc in (0x1B2F8, 0x1B328, 0x1B360, 0x1B390)) or
+                    (addr, pc) in ((0x02030010, 0x1aa60), (0x0201048C, 0x196D0), (0x0201088C, 0x1C83C), (0x02090014, 0x3BA0), (0x02090184, 0x3BF0),
+                                   (0x02090010, 0x3B0C), (0x02090084, 0x3B58)) or
                     (pc == 0x220 and 0x02030100 <= (addr & ~0x1000) < 0x02030180)
                 ):
                     prior = self.last_mmio_write(addr)

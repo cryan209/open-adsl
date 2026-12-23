@@ -470,12 +470,6 @@ the prefix. Gain, clock and FFT routing are bench hypotheses. The
 continuation reconstructed the central receive clock with quiet blocks
 before state 27 and captured native TX thereafter.
 
-The replay stops on peer Showtime. An additional diagnostic continuation
-saw the DSP write state 116 at frame 37651 before the interrupt stopped
-at PC `0x375c` on the unmodeled hardware read `0x02000308`. Sustained
-data transfer, a modem-side link-up notification and copper operation
-remain unverified.
-
 ### Data-mode interrupt after the 502T's rate exchange
 
 A separate diagnostic resumed the frame-37673 checkpoint with the existing
@@ -633,3 +627,89 @@ flushes the simulated frame counter, guest state changes, both sides'
 observed G.hs signals, and decoded octets as they happen. A live counter
 during a quiet tone interval means interrupts still return; it is not
 equivalent to a valid G.hs transaction or line synchronization.
+
+### Bidirectional ATM check
+
+The default replay stops on peer Showtime. Add `--showtime-superframes 10`
+to the command above to continue through ten upstream sync symbols.
+Leave enough room in `--frames` for training plus 700 more interrupts.
+The verification mode requires at least three superframes so it can
+check multiple CRCs. It targets the AU image and the mode 3 allocation
+above. Inspect `reason`, `downstream_data` and `upstream_data` in the result.
+A frame limit, incomplete interrupt or lost sync cannot yield
+`sustained Showtime`.
+
+The data adapter holds one downstream symbol at the handoff from
+C-SEGUE3. The first RX transfer occurs one interrupt after C-SHOWTIME.
+The guest skips the 69th FFT for sync. Saturating the time samples
+before this FFT clipped peaks and corrupted the deinterleaved stream.
+The bench now preserves that headroom and saturates the packed I/Q
+components. The upstream descrambler starts at 1 for this peer. The
+first scrambled idle block showed bits 17 and 22 set, consistent with
+the two scrambler taps and a single initial one. The zero-seed control
+had a first-superframe CRC mismatch. All CRCs are checked.
+
+* Downstream, the central transmitter sends numbered ATM cells on VCI
+  35. On each armed RX transfer the bench reads 238 bytes at
+  `0x8000e951`. It allows 64 transfers for the D=32 pipeline to fill,
+  then compares every bearer byte to a separate serialized reference
+  and checks delineated headers, sequence numbers and payloads.
+* Upstream, the bench supplies 35 bytes of VCI 36 traffic at
+  `0x8000e901` only when the firmware arms TX DMA. The central receiver
+  decodes the native 136-sample blocks and checks sync, Reed-Solomon,
+  CRC, HEC, payloads and sequence continuity. Both descriptors must
+  follow the 68-data-plus-one-sync cadence.
+
+The adapter assumes zero for the observed unmapped scratch ranges and
+status inputs listed in `Showtime.input`. The two native packing loads
+at `0xc14` and `0xc30` use aligned halfword reads with the original
+pointer updates. These are bench assumptions. The checks use received
+data and native state transitions independently of status pins.
+This experiment does not verify the router host stack or a copper line.
+
+The frame-37620 checkpoint continuation ran 720 interrupts through
+frame 38340. State 116 began at 37651 and held through ten complete
+upstream superframes (170 ms of line time). The receiver on each side
+finished in ATM SYNC. The guest requested 689 RX and 680 TX transfers.
+
+| Direction | Numbered cells checked | HEC errors | Damaged cells |
+| --- | ---: | ---: | ---: |
+| Downstream | 2800 | 0 | 0 |
+| Upstream | 435 | 0 | 0 |
+
+All 148750 downstream bytes checked after fill matched. Upstream had
+no sequence gaps, corrected or uncorrectable codewords, or CRC errors.
+Nine CRCs were available because the next superframe carries the CRC
+for the previous one. This is a bounded bench run from a training
+checkpoint. Longer link stability remains untested.
+
+### Extended 502T verification
+
+With `--showtime-superframes 110`, allow 7600 interrupts from
+C-SHOWTIME including its ten-symbol lead. The firmware held state 116
+for 7590 symbols (110 consecutive superframes, 1.870 seconds of line
+time) at 7616/1120 kbps. The run started at the frame-37620 training
+checkpoint and ended at relative frame 45240.
+
+At superframe 100, the original interpreter stopped at PC `0x1b2e0`.
+The data overlay updates bits 16 and 15 of `0x02090140` and
+`0x02090340`. These loads now read the last firmware writes at the
+identified instructions. The continuation used the superframe-95
+checkpoint, reconstructed central receiver history from the native
+waveform and checked all 335 overlapping upstream symbols byte for
+byte. State and cumulative DMA counts matched at all 19 five-superframe
+checkpoints through superframe 95.
+
+| Direction | DMA transfers | Unique numbered cells | HEC or payload errors |
+| --- | ---: | ---: | ---: |
+| Downstream | 7489 | 33336 | 0 |
+| Upstream | 7480 | 4926 | 0 |
+
+Downstream had 1767150 matching bytes after the initial 64 transfers.
+The original checker counted 30242 cells, the restarted checker counted
+4574, and 1480 of those overlapped. The central receiver saw 110 sync
+symbols, 109 clean CRCs, no corrected or uncorrectable codewords and
+no sequence gaps. A separate decode of the combined upstream capture
+confirmed every VCI 36 header and numbered payload. Both receivers
+finished in ATM SYNC. This measures simulated line time across a
+checkpoint continuation, with the same hardware assumptions as above.
