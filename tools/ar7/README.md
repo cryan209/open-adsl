@@ -1039,3 +1039,41 @@ Assumptions and limits:
   training), the transmit gain and the transmit frame length are not modelled.
 * The firmware's own shift of its transmit frame, 28 samples more than the
   receive one, is ignored.
+* On a long line a few strong low tones dominate, and now and then they line up
+  beyond the converter's 16 bits. At 4 km one symbol in about 1700 did in one
+  run, and cost 43 bytes. The analog equaliser would make that rarer.
+
+### Dropouts and noise bursts
+
+With `--loop`, `--drop 700:100` loses the signal for 100 symbols, 700 symbols
+into SHOWTIME, and `--burst 700:200:-125` adds noise at -125 dBm/Hz instead.
+Append `:up` or `:both` for the other direction. A symbol is 0.246 ms. All of
+these start at symbol 700, downstream:
+
+| Line | Fault | Bytes in error | What the firmware does |
+| --- | --- | ---: | --- |
+| 4000 m | 1 symbol lost | 177 | Nothing |
+| 4000 m | 10 lost | 1058 | Nothing |
+| 4000 m | 10 at -110 dBm/Hz | 1048 | Nothing |
+| 4000 m | 100 lost | 9603 | `0x13` 33 symbols in, `0x12` 35 symbols after the end |
+| 4000 m | 200 at -125 dBm/Hz | 15913 | `0x13`, then `0x12` 32 symbols after the end |
+| 4000 m | 1400 lost | 132080 | `0x13`, then `0x12` 31 symbols after the end |
+| 4000 m | 1450 lost | | Leaves SHOWTIME at symbol 2140 |
+| 1000 m | 200 at -125 dBm/Hz | 0 | Nothing: the line has margin to spare |
+| 1000 m | 200 at -110 dBm/Hz | 109 | Nothing |
+
+`0x13` and `0x12` are `DSP_ATM_NO_TC_SYNC` and `DSP_ATM_TC_SYNC`. In short:
+
+* **Reports.** Each fault raises the far-end error indicators (FEBE, HEC) that
+  the central end counts, and long ones the remote defect indicator (RDI).
+* **Giving up.** The firmware leaves SHOWTIME, state 116, after 21 missed sync
+  symbols in a row, 0.36 s. 1400 symbols cover 20 and it recovers; 1450 cover
+  21 and it does not, at 1000 or 4000 m, or from symbol 735.
+* **After that.** It waits in state 117 for 16000 symbols (3.9 s) even if the
+  signal is back, returns to state 0 and posts `DSP_IDLE` with `0x74`, the
+  state that failed. The run ends there as `502T dropped the link`. Training
+  again is up to the router's driver, which the bench does not yet play.
+* **Upstream.** 100 lost symbols cost the central end 3 CRC errors and 3 cells.
+  The firmware does not notice, and 2000 lost symbols do not drop the link.
+* During long dropouts it also posts `0x21`, `DSP_EOC`, for noise it takes for
+  EOC messages.

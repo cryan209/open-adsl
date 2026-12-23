@@ -70,6 +70,26 @@ class ReceiverTests(unittest.TestCase):
             self.assertAlmostEqual(r.gain(), 10 ** ((db + loop.OFFSET) / 20))
 
 
+class FaultTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(loop.Fault.parse("700:10", False), loop.Fault(700, 10))
+        self.assertEqual(loop.Fault.parse("700:10:-110:up", True), loop.Fault(700, 10, -110.0, "up"))
+        for text, burst in (("700", False), ("700:10:left", False), ("700:0", False), ("700:10", True),
+                            ("700:10:-20", True), ("a:b", False)):
+            with self.assertRaises(ValueError):
+                loop.Fault.parse(text, burst)
+
+    def test_extent_and_direction(self):
+        fault = loop.Fault(5, 2, way="up")
+        self.assertEqual([fault.hits(n, "up") for n in (4, 5, 6, 7)], [False, True, True, False])
+        self.assertFalse(fault.hits(5, "down"))
+        self.assertTrue(loop.Fault(5, 2, way="both").hits(5, "down"))
+        self.assertEqual(fault.apply([1.0, 2.0], 0, 1), [0.0, 0.0])
+        burst = loop.Fault(5, 2, -100)
+        self.assertEqual(burst.apply([1.0] * 4, 3, 1), burst.apply([1.0] * 4, 3, 1))
+        self.assertNotEqual(burst.apply([1.0] * 4, 3, 1), burst.apply([1.0] * 4, 3, 2))
+
+
 class RebuildTests(unittest.TestCase):
     def test_a_rebuilt_peer_continues_identically(self):
         selection = AnnexA.R_ACK1 | AnnexA.ATM

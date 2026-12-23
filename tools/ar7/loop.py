@@ -8,6 +8,7 @@ the frame length at 0x02010424. The firmware computes the taps, and moves its
 symbol boundary by writing one odd frame length. The bench obeys both.
 """
 
+from dataclasses import dataclass
 from functools import lru_cache
 from math import cos, pi
 from random import Random
@@ -57,7 +58,44 @@ def noise_snr(floor):
     They are SNRs before any cable: C-MEDLEY goes out at -40 dBm/Hz less the
     12 dB cutback, R-MEDLEY at -38 dBm/Hz.
     """
-    return -52 - floor, -38 - floor
+    return -52.0 - floor, -38.0 - floor
+
+
+@dataclass(frozen=True)
+class Fault:
+    """A dropout, or with `floor` in dBm/Hz a noise burst, during SHOWTIME.
+
+    `start` and `length` are in symbols (4059 a second) from the first of
+    SHOWTIME. It hits the end of the cable, ahead of the receiver's noise.
+    """
+    start: int
+    length: int
+    floor: float | None = None
+    way: str = "down"
+
+    def __post_init__(self):
+        if self.start < 0 or self.length < 1 or self.way not in ("down", "up", "both"):
+            raise ValueError("expected START:LENGTH in symbols, and down, up or both")
+        if self.floor is not None and not -160 <= self.floor <= -60:
+            raise ValueError("expected a burst between -160 and -60 dBm/Hz")
+
+    @classmethod
+    def parse(cls, text, burst):
+        """START:LENGTH[:WAY], or START:LENGTH:DBM_PER_HZ[:WAY] for a burst."""
+        fields = text.split(":")
+        if not 2 + burst <= len(fields) <= 3 + burst:
+            raise ValueError(f"{text!r} is not START:LENGTH{':DBM_PER_HZ' if burst else ''}[:WAY]")
+        return cls(int(fields[0]), int(fields[1]), float(fields[2]) if burst else None,
+                   *fields[2 + burst:])
+
+    def hits(self, symbol, way):
+        return self.way in (way, "both") and self.start <= symbol < self.start + self.length
+
+    def apply(self, values, sigma, seed):
+        if self.floor is None:
+            return [0.0] * len(values)
+        rng = Random(f"{seed}/fault/{self.start}")
+        return [v + rng.gauss(0, sigma) for v in values]
 
 
 @lru_cache(maxsize=4)
@@ -114,8 +152,10 @@ class Upstream:
         self.history = [0.0] * (TAPS - 1)
         self.sigma, self.rng = sigma, Random(seed)
 
-    def push(self, values):
+    def push(self, values, disturb=None):
         heard = self.cable.push(values)
+        if disturb:
+            heard = disturb(heard)
         if self.sigma:
             noisy = gauss_add(self.rng, heard, 1.0, self.sigma)
             heard = [v + self.rng.gauss(0, self.sigma) for v in heard] if noisy is None else noisy

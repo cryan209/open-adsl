@@ -21,8 +21,8 @@ from ghs_pcm import Receiver
 
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
-from .loop import FFT_SCALE, Cable, Pair, Upstream, noise_snr, parse_loop, up_gain
-from .mailbox import Host, inspect
+from .loop import FFT_SCALE, Cable, Fault, Pair, Upstream, noise_snr, parse_loop, up_gain
+from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
                       next_frame, quiet_frames, request, timeout_reset, word)
@@ -287,6 +287,7 @@ class TrainingPeer:
             self.up.agc = 1 / up_gain(network)
         self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
         self.showtime_at = None
+        self.faults = ()                    # Set by replay; they only act in SHOWTIME.
 
     def emit(self, *, wide_showtime_pcm=False):
         """Return the full FFT period; optionally widen the software intermediate.
@@ -324,7 +325,19 @@ class TrainingPeer:
         out, self.stream = self.stream[:length], self.stream[length:]
         self.pulled += length
         self.observed += pack("<H", length)
-        return out
+        return self.disturb(out, "down")
+
+    def disturb(self, values, way):
+        """Apply the faults due in the symbol just clocked in."""
+        if self.showtime_at is None:
+            return values
+        symbol = (self.pulled - self.showtime_at) // 544
+        for fault in self.faults:
+            if fault.hits(symbol, way):
+                noise = None if fault.floor is None else Noise(*noise_snr(fault.floor))
+                sigma = noise and (noise.sigma_down() if way == "down" else noise.sigma_up())
+                values = fault.apply(values, sigma, f"{way}/{symbol}")
+        return values
 
     @property
     def showtime_heard(self):
@@ -341,7 +354,8 @@ class TrainingPeer:
         following = samples[1:] + samples[-128:-127]
         fine = [((4 - j) * x + j * y) / 32768
                 for x, y in zip(samples, following) for j in range(4)]
-        self.written += self.up.write(self.cables[1].push(fine) if self.cables else fine)
+        self.written += self.up.write(self.cables[1].push(
+            fine, lambda heard: self.disturb(heard, "up")) if self.cables else fine)
         c = self.central
         while self.request is not None:
             kind, count, *steering = self.request
@@ -491,6 +505,9 @@ class Showtime:
         # interleaver's fill.
         self.tc = AtmTc(self.source)
         self.pair = False       # Set behind a copper pair.
+        self.faults = False     # Set when errors, or losing the link, are expected.
+        self.left = None        # The symbol in which the firmware left SHOWTIME.
+        self.history = [0]      # Byte errors at the end of each superframe.
         self.down_bytes = self.up_bytes = self.depth = None  # From the agreed rates.
 
     def check_cell(self, cell):
@@ -547,8 +564,15 @@ class Showtime:
     def service(self, cpu, writes, state):
         if not self.symbols:
             return
+        if self.symbols % 69 == 0:
+            self.history.append(self.errors)
+        if self.left is not None:
+            return
         if state != (115 if self.symbols <= 10 else 116):
-            raise ValueError("502T lost Showtime state")
+            if not self.faults:
+                raise ValueError("502T lost Showtime state")
+            self.left = self.symbols
+            return
         self.tc.settle(cpu.mmio)
         pending = {}
         for _, addr, value in writes:
@@ -596,6 +620,10 @@ class Showtime:
         late = self.symbols - (10 + 69 * self.count)
         if self.central.showtime_exit or not up or not 0 <= late <= 2 * self.pair:
             return "incomplete Showtime"
+        if self.faults:
+            return ("502T left Showtime" if self.left is not None else
+                    "recovered" if self.history[-1] == self.history[-3] and down["cell_state"] == "SYNC"
+                    and up["cell_state"] == "SYNC" else "still in error")
         for stats in (up, down):
             if (not stats["cells"] or stats["cell_state"] != "SYNC" or
                     stats["hec_errors"] or stats["damaged_cells"]):
@@ -639,6 +667,8 @@ class Result:
     host_messages: tuple = ()
     connected: bool = False
     cell_counts: dict | None = None
+    superframe_errors: tuple = ()  # Downstream bytes in error in each SHOWTIME superframe.
+    left_showtime: int | None = None  # Symbol in which the firmware gave up on the link.
     training: dict | None = None  # Rates, margins and bit loading as the central end knows them.
 
 
@@ -646,7 +676,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
-           on_pcm=None, frame_cycles=0, noise=Noise(), network=None):
+           on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
+           faults=()):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     With `frame_cycles`, the foreground program runs between frames for the
@@ -660,6 +691,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("data verification needs negotiation and at least three superframes")
     if network and (not negotiate or not showtime_superframes):
         raise ValueError("a copper pair needs negotiation and data verification")
+    if faults and not network:
+        raise ValueError("faults need a copper pair")
     if checkpoint and not negotiate:
         raise ValueError("checkpoints need the negotiating peer")
     bench = held = None
@@ -709,6 +742,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         values = phase_block((0,) * width if effective_onset is None
                              else pcm_block(wave, frame, effective_onset, width),
                              frame, phase_case, phase_after, rate)
+        if training:
+            training.faults = faults    # Checkpoints end before SHOWTIME, so they never hold any.
         if peer is not None:
             try:
                 # Verification needs the crest headroom the training clamp removes.
@@ -726,7 +761,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if training and showtime_superframes:
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
-                bench.previous, bench.pair = held, pair is not None
+                bench.previous, bench.pair, bench.faults = held, pair is not None, bool(faults)
             try:
                 values = bench.input(cpu, values, training.showtime_heard if pair else None)
             except ValueError as exc:
@@ -855,6 +890,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 messages.append((frame + 1, message))
                 if progress:
                     progress("mailbox", frame + 1, message.hex(), "connected" if host.connected else "down")
+                if bench and bench.left is not None and message[0] == DSP_IDLE:
+                    reason = "502T dropped the link"
         else:
             wire = mailbox_replies(cpu)
             if wire != last_replies:
@@ -898,6 +935,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   bench.report() if bench else None, getattr(central, "data", None) if bench else None,
                   tuple(messages), bool(host and host.connected),
                   firmware_counts(cpu) if bench and bench.symbols else None,
+                  tuple(b - a for a, b in zip(bench.history, bench.history[1:])) if bench else (),
+                  bench.left if bench else None,
                   dict(central.rates) if central else None)
 
 
@@ -958,7 +997,18 @@ def main():
                         "or a G.996.1 test loop such as T#7")
     p.add_argument("--noise-floor", type=float, default=-140, metavar="DBM/HZ",
                    help="with --loop, the noise at both ends (default %(default)s)")
+    p.add_argument("--drop", action="append", default=[], metavar="START:LENGTH[:WAY]",
+                   help="with --loop, lose the signal for LENGTH symbols (4059 a second), START symbols into "
+                        "SHOWTIME; WAY is down (default), up or both; repeatable")
+    p.add_argument("--burst", action="append", default=[], metavar="START:LENGTH:DBM/HZ[:WAY]",
+                   help="the same with a burst of white noise in place of the dropout")
     args = p.parse_args()
+    try:
+        faults = tuple([Fault.parse(t, False) for t in args.drop] + [Fault.parse(t, True) for t in args.burst])
+    except ValueError as exc:
+        p.error(f"--drop/--burst: {exc}")
+    if faults and not args.loop:
+        p.error("--drop and --burst need --loop")
     network, noise = None, Noise(args.down_snr, args.up_snr, args.noise_seed)
     if args.loop:
         if not args.showtime_superframes:
@@ -1003,7 +1053,7 @@ def main():
                             showtime_superframes=args.showtime_superframes,
                             checkpoint=args.checkpoint,
                             frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
-                            noise=noise, network=network)
+                            noise=noise, network=network, faults=faults)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
