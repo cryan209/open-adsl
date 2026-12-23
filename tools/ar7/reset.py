@@ -678,6 +678,8 @@ class CPU:
                     name = f"CONFIG {name}"
                 elif self.active_irq == 4 and addr in self.irq_status:
                     value = self.irq_status[addr]
+                    if callable(value):  # A modelled register, not a snapshot.
+                        value = value(self)
                     if value >= 1 << (size * 8):
                         raise ValueError(f"IRQ snapshot value exceeds register width at {addr:08x}")
                     self.probe_reads.append((pc, addr, value))

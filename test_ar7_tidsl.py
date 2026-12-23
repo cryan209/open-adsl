@@ -353,7 +353,7 @@ class ResetTests(unittest.TestCase):
         from tools.ar7.line import Showtime
         central = SimpleNamespace(profile=Profile(), final=None, stm=False, mode=3)
         bench = Showtime(central, 4)
-        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0)
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0, mmio=[])
         self.assertEqual(bench.input(cpu, (1,)), (1,))
         central.final = "C-SHOWTIME"
         rx = [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)]
@@ -437,13 +437,14 @@ class ResetTests(unittest.TestCase):
         from types import SimpleNamespace
         import atm
         from gdmt_init import Profile, traffic
-        from tools.ar7.line import Showtime, TC_STATE
+        from tools.ar7.atm_tc import STATE as TC_STATE
+        from tools.ar7.line import Showtime
         central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3)
         bench = Showtime(central, 4)
         bench.previous = (0,)
         source, cells = atm.CellSource(lead_in=8), traffic(35, None)
         ram = {}
-        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes=ram, guest_byte=ram.get)
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes=ram, guest_byte=ram.get, mmio=[])
         rx = [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)]
         states = []
 
@@ -460,6 +461,54 @@ class ResetTests(unittest.TestCase):
         for _ in range(12):
             symbol(b"\x01" * 238)
         self.assertNotEqual(states[-1], 2)
+
+    def test_atm_counts_clear_when_selected(self):
+        from types import SimpleNamespace
+        import atm
+        from gdmt_init import traffic
+        from tools.ar7.atm_tc import DOWN_COUNT, UP_COUNT, AtmTc
+        source, cells = atm.CellSource(lead_in=2), traffic(36, None)
+        tc = AtmTc(source)
+        cpu = SimpleNamespace(irq_status={}, mmio=[(0, 0x02090150, 1)])
+        tc.attach(cpu)
+        up, down = cpu.irq_status[UP_COUNT], cpu.irq_status[DOWN_COUNT]
+        with self.assertRaisesRegex(ValueError, "before a select"):
+            down(cpu)  # Earlier history belongs to training.
+        for _ in range(3):
+            source.submit(*next(cells))
+        source.take(5 * atm.CELL)
+        cpu.mmio.append((0, 0x02090050, 1))
+        self.assertEqual((up(cpu), up(cpu)), (3, 3))
+        cpu.mmio.append((0, 0x02090054, 1))
+        self.assertEqual(up(cpu), 2)
+        cpu.mmio.append((0, 0x02090050, 1))
+        self.assertEqual(up(cpu), 0)
+
+        far = atm.CellSource(lead_in=8)
+        for _ in range(4):
+            far.submit(*next(cells))
+        line = bytearray(far.take(12 * atm.CELL))
+        line[9 * atm.CELL] ^= 1
+        tc.delineator.push(line)
+        idle = tc.delineator.idle
+        cpu.mmio += [(0, a, 1) for a in (0x02090150, 0x02090154)]
+        self.assertEqual(down(cpu), idle)
+        cpu.mmio.append((0, 0x02090160, 1))
+        self.assertEqual(down(cpu), 1)
+        cpu.mmio.append((0, 0x02090150, 1))
+        self.assertEqual(down(cpu), 0)
+        # The good count was cleared unread, as the start-up routine does.
+        self.assertEqual(tc.collected["down_good"], 0)
+        self.assertEqual(tc.totals()["down_good"], 3)
+        self.assertEqual((tc.collected["up_good"], tc.collected["down_bad_hec"]), (3, 1))
+
+    def test_modelled_register_is_read_by_the_guest(self):
+        cpu = CPU(parse(fixture([(0, 4, 28, 0)])), irq_status={0x02090148: lambda cpu: len(cpu.mmio) + 41})
+        cpu.active_irq = 4
+        cpu.mmio.append((0, 0x02090150, 1))
+        cpu.reg[1][4] = 0x02090148
+        cpu.word(0x029002e6)  # LDW *B4,B5
+        self.assertEqual(cpu.loads[-1][-1], 42)
 
     def test_checkpoint_rebuilds_the_training_peer(self):
         from pathlib import Path

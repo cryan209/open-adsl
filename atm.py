@@ -78,7 +78,7 @@ class CellSource:
         self.queue = deque()
         self.scrambler = PayloadScrambler()
         self.pending = bytearray()
-        self.sent = 0
+        self.sent = self.idle = 0
         self.lead_in = lead_in   # Idle cells sent first, so the far end can delineate.
 
     def submit(self, head, payload):
@@ -95,6 +95,7 @@ class CellSource:
             else:
                 cell = IDLE_HEADER + bytes([hec(IDLE_HEADER)]) + bytes([IDLE_PAYLOAD] * 48)
                 self.lead_in -= 1
+                self.idle += 1
             line = cell[:HEADER] + self.scrambler(cell[HEADER:])
             if self.bit_offset:
                 # Simulate an ATU-R that does not preserve T-R byte boundaries.

@@ -19,6 +19,7 @@ from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
 
 from .activation import run
+from .atm_tc import AtmTc, firmware_counts
 from .mailbox import Host, inspect
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
                       next_frame, quiet_frames, request, timeout_reset, word)
@@ -26,7 +27,6 @@ from .tidsl import parse
 
 BANK_SAMPLES = 544
 STATE = 0x80007FFC
-TC_STATE = 0x02090144  # Downstream cell delineation: 0 hunt, 1 presync, 2 sync.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
@@ -392,10 +392,9 @@ class Showtime:
         self.receiver.on_cell = self.check_cell
         self.errors = self.damaged = 0
         self.sequence = None
-        # Stand-in for the ATM hardware behind the RX DMA. It hears every
-        # byte the DSP delivers, including the interleaver's fill.
-        self.hardware = atm.Delineator()
-        self.hardware.on_cell = lambda cell: None
+        # The ATM hardware hears every byte delivered, including the
+        # interleaver's fill.
+        self.tc = AtmTc(self.source)
 
     def check_cell(self, cell):
         import atm
@@ -420,8 +419,9 @@ class Showtime:
             if self.previous is None or self.central.stm or self.central.mode != 3:
                 raise ValueError("need the mode 3 ATM handoff from C-SEGUE3")
             # Status inputs and uninitialized scratch observed on this image.
-            for addr in (0x02000308, 0x02010008, 0x02090148, 0x02090048):
+            for addr in (0x02000308, 0x02010008):
                 cpu.irq_status.setdefault(addr, 0)
+            self.tc.attach(cpu)
             for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
                                (0xe468, 0xe470), (0xe8fe, 0xe900), (0xebcc, 0xebcd),
@@ -431,8 +431,7 @@ class Showtime:
         # State 115 consumes one more segue. The first RX DMA follows a
         # symbol later, then the firmware skips every 69th FFT for sync.
         self.symbols += 1
-        # The firmware copies these two bits to the driver's delineationState.
-        cpu.irq_status[TC_STATE] = ("HUNT", "PRESYNC", "SYNC").index(self.hardware.state)
+        self.tc.present(cpu)
         values, self.previous = self.previous, values
         return values
 
@@ -441,6 +440,7 @@ class Showtime:
             return
         if state != (115 if self.symbols <= 10 else 116):
             raise ValueError("502T lost Showtime state")
+        self.tc.settle(cpu.mmio)
         pending = {}
         for _, addr, value in writes:
             if addr in (0x02090080, 0x02090180):
@@ -456,7 +456,7 @@ class Showtime:
                     block = [cpu.guest_byte(ptr + i) for i in range(238)]
                     if None in block:
                         raise ValueError("unknown 502T RX DMA byte")
-                    self.hardware.push(bytes(block))
+                    self.tc.delineator.push(bytes(block))
                     self.receive(bytes(block))
                 else:
                     raise ValueError("unexpected 502T ATM DMA descriptor")
@@ -527,6 +527,7 @@ class Result:
     upstream_data: dict | None = None
     host_messages: tuple = ()
     connected: bool = False
+    cell_counts: dict | None = None
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
@@ -661,6 +662,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                             reason = bench.outcome()
                             if reason == "sustained Showtime" and not host.connected:
                                 reason = "502T did not report ATM sync"
+                            counts = firmware_counts(cpu)
+                            if reason == "sustained Showtime" and any(
+                                    counts[k] != bench.tc.collected[k] for k in counts):
+                                reason = "502T cell counts disagree with the hardware"
                     else:
                         reason = training.central.reason or training.central.final
             elif negotiate:
@@ -749,7 +754,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   tuple(central.trace) if central else (),
                   rates.get("down_kbps", 0), rates.get("up_kbps", 0),
                   bench.report() if bench else None, getattr(central, "data", None) if bench else None,
-                  tuple(messages), bool(host and host.connected))
+                  tuple(messages), bool(host and host.connected),
+                  firmware_counts(cpu) if bench and bench.symbols else None)
 
 
 def boot(image):

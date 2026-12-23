@@ -782,5 +782,46 @@ posted `0x12` at the same frame and `0x13` at 39388.
 Showtime`. The result lists every message in `host_messages`, and `--live`
 prints them. The driver also sets a TC-sync feature flag at `0x80010328`,
 but this routine does not test it and the report appears without it.
-Cell counters at `0x02090048` and `0x02090148` still read zero, so the
-driver's cell statistics would stay at zero.
+
+### ATM cell counters
+
+`atm_tc.py` models the counters behind the driver's cell statistics. The
+firmware writes 1 to a select register, reads the shared data register and
+adds the value to a total in shared memory:
+
+| Select | Data | Total |
+| --- | --- | --- |
+| `0x02090050` | `0x02090048` | Upstream good cells |
+| `0x02090054` | `0x02090048` | Upstream idle cells |
+| `0x02090150` | `0x02090148` | Downstream good cells |
+| `0x02090154` | `0x02090148` | Downstream idle cells |
+| `0x02090160` | `0x02090148` | Downstream bad-HEC cells |
+| `0x02090164` | `0x02090148` | Downstream overflow drops |
+
+A select is modelled as capturing one count and clearing it. That is
+inferred: the firmware adds each reading to a total, and the routine at
+`0x3ed8` writes every select without reading. Upstream counts come from the
+cells offered to the DSP; downstream counts come from the delineator fed by
+the RX DMA. Overflow is always zero because the bench drops nothing.
+`0x02090168` also selects `0x02090148`, at `0x5614`. Its meaning is unknown
+and it reads zero.
+
+Over three superframes, resumed from the cold-2 checkpoint, the firmware's
+totals were 127 good and 8 idle cells upstream, and 647 good, 0 idle and 1
+bad-HEC downstream. `--showtime-superframes` now fails if these totals
+differ from the values the model supplied. They lag the line slightly,
+because the firmware collects them periodically. `cell_counts` in the
+result holds them.
+
+The bad-HEC cell is a start-up effect of this model. The delineator gains
+sync at receive frame 60, while the D=32 interleaver is still filling; the
+bad header arrives in frame 61, and every byte is correct from frame 64.
+Whether the real hardware counts such a cell is unknown.
+
+The firmware reports that cell to the central office. In the next
+superframe's frame 35 the overhead byte changes from `0xff` to `0xfe`,
+clearing `ib16`, the HEC-I indicator (G.992.1 Table 7-2). The transmitted
+samples therefore differ from the cold-2 recording from frame 39412, since
+that run read every counter as zero. Hiding only the bad-HEC count restored
+an exact match through frame 39480; supplying only that count reproduced
+the difference.
