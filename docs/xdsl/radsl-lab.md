@@ -5,13 +5,17 @@
 What happens if a 3 km line acquires a 75 m open branch? In this experiment
 **the fastest CAP setting changes from 952 to 680 kbaud**. DMT stays on its
 original clock but drops bits on affected frequencies. With an eight-bit
-ceiling for both, that one branch reverses the order of the gross rates.
+ceiling for both, that one branch reverses the order of the gross rates
+**for the illustrative frequency placement below**. Using the historical
+[T1.TR.59 centre frequencies](radsl-alert.md#revisiting-the-earlier-speed-comparison)
+puts DMT ahead at 3 km even before adding the branch.
 
 Run [tools/early_qam.py](../../tools/early_qam.py) from the repository root:
 
 ```sh
 python3 -m tools.early_qam 500 1500 3000 4500
 python3 -m tools.early_qam 3000 --tap 75
+python3 -m tools.early_qam 3000 --tr59
 python3 -m tools.early_qam 3000 --feedback 0
 python3 -m tools.early_qam 3000 --no-difference
 python3 -m tools.early_qam 500 3000 --limited

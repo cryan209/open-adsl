@@ -15,6 +15,9 @@ import g9961
 import gdmt_data
 
 BAUD = (136000, 340000, 680000, 952000)  # tools/nokia_d50/cap4.py BAUD
+# T1 Technical Report 59 (1999) Table 2: nominal frequencies in Hz.
+TR59 = {85000: 85000, 136000: 318200, 170000: 340000, 340000: 435500,
+        680000: 631000, 952000: 787400}
 BSR = 33750
 
 
@@ -151,7 +154,7 @@ class Result:
     lag: int
 
 
-def receive(samples, words, bits, feedback=8, differential=False):
+def receive(samples, words, bits, feedback=8, differential=False, *, label_map=None):
     """Train on the first half, freeze taps and use only own decisions thereafter."""
     n = len(words)
     stop = n//2
@@ -179,16 +182,27 @@ def receive(samples, words, bits, feedback=8, differential=False):
     truth = encode(words, bits, differential)[stop:n-80]
     power = sum(abs(v)**2 for v in truth)
     error = sum(abs(x-y)**2 for x, y in zip(truth, estimates))
-    wrong = sum(bin(x ^ y).count('1') for x, y in zip(words[stop:], labels))
+    if label_map is None:
+        label_map = range(1 << bits)
+    wrong = sum(bin(label_map[x] ^ label_map[y]).count('1') for x, y in zip(words[stop:], labels))
     return Result(10*math.log10(power/max(error, 1e-30)), wrong, len(labels)*bits, lag)
 
 
-def cap(loop, baud, bits, *, noise=-140, seed=1, feedback=8, limited=False):
-    if baud not in BAUD:
+# Figure 66, top row first. Index this by the bench's geometric labels
+# to measure S5 errors in the report's bit order without changing the slicer.
+def s5_labels():
+    rows = ((7, 6, 2, 3), (5, 4, 0, 1), (13, 12, 8, 9), (15, 14, 10, 11))
+    coords = [z*scale(4) for z in encode(range(16), 4)]
+    return tuple(rows[(3-round(z.imag))//2][(round(z.real)+3)//2] for z in coords)
+
+
+def cap(loop, baud, bits, *, noise=-140, seed=1, feedback=8, limited=False, tr59=False):
+    if baud not in (TR59 if tr59 else BAUD):
         raise ValueError('unknown CAP rate')
     fs, n, m = 8*baud, 16384, 2048
     # Illustrative downstream band, not an extracted CAP4 mask.
-    c = Carrier(round((140000+.55*baud)*n/fs), m, .10, True)
+    centre = TR59[baud] if tr59 else 140000+.55*baud
+    c = Carrier(round(centre*n/fs), m, .10, True)
     rng = random.Random(seed)
     words = [rng.randrange(1 << bits) for _ in range(m)]
     bins = [0j]*n
@@ -198,8 +212,9 @@ def cap(loop, baud, bits, *, noise=-140, seed=1, feedback=8, limited=False):
         for k in range(1, n//2):
             if k*fs/n >= 1104000:
                 bins[k] = bins[-k] = 0j
-    pcm = channel(bins, fs, loop, noise, -40, rng)
-    return receive(c.matched(dmt.float_fft(pcm), fs), words, bits, feedback)
+    pcm = channel(bins, fs, loop, noise, -38 if baud == 85000 else -40, rng)
+    labels = s5_labels() if tr59 and bits == 4 else None
+    return receive(c.matched(dmt.float_fft(pcm), fs), words, bits, feedback, label_map=labels)
 
 
 def loading(loop, noise, margin, limit=15):
@@ -209,17 +224,24 @@ def loading(loop, noise, margin, limit=15):
 
 def dmt_trial(loop, *, noise=-140, margin=6, seed=1, limit=8, difference=True):
     """FDM control. Known one-tap FEQ, finite prefix, optional first difference."""
-    fs, n = 2208000, 512
     rng = random.Random(seed)
     widths = {k: b for k, b in loading(loop, noise, margin, limit).items() if b}
+    sent = [{k: rng.randrange(1 << b) for k, b in widths.items()} for _ in range(30)]
+    got = dmt_burst(loop, widths, sent, noise, rng, difference)
+    wrong = sum(bin(a[k] ^ b[k]).count('1') for a, b in zip(sent[1:-1], got) for k in widths)
+    return sum(widths.values())*4000, wrong, (len(sent)-2)*sum(widths.values())
+
+
+def dmt_burst(loop, widths, sent, noise, rng, difference=True, *, line=None):
+    """Sampled FDM burst, with one extra guard symbol at either end."""
+    fs, n = 2208000, 512
     gains = {k: loop.gain(k*4312.5) for k in widths}
     impulse = ifft([loop.gain(k*4312.5) if k in widths else 0j for k in range(n)])
     start = max(range(n), key=lambda k: abs(impulse[k]))-4
     correction = {k: z*cmath.exp(2j*math.pi*k*start/n) for k, z in gains.items()}
     amplitude = n*math.sqrt(4312.5)/2  # gdmt_data uses mean point energy two
-    pcm, sent = [], []
-    for _ in range(30):
-        labels = {k: rng.randrange(1 << b) for k, b in widths.items()}
+    pcm = []
+    for labels in sent:
         bins = [0j]*n
         for k, label in labels.items():
             bins[k] = amplitude*gdmt_data.modulate(label, widths[k])
@@ -228,32 +250,30 @@ def dmt_trial(loop, *, noise=-140, margin=6, seed=1, limit=8, difference=True):
             bins[-k] = bins[k].conjugate()
         symbol = [z.real for z in ifft(bins)]
         pcm.extend(symbol[-32:]+symbol)
-        sent.append(labels)
-    pcm.extend([0.]*(16384-len(pcm)))
-    received = channel(dmt.float_fft(pcm), fs, loop, noise, -40, rng)
+    pcm.extend([0.]*((1 << (len(pcm)-1).bit_length())-len(pcm)))
+    received = (channel(dmt.float_fft(pcm), fs, loop, noise, -40, rng) if line is None
+                else line.burst(pcm, fs, -40))
     if difference:
         # Suppress slow channel tails before restricting to the FFT window.
         received = [x-received[i-1] for i, x in enumerate(received)]
         for k in correction:
             correction[k] *= 1-cmath.exp(-2j*math.pi*k/n)
-    wrong = 0
     for i in range(1, len(sent)-1):
         pos = i*544+32+start
         bins = dmt.float_fft(received[pos:pos+n])
-        for k, b in widths.items():
-            label = gdmt_data.demodulate(bins[k]/(amplitude*correction[k]), b)
-            wrong += bin(label ^ sent[i][k]).count('1')
-    return sum(widths.values())*4000, wrong, (len(sent)-2)*sum(widths.values())
+        yield {k: gdmt_data.demodulate(bins[k]/(amplitude*correction[k]), b)
+               for k, b in widths.items()}
 
 
-def comparison(loop, *, noise=-140, margin=6, seed=1, feedback=8, limited=False):
+def comparison(loop, *, noise=-140, margin=6, seed=1, feedback=8, limited=False, tr59=False):
     # Select on an independent 4-QAM probe, then verify the loaded trial.
     choices = []
-    for rate in BAUD:
-        probe = cap(loop, rate, 2, noise=noise, seed=seed, feedback=feedback, limited=limited)
+    settings = dict(noise=noise, feedback=feedback, limited=limited, tr59=tr59)
+    for rate in (tuple(r for r in TR59 if r != 85000) if tr59 else BAUD):
+        probe = cap(loop, rate, 2, seed=seed, **settings)
         bits = bitloading.tone_bits(probe.snr, margin, max_bits=8) // 2 * 2
         while bits:
-            data = cap(loop, rate, bits, noise=noise, seed=seed+1, feedback=feedback, limited=limited)
+            data = cap(loop, rate, bits, seed=seed+1, **settings)
             if not data.errors and bitloading.tone_bits(data.snr, margin) >= bits:
                 break
             bits -= 2
@@ -291,6 +311,7 @@ if __name__ == '__main__':
     parser.add_argument('--noise', type=float, default=-140)
     parser.add_argument('--seed', type=int, default=1)
     parser.add_argument('--feedback', type=int, default=8)
+    parser.add_argument('--tr59', action='store_true', help='use T1.TR.59 Table 2 CAP placements')
     parser.add_argument('--limited', action='store_true', help='cut CAP transmit spectrum at 1104 kHz')
     parser.add_argument('--dmt-bits', type=int, choices=range(2, 16), default=8)
     parser.add_argument('--margin', type=float, default=6)
@@ -308,7 +329,7 @@ if __name__ == '__main__':
                           f'{r.snr:.1f} dB, {r.errors}/{r.tested} wrong bits')
             continue
         rows, gross = comparison(loop, noise=args.noise, seed=args.seed, feedback=args.feedback,
-                                 margin=args.margin, limited=args.limited)
+                                 margin=args.margin, limited=args.limited, tr59=args.tr59)
         detail = ' '.join(f'{r//1000}:{snr:.1f}dB/{b}b' for _, r, b, snr in rows)
         rate, errors, tested = dmt_trial(loop, noise=args.noise, margin=args.margin, seed=args.seed+1,
                                          difference=not args.no_difference, limit=args.dmt_bits)
