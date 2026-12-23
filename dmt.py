@@ -69,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 14
+NATIVE_VERSION = 15
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -93,6 +93,9 @@ def native():
             if lib.oa_version() == NATIVE_VERSION:
                 p, i, n = ctypes.c_void_p, ctypes.c_int, ctypes.c_size_t
                 lib.oa_fft.argtypes = [n, p, i, p, p, i, p]
+                # tools/ar7/native.py: the C62x core.
+                lib.oa_c62x_run.argtypes = [p, p, ctypes.c_uint64, p, p, n, p]
+                lib.oa_c62x_run.restype = ctypes.c_uint64
                 for f in (lib.oa_spectrum, lib.oa_synthesize):
                     f.argtypes = [n, p, ctypes.c_double, p, p, i, p]
                 # vdsl2_init.py: the line and the G.993.2 SOC symbols.

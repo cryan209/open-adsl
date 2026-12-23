@@ -101,12 +101,13 @@ def drain_irq(cpu, irq):
 
 def deliver_overlay(cpu):
     """Complete a guest-armed AU code transfer between frame interrupts."""
-    if cpu.pc != 0xF9B8 or cpu.active_irq is not None:
+    if cpu.active_irq is not None:
         raise ValueError("overlay delivery requires a returned frame")
+    resume = cpu.pc  # The foreground loop, or wherever a frame interrupted it.
     transfer = request(cpu, latest=True)
     cpu.overlay_window = (transfer.dst, transfer.window, transfer.payload)
     drain_irq(cpu, 6)
-    if word(cpu, DMA_ARMED) != 2 or cpu.pc != 0xF9B8:
+    if word(cpu, DMA_ARMED) != 2 or cpu.pc != resume:
         raise ValueError("overlay completion did not return to foreground")
     return transfer.page
 
@@ -188,14 +189,20 @@ def quiet_frames(cpu, transfer, frames, budget=16000, *, resume=False, stop_on_o
             next_frame(cpu)
         returned = cpu.irq_returns
         try:
-            for _ in range(budget):
+            left = budget
+            while left > 0:
                 pc = cpu.pc
-                cpu.step()
                 if first_overlay is None and transfer.dst <= pc < page_end:
+                    cpu.step()
+                    left -= 1
                     first_overlay = (pc, cpu.program(pc, 4))
                     if stop_on_overlay:
                         stop = "executed original overlay instruction"
                         break
+                elif first_overlay is None:
+                    left -= cpu.advance_to(left, transfer.dst, page_end)
+                else:
+                    left -= cpu.advance_to(left, 0, 0)
                 if cpu.irq_returns > returned:
                     completed += 1
                     break

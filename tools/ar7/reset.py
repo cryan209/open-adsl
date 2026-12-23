@@ -46,11 +46,11 @@ class CPU:
         self.loads = []
         self.sat_due = []
         self.amr = 0
-        self.ram = {}
         self.ram_bytes = {}
         self.overlay_window = None
         self.trace_mmio = trace_mmio
         self.mmio = []
+        self.mmio_last = [0, {}]  # Writes indexed so far, and the latest value by address.
         self.icr = None
         self.csr = 0  # GIE, PGIE and sticky SAT; no revision/power fields.
         self.ier = 0
@@ -71,7 +71,12 @@ class CPU:
     def last_mmio_write(self, addr):
         # A packet lane buffers its own writes separately until commit.
         history = getattr(self, "mmio_history", self.mmio)
-        return next((v for _, a, v in reversed(history) if a == addr), None)
+        if self.mmio_last[0] > len(history):
+            self.mmio_last = [0, {}]
+        seen, last = self.mmio_last         # The log only grows; index its new part.
+        last.update((a, v) for _, a, v in history[seen:])
+        self.mmio_last[0] = len(history)
+        return last.get(addr)
 
     def data_operand(self, bank, index):
         if index >= 16:
@@ -169,6 +174,41 @@ class CPU:
             return self.packet()
         self.word(w)
 
+    def run_to_return(self, budget, stop_pc=None, on_stop=None):
+        """Step until an interrupt returns; False if the budget runs out first."""
+        returned = self.irq_returns
+        for _ in range(budget):
+            if self.pc == stop_pc:
+                on_stop()
+            self.step()
+            if self.irq_returns != returned:
+                return True
+        return False
+
+    def advance_to(self, budget, start, end):
+        """Take at least one step, perhaps more, but stop on entering start..end.
+
+        Also stops at an interrupt return. Returns the steps taken.
+        """
+        self.step()
+        return 1
+
+    def interruptible(self):
+        """No branch in its delay slots and nothing in flight, with GIE set.
+
+        The C62x also accepts an interrupt with loads in flight. Waiting for
+        them picks a slightly later point that it accepts as well.
+        """
+        return not self.branch and not self.loads and bool(self.csr & 1)
+
+    def run_foreground(self, cycles, idle_pc):
+        """Continue the interrupted program for `cycles`, or one idle loop."""
+        end = self.cycles + cycles
+        moved = False
+        while not (self.interruptible() and (self.cycles >= end or moved and self.pc == idle_pc)):
+            self.step()
+            moved = True
+
     def packet(self):
         """Evaluate all lanes against pre-packet state, then commit together."""
         point = self.pc
@@ -180,7 +220,7 @@ class CPU:
             lane.__dict__.update(self.__dict__)
             lane.pc, lane.branch = point, []
             lane.reg = [bank[:] for bank in self.reg]
-            lane.ram, lane.ram_bytes = ChainMap({}, self.ram), ChainMap({}, self.ram_bytes)
+            lane.ram_bytes = ChainMap({}, self.ram_bytes)
             lane.loads, lane.mmio, lane.probe_reads, lane.trace = [], [], [], []
             lane.mmio_history = self.mmio
             lane.sat_due = []
@@ -195,7 +235,7 @@ class CPU:
         else:
             raise ValueError("parallel packet crosses fetch boundary")
 
-        regs, mem, byte_writes, loads, mmio, probes, trace = {}, {}, {}, [], [], [], []
+        regs, byte_writes, loads, mmio, probes, trace = {}, {}, [], [], [], []
         branch = None
         control = {}
         saturation = []
@@ -214,7 +254,6 @@ class CPU:
             after, before = lane.__dict__, self.__dict__
             merge(control, {r: after[r] for r in ("amr", "icr", "csr", "ier", "isr", "irp", "nrp")
                             if after[r] != before[r]})
-            merge(mem, {a: v for a, v in lane.ram.maps[0].items() if a not in self.ram or self.ram[a] != v})
             merge(byte_writes, {a: v for a, v in lane.ram_bytes.maps[0].items()
                                if a not in self.ram_bytes or self.ram_bytes[a] != v})
             loads += lane.loads
@@ -231,7 +270,6 @@ class CPU:
             self.reg[bank][reg] = value
         for name, value in control.items():
             setattr(self, name, value)
-        self.ram.update(mem)
         self.ram_bytes.update(byte_writes)
         self.loads.extend(loads)
         self.sat_due.extend(saturation)
@@ -627,7 +665,6 @@ class CPU:
                 raw = self.reg[side][dst]
                 value = None if raw is None else raw & ((1 << (size * 8)) - 1)
                 if 0x80000000 <= addr <= 0x80020000 - size:
-                    self.ram[addr] = value
                     for i in range(size):
                         self.ram_bytes[addr + i] = None if value is None else (value >> (8 * i)) & 255
                 elif value is not None and self.trace_mmio and (
@@ -659,7 +696,10 @@ class CPU:
                     # 16 and 15 of both channels by read-modify-write.
                     (addr == 0x02090140 and pc in (0x1B2E0, 0x1B310, 0x1B348, 0x1B378)) or
                     (addr == 0x02090340 and pc in (0x1B2F8, 0x1B328, 0x1B360, 0x1B390)) or
-                    (addr, pc) in ((0x02030010, 0x1aa60), (0x0201048C, 0x196D0), (0x0201088C, 0x1C83C), (0x02090014, 0x3BA0), (0x02090184, 0x3BF0),
+                    (addr, pc) in ((0x02030010, 0x1aa60),
+                                   # Gain fields of either channel, one path per channel choice.
+                                   (0x0201048C, 0x196D0), (0x0201088C, 0x196A4), (0x0201048C, 0x19654), (0x0201088C, 0x19678),
+                                   (0x0201048C, 0x1C80C), (0x0201088C, 0x1C83C), (0x02090014, 0x3BA0), (0x02090184, 0x3BF0),
                                    (0x02090010, 0x3B0C), (0x02090084, 0x3B58)) or
                     (pc == 0x220 and 0x02030100 <= (addr & ~0x1000) < 0x02030180)
                 ):
@@ -790,7 +830,7 @@ def main():
     if mailbox:
         indices = tuple(cpu.guest_byte(mailbox.control + offset) for offset in (0, 4, 8, 12))
         print(f"MAILBOX control={mailbox.control:08x} queued={queued} indices={indices} IER={cpu.ier:08x}")
-    print(f"STOP pc={cpu.pc:08x} cycles={cpu.cycles} words={len(cpu.trace)} ram_locations={len(cpu.ram)} mmio_writes={len(cpu.mmio)} probe_reads={len(cpu.probe_reads)}: {stop}")
+    print(f"STOP pc={cpu.pc:08x} cycles={cpu.cycles} words={len(cpu.trace)} ram_bytes={len(cpu.ram_bytes)} mmio_writes={len(cpu.mmio)} probe_reads={len(cpu.probe_reads)}: {stop}")
 
 
 if __name__ == "__main__":

@@ -21,12 +21,16 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .mailbox import Host, inspect
+from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
                       next_frame, quiet_frames, request, timeout_reset, word)
 from .tidsl import parse
 
 BANK_SAMPLES = 544
 STATE = 0x80007FFC
+IDLE_LOOP = 0xF9B8
+FRAME_RATE = 4000 * 69 / 68  # Interrupts a second, sync symbols included.
+DSP_MHZ = 200  # Assumed. The longest frame handler needs at least 160.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
@@ -285,7 +289,7 @@ def rebuild(selection, observed):
 
 def save_checkpoint(path, key, frame, state, held):
     """Write an atomic snapshot at a returned frame. state[0:2] are CPU and peer."""
-    cpu, peer = copy(state[0]), copy(state[1])
+    cpu, peer = copy(plain(state[0])), copy(state[1])
     cpu.trace, cpu.probe_reads, cpu.fetched = [], [], {}
     observed = None
     if peer.training is not None:
@@ -425,7 +429,9 @@ class Showtime:
             for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
                                (0xe468, 0xe470), (0xe8fe, 0xe900), (0xebcc, 0xebcd),
-                               (0xf0e8, 0xf0ea), (0xf584, 0xf58c)):
+                               (0xf0e8, 0xf0ea), (0xf584, 0xf58c),
+                               # Padding of the EOC receiver's flags: 0x1db5c masks it off.
+                               (0x11862, 0x11864)):
                 for offset in range(start, end):
                     cpu.sparse_ram.setdefault(0x80000000 + offset, 0)
         # State 115 consumes one more segue. The first RX DMA follows a
@@ -534,8 +540,12 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
-           on_pcm=None):
-    """Apply samples before each INT4; never write DSP state or consume its mailbox."""
+           on_pcm=None, frame_cycles=0):
+    """Apply samples before each INT4; never write DSP state or consume its mailbox.
+
+    With `frame_cycles`, the foreground program runs between frames for the
+    cycles that the interrupt handler left over. Without, it stays parked.
+    """
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
     if fft_input and (samples != BANK_SAMPLES or rate != 2 * FS):
@@ -545,7 +555,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     if checkpoint and not negotiate:
         raise ValueError("checkpoints need the negotiating peer")
     bench = held = None
-    cpu = deepcopy(initial_cpu)
+    cpu = accelerate(deepcopy(initial_cpu))
     transitions, replies = [], []
     last_state = cpu.guest_byte(STATE)
     last_replies = mailbox_replies(cpu)
@@ -566,13 +576,14 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     if checkpoint:
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
-            flag_delay_blocks)).encode()).hexdigest()
+            flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
              matching_reads, contribution_sum, rejected, accepted, completed,
              tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
              previous, flips, native_octets, effective_onset, host, messages) = state
+            cpu = accelerate(cpu)
             if progress:
                 progress("resume", start, last_state)
     for frame in range(start, frames):
@@ -605,27 +616,24 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             except ValueError as exc:
                 reason = str(exc)
                 break
-        mmio_start = len(cpu.mmio)
+        mmio_start, frame_start = len(cpu.mmio), cpu.cycles
         line_samples = values
         if use_fft:
             values = fft_bank(values)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
-        returned = cpu.irq_returns
+
+        def decoded():  # Return from the guest's phase decoder.
+            octet = cpu.reg[0][4]
+            if octet is not None and 0 <= octet <= 255:
+                native_octets.append((frame + 1, octet))
+                if progress:
+                    progress("DSP-octet", frame + 1, f"0x{octet:02x}")
         try:
-            for _ in range(budget):
-                if cpu.pc == 0x1F218:  # Return from the guest's phase decoder.
-                    octet = cpu.reg[0][4]
-                    if octet is not None and 0 <= octet <= 255:
-                        native_octets.append((frame + 1, octet))
-                        if progress:
-                            progress("DSP-octet", frame + 1, f"0x{octet:02x}")
-                cpu.step()
-                if cpu.irq_returns != returned:
-                    completed += 1
-                    if training is not None and word(cpu, DMA_ARMED) == 1:
-                        page = deliver_overlay(cpu)
-                        training.central.log(training.central.tx_time, f"502T overlay {page}")
-                    break
+            if cpu.run_to_return(budget, 0x1F218, decoded):
+                completed += 1
+                if training is not None and word(cpu, DMA_ARMED) == 1:
+                    page = deliver_overlay(cpu)
+                    training.central.log(training.central.tx_time, f"502T overlay {page}")
             else:
                 reason = "frame step budget"
         except ValueError as exc:
@@ -708,6 +716,12 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if negotiate and peer.training is None and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
                 reason = "guest left the G.hs FFT states"
             last_state = state
+        left = frame_cycles - (cpu.cycles - frame_start)
+        if frame_cycles and left > 0 and cpu.active_irq is None and reason == "frame count reached":
+            try:
+                cpu.run_foreground(left, IDLE_LOOP)
+            except ValueError as exc:
+                reason = f"foreground: {exc}"
         if host:
             for message in host.poll(cpu):
                 messages.append((frame + 1, message))
@@ -765,7 +779,7 @@ def boot(image):
     cpu, _, reason = continuous(cpu, transfer, pointers=MATCHING_POINTERS)
     if reason != "after native OVERLAY_END":
         raise ValueError(f"overlay not acknowledged: {reason}")
-    cpu, _, _, _ = quiet_frames(cpu, transfer, 100)
+    cpu, _, _, _ = quiet_frames(accelerate(cpu), transfer, 100)
     cpu, _ = timeout_reset(cpu)
     cpu, _ = afe_config_readback(cpu)
     cpu, count, fetched, stop = quiet_frames(cpu, transfer, 910, resume=True,
@@ -802,7 +816,12 @@ def main():
                    help="check numbered ATM cells for at least 3 superframes (0 stops at training)")
     p.add_argument("--checkpoint", type=Path,
                    help="save training progress here every 128 frames and resume from it if present")
+    p.add_argument("--dsp-mhz", type=float, default=DSP_MHZ,
+                   help="assumed DSP clock; with --negotiate, the time left in each frame runs the firmware's "
+                        "foreground program (default %(default)s, 0 keeps it parked)")
     args = p.parse_args()
+    if not 0 <= args.dsp_mhz <= 1000:
+        p.error("--dsp-mhz must be between 0 and 1000")
     if args.checkpoint and (not args.negotiate or len(args.cases) != 1):
         p.error("--checkpoint requires --negotiate and a single case")
     if args.showtime_superframes and (not args.negotiate or args.showtime_superframes < 3):
@@ -827,7 +846,8 @@ def main():
                             fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
                             negotiate=args.negotiate, progress=progress,
                             showtime_superframes=args.showtime_superframes,
-                            checkpoint=args.checkpoint)
+                            checkpoint=args.checkpoint,
+                            frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

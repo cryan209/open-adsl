@@ -5,8 +5,9 @@ The DSP's own transmit samples drive the bench's central-office peer, which
 [reaches G.dmt SHOWTIME](#ghs-cleardown-and-gdmt-peer-showtime) in
 simulation. From a cold reset it has [carried exact ATM data both ways for
 101 superframes](#cold-reset-to-sustained-showtime). The firmware then
-[reports link-up](#link-up-report-to-the-router) to its host driver. The
-router's network stack and copper operation are unverified.
+[reports link-up](#link-up-report-to-the-router) to its host driver. With
+the native kernels that takes about a minute, with the firmware's
+[foreground program](#foreground-program) running as well. The router's network stack and copper operation are unverified.
 
 ## Original router image
 
@@ -777,8 +778,8 @@ to produce the message.
 A complete cold start on `682c46d` produced these frames, stayed connected
 through three superframes and matched every recorded cold-2 sample through
 frame 39514. That commit predates the cell counters below. In a control run,
-resumed from the cold-2 checkpoint at 39296, that dropped cell alignment from Showtime symbol 90, the firmware
-posted `0x12` at the same frame and `0x13` at 39388.
+resumed from the cold-2 checkpoint at 39296, that dropped cell alignment
+from Showtime symbol 90, the firmware posted `0x12` at the same frame and `0x13` at 39388.
 
 `--showtime-superframes` now also requires this report for `sustained
 Showtime`. The result lists every message in `host_messages`, and `--live`
@@ -827,3 +828,73 @@ samples therefore differ from the cold-2 recording from frame 39412, since
 that run read every counter as zero. Hiding only the bad-HEC count restored
 an exact match through frame 39480; supplying only that count reproduced
 the difference.
+
+### Native interpreter core
+
+With the [native kernels](../../README.md) built, a cold start to link-up
+takes about a minute instead of 98. `native/src/c62x.rs` ports the
+instruction set of `reset.py`; `native.py` connects the two.
+
+Python stays the authority. The Rust core stops before any packet it
+cannot reproduce exactly: most hardware reads, reads of memory never
+written, refused operands, conflicts and faults. Python then runs that
+packet or raises its error. Without the library, or with
+`OPEN_ADSL_NATIVE=0`, everything runs in Python as before.
+
+The evidence that both give the same results:
+
+* `test_ar7_native.py` runs random packets through both and compares
+  registers, pending branches and loads, control registers, register
+  writes and memory. About 240,000 more were run by hand without a
+  difference.
+* A cold start matched every cold-2 sample through frame 39411. From 39412
+  it differs by the [HEC-I report](#atm-cell-counters).
+* On 983 frames spread over that run, the interpreter also ran the frame
+  and its complete state matched. So did 493 stretches of the
+  [foreground program](#foreground-program) in the same run.
+
+That comparison found one error that the random packets had missed: a
+packet at frame 18763 stores twice to one address. The interpreter's
+conflict check used a second copy of memory that the native CPU did not
+keep. The copy is gone and the case has a test.
+
+### Foreground program
+
+Until December 2026 the bench parked the firmware at its foreground loop,
+`0xf9b8`, and ran only interrupts. The foreground is not idle. During
+training the firmware sets a flag at `0x80011268`, and the loop then calls
+`0x93a8`. That call takes about 6.2 million cycles of software
+floating-point arithmetic, some 31 ms at 200 MHz. It fills a triangular
+array at `0x80004fe8` and a table at `0x80012408`. Its purpose has not
+been identified. In data mode the loop also calls three maintenance
+routines, including the EOC receiver at `0x1dbb0`.
+
+`--negotiate` now runs this program between frame interrupts, for the
+cycles that the handler left over. The next interrupt enters at a point
+where the C62x accepts one: interrupts enabled, no branch in its delay
+slots and, more strictly than the hardware needs, no load in flight.
+
+The DSP clock is an assumption, 200 MHz by default. Change it with
+`--dsp-mhz`; 0 parks the loop again. Memory stalls are not modelled. The
+longest frame handler takes 39288 cycles, so meeting every frame needs at
+least 160 MHz. Cold starts with 100, 150, 200 and 250 MHz budgets all
+reached the same rates, link-up frame and cell totals without errors. At
+200 MHz a run also held 101 superframes, with 30587 cells down and 4522 up.
+
+What running it changes, measured over two cold starts at 0 and 200 MHz:
+
+* The firmware sets the flag at frame 28019, during C-MEDLEY. Parked, the
+  request stayed pending for the rest of the connection. Now it clears at
+  frame 28156, 137 frames later.
+* At the next frame the firmware writes `0x8080e` to `0x0201088c`, a gain
+  field of its second channel that otherwise kept `0x80e`. That is a
+  read-modify-write at `0x196a4` of its own last value, which the bench now
+  allows as it already did for the first channel.
+* Every transmitted sample is identical in both runs. The bench does not
+  model the analog front end, so the gain has no effect on the signal.
+
+The EOC receiver loads a word whose upper two bytes, `0x80011862`, were
+never written. `0x1db5c` masks them off, so they are seeded with zero.
+
+`test_ar7_cold.py` runs both variants from reset to link-up when
+`AR7_DLINK_DSP` names the image.

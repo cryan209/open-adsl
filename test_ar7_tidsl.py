@@ -803,8 +803,9 @@ class ResetTests(unittest.TestCase):
         for _ in range(38):
             cpu.step()
         self.assertEqual((cpu.pc, cpu.cycles), (0xDF70, 53))
-        self.assertEqual(cpu.ram, {0x80003218: 0x1B044, 0x80003210: None,
-                                   0x80003214: None, 0x80003200: 0xF9B4})
+        words = {0x80003218: 0x1B044, 0x80003210: None, 0x80003214: None, 0x80003200: 0xF9B4}
+        self.assertEqual(cpu.ram_bytes, {a + i: None if v is None else v >> 8 * i & 255
+                                         for a, v in words.items() for i in range(4)})
         self.assertEqual(cpu.reg[0][1], 0)
         with self.assertRaisesRegex(ValueError, "unmodeled write 02000600=00000000"):
             cpu.step()

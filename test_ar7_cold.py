@@ -1,0 +1,41 @@
+"""The DSL-502T firmware from power-on reset to link-up, with nothing resumed.
+
+Needs the native kernels (about a minute; hours in Python) and the image.
+"""
+import os
+import unittest
+from pathlib import Path
+
+from tools.ar7 import native
+from tools.ar7.line import DSP_MHZ, FRAME_RATE, boot, replay, waveform
+from tools.ar7.tidsl import parse
+
+
+@unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
+@unittest.skipUnless(native.available(), "native kernels not built")
+class ColdStart(unittest.TestCase):
+    def cold(self, frame_cycles):
+        cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
+        result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",
+                        fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
+                        showtime_superframes=3, frame_cycles=frame_cycles)
+        self.assertEqual(result.reason, "sustained Showtime")
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (7616, 1120))
+        self.assertTrue(result.connected)
+        self.assertEqual([(f, m[0]) for f, m in result.host_messages][-2:], [(39299, 0x03), (39359, 0x12)])
+        self.assertEqual(result.cell_counts, {"up_good": 127, "up_idle": 8, "down_good": 647, "down_idle": 0,
+                                              "down_bad_hec": 1, "down_overflow": 0})
+        for key in ("hec_errors", "damaged_cells", "byte_errors"):
+            self.assertEqual(result.downstream_data[key], 0)
+        for key in ("crc_errors", "uncorrectable", "hec_errors", "damaged_cells", "sequence_gaps"):
+            self.assertEqual(result.upstream_data[key], 0)
+
+    def test_link_up_with_the_foreground_program(self):
+        self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE))
+
+    def test_link_up_with_the_foreground_parked(self):
+        self.cold(0)
+
+
+if __name__ == "__main__":
+    unittest.main()
