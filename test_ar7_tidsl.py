@@ -405,6 +405,62 @@ class ResetTests(unittest.TestCase):
         descrambler.state = peer.central.profile.ar7_up_descrambler_state
         self.assertEqual(descrambler(bytes.fromhex("000042")), bytes(3))
 
+    def test_host_empties_the_reply_ring_and_tracks_atm_sync(self):
+        from types import SimpleNamespace
+        from tools.ar7.mailbox import Host
+        box = Mailbox(0x80010000, 0x80011000, 0x80012000, 0x80012020, 0x80012040)
+        ram = {box.control + 8: 6, box.control + 12: 6}
+        cpu = SimpleNamespace(ram_bytes=ram, guest_byte=ram.get)
+        host = Host(box)
+
+        def post(*message):
+            slot = ram[box.control + 12]
+            ram.update({box.response_ring + 4 * slot + i: b for i, b in enumerate(message)})
+            ram[box.control + 12] = (slot + 1) & 7
+
+        self.assertEqual(host.poll(cpu), [])
+        post(0x13, 0, 0, 0)
+        post(3, 0, 0, 0)
+        post(0x12, 0, 0, 0)  # wraps to slot 0
+        self.assertEqual([m[0] for m in host.poll(cpu)], [0x13, 3, 0x12])
+        self.assertEqual((ram[box.control + 8], host.connected), (1, True))
+        self.assertEqual(host.poll(cpu), [])
+        for code, connected in ((0x0D, True), (0x13, False), (0x12, True), (3, False), (0x12, True), (0, False)):
+            post(code, 0, 0, 0)
+            host.poll(cpu)
+            self.assertEqual(host.connected, connected, code)
+        ram[box.control + 12] = None
+        with self.assertRaisesRegex(ValueError, "indices"):
+            host.poll(cpu)
+
+    def test_showtime_tc_state_follows_delivered_cells(self):
+        from types import SimpleNamespace
+        import atm
+        from gdmt_init import Profile, traffic
+        from tools.ar7.line import Showtime, TC_STATE
+        central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3)
+        bench = Showtime(central, 4)
+        bench.previous = (0,)
+        source, cells = atm.CellSource(lead_in=8), traffic(35, None)
+        ram = {}
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes=ram, guest_byte=ram.get)
+        rx = [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)]
+        states = []
+
+        def symbol(data):
+            bench.input(cpu, (0,))
+            states.append(cpu.irq_status[TC_STATE])
+            ram.update((0x8000e951 + i, b) for i, b in enumerate(data))
+            bench.symbols, bench.rx_frames, bench.tx_frames = 2, 0, 0  # cadence is tested elsewhere
+            bench.service(cpu, rx, 115)
+        for _ in range(12):
+            symbol(bench.take(source, cells, 238))
+        self.assertEqual((states[0], states[-1]), (0, 2))
+        self.assertEqual(states, sorted(states))
+        for _ in range(12):
+            symbol(b"\x01" * 238)
+        self.assertNotEqual(states[-1], 2)
+
     def test_checkpoint_rebuilds_the_training_peer(self):
         from pathlib import Path
         from tempfile import TemporaryDirectory

@@ -4,8 +4,9 @@ This emulates the **C62x DSL PHY** offline, not the MIPS router around it.
 The DSP's own transmit samples drive the bench's central-office peer, which
 [reaches G.dmt SHOWTIME](#ghs-cleardown-and-gdmt-peer-showtime) in
 simulation. From a cold reset it has [carried exact ATM data both ways for
-101 superframes](#cold-reset-to-sustained-showtime). A modem-side link-up
-report, the router host stack and copper operation are unverified.
+101 superframes](#cold-reset-to-sustained-showtime). The firmware then
+[reports link-up](#link-up-report-to-the-router) to its host driver. The
+router's network stack and copper operation are unverified.
 
 ## Original router image
 
@@ -739,3 +740,47 @@ The runs used this bench plus a local wrapper that has since become
 This is about 1.7 seconds of simulated line time, on an ideal channel,
 with the zero status replies and scratch values listed above. It does
 not show real-time operation, the router's host stack or a copper line.
+
+### Link-up report to the router
+
+The matched D-Link `tiatm.o` marks the line connected only on mailbox
+message `0x12`, `DSP_ATM_TC_SYNC`. Messages `0x00` (idle), `0x03` (active)
+and `0x13` (`DSP_ATM_NO_TC_SYNC`) mark it down. Names come from the
+[later driver source][openwrt]; the compare instructions at `0x78a0` to
+`0x7938` in the original object confirm the codes. A second path,
+`readDelineationState`, polls for state 2 in shared memory.
+
+Two bench gaps hid this message:
+
+* **The reply ring was full.** It has eight slots and the bench never
+  advanced the host's read index at control +8. Seven unread messages
+  from G.hs and earlier blocked everything after them. `Host` in
+  `mailbox.py` now empties the ring after each frame.
+* **The ATM hardware always answered "hunt".** The firmware routine at
+  `0x3e0c` reads the low two bits of `0x02090144` every data frame, copies
+  them to the driver's `delineationState` at `0x800104d8`, and posts
+  `0x12` when the value becomes 2 or `0x13` when it stops being 2. The
+  bench had fixed that register at zero.
+
+The register now follows a cell delineator fed only the bytes the DSP
+hands to its RX DMA, including the interleaver's initial fill. It is a
+software stand-in for the ATM hardware. No mailbox or DSP state is written
+to produce the message.
+
+| Frame | Firmware output |
+| ---: | --- |
+| 39298 | State 115. |
+| 39299 | Posts `0x03`. The driver decodes bit 30 of state word 2 as `ATU_RSHOWTIME`. |
+| 39308 | State 116. |
+| 39359 | Posts `0x12`; the driver would mark the line connected. |
+
+These frames resume the recorded cold-2 checkpoint at 39296. In a control
+run that dropped cell alignment from Showtime symbol 90, the firmware
+posted `0x12` at the same frame and `0x13` at 39388.
+
+`--showtime-superframes` now also requires this report for `sustained
+Showtime`. The result lists every message in `host_messages`, and `--live`
+prints them. The driver also sets a TC-sync feature flag at `0x80010328`,
+but this routine does not test it and the report appears without it.
+Cell counters at `0x02090048` and `0x02090148` still read zero, so the
+driver's cell statistics would stay at zero.

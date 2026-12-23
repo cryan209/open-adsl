@@ -19,12 +19,14 @@ from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
 
 from .activation import run
+from .mailbox import Host, inspect
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
                       next_frame, quiet_frames, request, timeout_reset, word)
 from .tidsl import parse
 
 BANK_SAMPLES = 544
 STATE = 0x80007FFC
+TC_STATE = 0x02090144  # Downstream cell delineation: 0 hunt, 1 presync, 2 sync.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
@@ -390,6 +392,10 @@ class Showtime:
         self.receiver.on_cell = self.check_cell
         self.errors = self.damaged = 0
         self.sequence = None
+        # Stand-in for the ATM hardware behind the RX DMA. It hears every
+        # byte the DSP delivers, including the interleaver's fill.
+        self.hardware = atm.Delineator()
+        self.hardware.on_cell = lambda cell: None
 
     def check_cell(self, cell):
         import atm
@@ -414,7 +420,7 @@ class Showtime:
             if self.previous is None or self.central.stm or self.central.mode != 3:
                 raise ValueError("need the mode 3 ATM handoff from C-SEGUE3")
             # Status inputs and uninitialized scratch observed on this image.
-            for addr in (0x02000308, 0x02090144, 0x02010008, 0x02090148, 0x02090048):
+            for addr in (0x02000308, 0x02010008, 0x02090148, 0x02090048):
                 cpu.irq_status.setdefault(addr, 0)
             for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
@@ -425,6 +431,8 @@ class Showtime:
         # State 115 consumes one more segue. The first RX DMA follows a
         # symbol later, then the firmware skips every 69th FFT for sync.
         self.symbols += 1
+        # The firmware copies these two bits to the driver's delineationState.
+        cpu.irq_status[TC_STATE] = ("HUNT", "PRESYNC", "SYNC").index(self.hardware.state)
         values, self.previous = self.previous, values
         return values
 
@@ -448,6 +456,7 @@ class Showtime:
                     block = [cpu.guest_byte(ptr + i) for i in range(238)]
                     if None in block:
                         raise ValueError("unknown 502T RX DMA byte")
+                    self.hardware.push(bytes(block))
                     self.receive(bytes(block))
                 else:
                     raise ValueError("unexpected 502T ATM DMA descriptor")
@@ -516,6 +525,8 @@ class Result:
     upstream_kbps: int = 0
     downstream_data: dict | None = None
     upstream_data: dict | None = None
+    host_messages: tuple = ()
+    connected: bool = False
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
@@ -548,6 +559,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("transaction peer requires duplex FFT input")
     peer = (CapabilityPeer(flag_delay_blocks) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
+    host, messages = (Host(inspect(cpu.image)) if negotiate else None), []
     seen = {}
     start = 0
     if checkpoint:
@@ -559,7 +571,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
              matching_reads, contribution_sum, rejected, accepted, completed,
              tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
-             previous, flips, native_octets, effective_onset) = state
+             previous, flips, native_octets, effective_onset, host, messages) = state
             if progress:
                 progress("resume", start, last_state)
     for frame in range(start, frames):
@@ -647,6 +659,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                     if bench and training.central.final == "C-SHOWTIME":
                         if training.central.done:
                             reason = bench.outcome()
+                            if reason == "sustained Showtime" and not host.connected:
+                                reason = "502T did not report ATM sync"
                     else:
                         reason = training.central.reason or training.central.final
             elif negotiate:
@@ -689,10 +703,16 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if negotiate and peer.training is None and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
                 reason = "guest left the G.hs FFT states"
             last_state = state
-        wire = mailbox_replies(cpu)
-        if wire != last_replies:
-            replies.append((frame + 1, wire))
-            last_replies = wire
+        if host:
+            for message in host.poll(cpu):
+                messages.append((frame + 1, message))
+                if progress:
+                    progress("mailbox", frame + 1, message.hex(), "connected" if host.connected else "down")
+        else:
+            wire = mailbox_replies(cpu)
+            if wire != last_replies:
+                replies.append((frame + 1, wire))
+                last_replies = wire
         if progress:
             logs = {"signal-rx": upstream.events}
             if peer is not None:
@@ -716,7 +736,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 cpu, peer, upstream, transitions, replies, last_state, last_replies,
                 matching_reads, contribution_sum, rejected, accepted, completed,
                 tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
-                previous, flips, native_octets, effective_onset), bench and bench.previous)
+                previous, flips, native_octets, effective_onset, host, messages),
+                bench and bench.previous)
     central = peer.training.central if negotiate and peer.training else None
     rates = central.rates if central and central.final == "C-SHOWTIME" else {}
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
@@ -727,7 +748,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   tuple(peer.negotiation.trace) if negotiate else (),
                   tuple(central.trace) if central else (),
                   rates.get("down_kbps", 0), rates.get("up_kbps", 0),
-                  bench.report() if bench else None, getattr(central, "data", None) if bench else None)
+                  bench.report() if bench else None, getattr(central, "data", None) if bench else None,
+                  tuple(messages), bool(host and host.connected))
 
 
 def boot(image):
