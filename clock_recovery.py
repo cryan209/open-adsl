@@ -232,5 +232,9 @@ def interpolate(samples, at):
     if phase == _PHASES:
         index += 1
         phase = 0
-    return sum(x * w for x, w in zip(samples[index - 3:index + 5],
-                                      _interpolation_weights(phase)))
+    # Add in the Rust wave() tap order, as Waveform.sample does, rather than
+    # with sum(), which compensates rounding from Python 3.12.
+    value = 0.0
+    for x, w in zip(samples[index - 3:index + 5], _interpolation_weights(phase)):
+        value += x * w
+    return value
