@@ -774,8 +774,10 @@ to produce the message.
 | 39308 | State 116. |
 | 39359 | Posts `0x12`; the driver would mark the line connected. |
 
-These frames resume the recorded cold-2 checkpoint at 39296. In a control
-run that dropped cell alignment from Showtime symbol 90, the firmware
+A complete cold start on `682c46d` produced these frames, stayed connected
+through three superframes and matched every recorded cold-2 sample through
+frame 39514. That commit predates the cell counters below. In a control run,
+resumed from the cold-2 checkpoint at 39296, that dropped cell alignment from Showtime symbol 90, the firmware
 posted `0x12` at the same frame and `0x13` at 39388.
 
 `--showtime-superframes` now also requires this report for `sustained
