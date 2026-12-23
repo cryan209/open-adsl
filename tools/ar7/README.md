@@ -3,8 +3,9 @@
 This emulates the **C62x DSL PHY** offline, not the MIPS router around it.
 The DSP's own transmit samples drive the bench's central-office peer, which
 [reaches G.dmt SHOWTIME](#ghs-cleardown-and-gdmt-peer-showtime) in
-checkpointed replays. Sustained data transfer, a modem-side link-up and
-copper operation are unverified.
+simulation. From a cold reset it has [carried exact ATM data both ways for
+101 superframes](#cold-reset-to-sustained-showtime). A modem-side link-up
+report, the router host stack and copper operation are unverified.
 
 ## Original router image
 
@@ -420,6 +421,10 @@ python3 -m tools.ar7.line ar0700xx.bin --rate 2208000 --level 12000 \
     --flag-delay-blocks 8 --fft-input --negotiate
 ```
 
+Add `--checkpoint run.ckpt` to save progress every 128 frames up to
+Showtime. The same command resumes from the file. It is a Python pickle,
+so open only files you made. A mismatched image or line setup is refused.
+
 The following observations are from checkpoint continuations, with the
 frame origin of the state-8 experiment above. A cold run counts from
 state 4 instead. The continuation reconstructed the peer from the measured
@@ -681,7 +686,7 @@ All 148750 downstream bytes checked after fill matched. Upstream had
 no sequence gaps, corrected or uncorrectable codewords, or CRC errors.
 Nine CRCs were available because the next superframe carries the CRC
 for the previous one. This is a bounded bench run from a training
-checkpoint. Longer link stability remains untested.
+checkpoint.
 
 ### Extended 502T verification
 
@@ -713,3 +718,24 @@ no sequence gaps. A separate decode of the combined upstream capture
 confirmed every VCI 36 header and numbered payload. Both receivers
 finished in ATM SYNC. This measures simulated line time across a
 checkpoint continuation, with the same hardware assumptions as above.
+
+### Cold reset to sustained Showtime
+
+Two runs on 18–19 December 2026 started from reset with no snapshot
+loaded. Both negotiated G.hs, trained at 7616/1120 kbps and held native
+state 116 until the bench stopped them after 101 Showtime superframes, at
+frame 46276. Their recorded waveforms are byte-identical in both directions.
+
+| Direction | Numbered cells | Payload bytes | Errors |
+| --- | ---: | ---: | ---: |
+| Downstream | 30587 | 1468176 | 0 |
+| Upstream | 4522 | 217056 | 0 |
+
+All 100 upstream framing CRCs that could be checked passed, with no
+corrected codewords. Downstream was checked by comparing DMA bytes.
+The runs used this bench plus a local wrapper that has since become
+`--showtime-superframes` and `--checkpoint`.
+
+This is about 1.7 seconds of simulated line time, on an ideal channel,
+with the zero status replies and scratch values listed above. It does
+not show real-time operation, the router's host stack or a copper line.

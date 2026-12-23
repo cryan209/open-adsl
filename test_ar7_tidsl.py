@@ -405,6 +405,34 @@ class ResetTests(unittest.TestCase):
         descrambler.state = peer.central.profile.ar7_up_descrambler_state
         self.assertEqual(descrambler(bytes.fromhex("000042")), bytes(3))
 
+    def test_checkpoint_rebuilds_the_training_peer(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from types import SimpleNamespace
+        from ghs_negotiation import AnnexA
+        from tools.ar7.line import CapabilityPeer, TrainingPeer, load_checkpoint, save_checkpoint
+        peer = CapabilityPeer(8)
+        peer.negotiation.selection = AnnexA.R_ACK1 | AnnexA.ATM
+        peer.training = live = TrainingPeer(peer.negotiation.selection)
+        for i in range(12):
+            live.emit()
+            live.observe((i,) * 128)
+        cpu = SimpleNamespace(trace=[1], probe_reads=[2], fetched={0: 3}, pc=0xF9B8)
+        with TemporaryDirectory() as folder:
+            path = Path(folder) / "run.ckpt"
+            save_checkpoint(path, "key", 12, (cpu, peer, "rest"), (5,))
+            self.assertIs(peer.training, live)
+            self.assertEqual((cpu.trace, cpu.fetched), ([1], {0: 3}))
+            with self.assertRaisesRegex(ValueError, "another image"):
+                load_checkpoint(path, "other")
+            frame, (saved, restored, rest), held = load_checkpoint(path, "key")
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["run.ckpt"])
+        self.assertEqual((frame, rest, held, saved.pc, saved.trace), (12, "rest", (5,), 0xF9B8, []))
+        self.assertEqual(restored.training.observed, live.observed)
+        self.assertEqual(restored.training.written, live.written)
+        for _ in range(3):
+            self.assertEqual(restored.training.emit(), live.emit())
+
     def test_showtime_verification_requires_sync_and_clean_crcs(self):
         from types import SimpleNamespace
         from gdmt_init import Profile

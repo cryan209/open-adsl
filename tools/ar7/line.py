@@ -3,12 +3,15 @@
 Neither this controlled stimulus nor its internal energy readings prove
 carrier recognition. The AFE clock/routing is a bench hypothesis.
 """
+import os
+import pickle
 from argparse import ArgumentParser
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass
+from hashlib import sha256
 from math import cos, sin, tau
 from pathlib import Path
-from struct import pack
+from struct import pack, unpack_from
 
 from dmt import python_fft
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
@@ -217,6 +220,7 @@ class TrainingPeer:
         self.rx = self.central.receive()
         self.request = next(self.rx)
         self.written = 0
+        self.observed = bytearray()  # Packed native TX, enough to rebuild this peer.
 
     def emit(self, *, wide_showtime_pcm=False):
         """Return the full FFT period; optionally widen the software intermediate.
@@ -242,6 +246,7 @@ class TrainingPeer:
     def observe(self, samples):
         if len(samples) not in (128, 136):
             raise ValueError("missing native training TX block")
+        self.observed += pack(f"<H{len(samples)}h", len(samples), *samples)
         # Same periodic interpolation and gain as the G.hs tap, now at 2.208 MHz.
         # Preserve the prefix on the receive clock, wrapping to the first
         # payload sample for interpolation at the end of the period.
@@ -262,6 +267,43 @@ class TrainingPeer:
                 self.request = self.rx.send(data)
             except StopIteration:
                 self.request = None
+
+
+def rebuild(selection, observed):
+    """Recreate a peer, whose generators cannot be pickled, from recorded TX."""
+    peer = TrainingPeer(selection)
+    at = 0
+    while at < len(observed):
+        size, = unpack_from("<H", observed, at)
+        peer.emit()
+        peer.observe(unpack_from(f"<{size}h", observed, at + 2))
+        at += 2 + 2 * size
+    return peer
+
+
+def save_checkpoint(path, key, frame, state, held):
+    """Write an atomic snapshot at a returned frame. state[0:2] are CPU and peer."""
+    cpu, peer = copy(state[0]), copy(state[1])
+    cpu.trace, cpu.probe_reads, cpu.fetched = [], [], {}
+    observed = None
+    if peer.training is not None:
+        observed, peer.training = bytes(peer.training.observed), None
+    partial = path.with_name(path.name + ".tmp")
+    with partial.open("wb") as f:
+        pickle.dump((key, frame, (cpu, peer, *state[2:]), observed, held), f, pickle.HIGHEST_PROTOCOL)
+        f.flush()
+        os.fsync(f.fileno())
+    partial.replace(path)
+
+
+def load_checkpoint(path, key):
+    """Read a snapshot from save_checkpoint. Pickle: open only your own files."""
+    saved, frame, state, observed, held = pickle.loads(path.read_bytes())
+    if saved != key:
+        raise ValueError("checkpoint belongs to another image or replay setup")
+    if observed is not None:
+        state[1].training = rebuild(state[1].negotiation.selection, observed)
+    return frame, state, held
 
 
 class CapabilityPeer(PostSilencePeer):
@@ -479,7 +521,8 @@ class Result:
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
-           progress=None, showtime_superframes=0):
+           progress=None, showtime_superframes=0, checkpoint=None, interval=128,
+           on_pcm=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox."""
     if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
         raise ValueError("need a returned frame")
@@ -487,7 +530,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
     if showtime_superframes and (not negotiate or showtime_superframes < 3):
         raise ValueError("data verification needs negotiation and at least three superframes")
-    bench = None
+    if checkpoint and not negotiate:
+        raise ValueError("checkpoints need the negotiating peer")
+    bench = held = None
     cpu = deepcopy(initial_cpu)
     transitions, replies = [], []
     last_state = cpu.guest_byte(STATE)
@@ -504,7 +549,20 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     peer = (CapabilityPeer(flag_delay_blocks) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
     seen = {}
-    for frame in range(frames):
+    start = 0
+    if checkpoint:
+        key = sha256(initial_cpu.image.data + repr((
+            wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
+            flag_delay_blocks)).encode()).hexdigest()
+        if checkpoint.exists():
+            start, state, held = load_checkpoint(checkpoint, key)
+            (cpu, peer, upstream, transitions, replies, last_state, last_replies,
+             matching_reads, contribution_sum, rejected, accepted, completed,
+             tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
+             previous, flips, native_octets, effective_onset) = state
+            if progress:
+                progress("resume", start, last_state)
+    for frame in range(start, frames):
         if progress and frame % 64 == 0:
             progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
         del cpu.trace[:]
@@ -528,12 +586,14 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if training and showtime_superframes:
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
+                bench.previous = held
             try:
                 values = bench.input(cpu, values)
             except ValueError as exc:
                 reason = str(exc)
                 break
         mmio_start = len(cpu.mmio)
+        line_samples = values
         if use_fft:
             values = fft_bank(values)
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
@@ -570,6 +630,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 accepted += op == "CMPEQ A1=00000000"
         state = cpu.guest_byte(STATE)
         emitted = tx_copy_samples(cpu.trace)
+        if on_pcm:
+            on_pcm(frame + 1, emitted, line_samples)
         observed = upstream.observe(frame + 1, emitted) if training is None else None
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
@@ -647,6 +709,14 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if progress:
                 progress("stop", frame + 1, f"0x{cpu.pc:x}", reason)
             break
+        # Showtime's traffic generators are not saved; resume before that point.
+        if checkpoint and (frame + 1) % interval == 0 and not (
+                peer.training and peer.training.central.final):
+            save_checkpoint(checkpoint, key, frame + 1, (
+                cpu, peer, upstream, transitions, replies, last_state, last_replies,
+                matching_reads, contribution_sum, rejected, accepted, completed,
+                tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
+                previous, flips, native_octets, effective_onset), bench and bench.previous)
     central = peer.training.central if negotiate and peer.training else None
     rates = central.rates if central and central.final == "C-SHOWTIME" else {}
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
@@ -702,7 +772,11 @@ def main():
                    help="negotiate G.hs and start G.dmt training after cleardown")
     p.add_argument("--showtime-superframes", type=int, default=0,
                    help="check numbered ATM cells for at least 3 superframes (0 stops at training)")
+    p.add_argument("--checkpoint", type=Path,
+                   help="save training progress here every 128 frames and resume from it if present")
     args = p.parse_args()
+    if args.checkpoint and (not args.negotiate or len(args.cases) != 1):
+        p.error("--checkpoint requires --negotiate and a single case")
     if args.showtime_superframes and (not args.negotiate or args.showtime_superframes < 3):
         p.error("--showtime-superframes requires --negotiate and a count of at least 3")
     if not 1 <= args.frames <= 100000 or not 0 <= args.onset < args.frames or not 0 <= args.phase_after < args.frames:
@@ -724,7 +798,8 @@ def main():
                             respond_to_tx=args.respond_to_tx, handshake=args.handshake,
                             fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
                             negotiate=args.negotiate, progress=progress,
-                            showtime_superframes=args.showtime_superframes)
+                            showtime_superframes=args.showtime_superframes,
+                            checkpoint=args.checkpoint)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

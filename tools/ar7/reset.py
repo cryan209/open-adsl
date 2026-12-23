@@ -5,7 +5,6 @@ before its effects. Branch delay is measured in execute cycles, not words.
 """
 from argparse import ArgumentParser
 from collections import ChainMap
-from copy import copy
 from pathlib import Path
 from struct import unpack
 
@@ -67,6 +66,7 @@ class CPU:
         self.probe_308c = probe_308c
         self.probe_reads = []
         self.trace = []
+        self.fetched = {}  # Resident program words; the image is immutable.
 
     def last_mmio_write(self, addr):
         # A packet lane buffers its own writes separately until commit.
@@ -119,6 +119,16 @@ class CPU:
         span = self.mapped_overlay(addr, size)
         return self.image.read_resident(addr, size) if span is None else span
 
+    def fetch(self, addr):
+        """Read an instruction word, remembering only the resident ones."""
+        window = self.overlay_window
+        if window is not None and window[0] - 4 < addr < window[0] + window[1]:
+            return unpack("<I", self.program(addr, 4))[0]
+        w = self.fetched.get(addr)
+        if w is None:
+            w = self.fetched[addr] = unpack("<I", self.image.read_resident(addr, 4))[0]
+        return w
+
     def guest_byte(self, addr: int):
         span = self.mapped_overlay(addr, 1)
         if span is not None:
@@ -154,8 +164,7 @@ class CPU:
             self.ram_bytes.update({addr + i: b for i, b in enumerate(data)})
 
     def step(self):
-        pc = self.pc
-        w, = unpack("<I", self.program(pc, 4))
+        w = self.fetch(self.pc)
         if w & 1:
             return self.packet()
         self.word(w)
@@ -166,8 +175,9 @@ class CPU:
         lanes = []
         packet_cycles = 1
         while point & ~31 == self.pc & ~31:
-            encoded, = unpack("<I", self.program(point, 4))
-            lane = copy(self)
+            encoded = self.fetch(point)
+            lane = object.__new__(type(self))  # copy(self), without its overhead
+            lane.__dict__.update(self.__dict__)
             lane.pc, lane.branch = point, []
             lane.reg = [bank[:] for bank in self.reg]
             lane.ram, lane.ram_bytes = ChainMap({}, self.ram), ChainMap({}, self.ram_bytes)
@@ -191,16 +201,19 @@ class CPU:
         saturation = []
 
         def merge(result, changes):
+            if not changes:
+                return
             if result.keys() & changes.keys():
                 raise ValueError("parallel packet conflicts")
             result.update(changes)
 
         for pc, encoded, lane in lanes:
-            changes = {(b, r): v for b, bank in enumerate(lane.reg) for r, v in enumerate(bank)
-                       if self.reg[b][r] != v}
+            changes = {(b, r): v for b, bank in enumerate(lane.reg) if bank != self.reg[b]
+                       for r, v in enumerate(bank) if self.reg[b][r] != v}
             merge(regs, changes)
-            merge(control, {r: getattr(lane, r) for r in ("amr", "icr", "csr", "ier", "isr", "irp", "nrp")
-                            if getattr(lane, r) != getattr(self, r)})
+            after, before = lane.__dict__, self.__dict__
+            merge(control, {r: after[r] for r in ("amr", "icr", "csr", "ier", "isr", "irp", "nrp")
+                            if after[r] != before[r]})
             merge(mem, {a: v for a, v in lane.ram.maps[0].items() if a not in self.ram or self.ram[a] != v})
             merge(byte_writes, {a: v for a, v in lane.ram_bytes.maps[0].items()
                                if a not in self.ram_bytes or self.ram_bytes[a] != v})
