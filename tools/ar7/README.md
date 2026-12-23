@@ -921,8 +921,8 @@ bins during all of training. Both were wrong:
   reported 48.5 dB of downstream attenuation on a line that has none.
 
 Following the register, 32 of 32 G.hs exchanges passed, from a silent line
-down to 5 dB, and the firmware reports 0 dB. Its gain settings still have
-no effect on the bench's signal.
+down to 5 dB, and the firmware reports 0 dB. Its gain settings have no
+effect on the flat bench's signal; behind a [copper pair](#copper-pair) they do.
 
 ### Line noise
 
@@ -973,3 +973,69 @@ New ground for the firmware at these rates:
   seeded with zero.
 * A run at 15 dB, before the FFT switch was followed, reached a `CLR` with
   its bit range in a register. Both interpreters now have it and `SET`.
+
+### Copper pair
+
+`--loop` puts a cable from [`copper.py`](../../copper.py) between the two
+ends: a length (`--loop 3000`, or `3000/24` for 24 AWG) or a G.996.1 test loop
+(`--loop T#13`). `--noise-floor` sets white noise at both ends, -140 dBm/Hz by
+default. Symbols now arrive late, misshapen and overlapping, and the firmware
+has to sort that out with hardware the flat bench ignored:
+
+| Register | What the bench does with it |
+| --- | --- |
+| `0x02040004`, `0x02040005` | Receive gain. Stage 1 (low nibble) is 3 dB a step up to 13, stage 2 (high nibble) 3 dB a step up to 4, stage 3 (low nibble of the second) 1 dB a step up to 2. |
+| `0x02010424` | Receive frame length in bytes, applied two frames later. The firmware moves its symbol boundary by writing one odd length, at frame 17171 or soon after, and sets 544 samples when the prefix starts. |
+| `0x02030100` to `0x0203017c` | Time-domain equaliser: Q14 taps, two a word, low half first. Loaded in C-REVERB2, cleared in C-QUIET5, then loaded again. |
+
+Results at -140 dBm/Hz, each held for four superframes with no cell, CRC or
+byte error, and with link-up reported by the firmware:
+
+| Loop | Downstream, kbit/s | Upstream, kbit/s | Attenuation, firmware | Attenuation, cable |
+| --- | ---: | ---: | ---: | ---: |
+| 300 m, 26 AWG | 7616 | 1120 | 6.0 dB | 5.7 dB |
+| 1000 m | 7616 | 1120 | 18.0 | 17.7 |
+| 2000 m | 7616 | 1120 | 32.5 | 32.5 |
+| 3000 m | 7296 | 1120 | 46.0 | 46.0 |
+| 3500 m | 4928 | 1120 | 52.5 | 52.6 |
+| 4000 m | 3072 | 1056 | 59.0 | 59.1 |
+| 4500 m | 1856 | 960 | 63.5 (field limit) | |
+| 5000 m | 1152 | 800 | 63.5 | |
+| 5500 m | 672 | 672 | 63.5 | |
+| 6000 m | no link | | | |
+| T#7 | 2720 | 1056 | 60.5 | 60.5 |
+| T#9, three bridged taps | 3936 | 960 | 56.5 | 56.6 |
+| T#13, two bridged taps | 3520 | 1024 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7616 | 1120 | 46.0 | 45.9 |
+
+The cable column is the mean power loss over tones 33 to 255. The one level
+constant in the model was fitted on a lossless line, so the agreement is a
+check on both the cable and the gain steps.
+
+How the register meanings were found:
+
+* **Gain.** With the signal held low until the firmware's search reached a
+  given step, then restored, the attenuation it reported moved by its own
+  value for that step. All 25 steps were measured. The search raises the gain
+  until the peak passes 4600, then goes back one step.
+* **Frame length.** The boundary shift follows the cable: 64 samples at 300 m,
+  72 at 1000 m, 94 at 3000 m, of which 64 are the model's own lead. With one
+  frame of latency instead of two, the first prefixed window would end 29
+  samples into the next symbol, and training fails there.
+* **Equaliser.** On 3000 m the firmware's taps give 7296 kbit/s downstream.
+  Ignoring them gives 2592.
+
+Assumptions and limits:
+
+* The receive FFT is scaled by 1/32 here, not 1/128. The flat bench's scale
+  left the weakest tones one count high. Rounding a fixed 4-point tone then
+  looked noise-free in MEDLEY and drew bits the tone could not carry, which
+  gave errors from 1 to 3 km. The scale and the level constant are fixed
+  only as a product.
+* The central end is given an ideal equaliser for its upstream band and a gain
+  set from the cable. Without the equaliser its SNR stopped near 33 dB at 2 km.
+* Noise is white: no crosstalk, so these are better rates than a real binder
+  would give. Echo, the analog equaliser (always at its top setting during
+  training), the transmit gain and the transmit frame length are not modelled.
+* The firmware's own shift of its transmit frame, 28 samples more than the
+  receive one, is ignored.

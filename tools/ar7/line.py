@@ -21,6 +21,7 @@ from ghs_pcm import Receiver
 
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
+from .loop import FFT_SCALE, Cable, Pair, Upstream, noise_snr, parse_loop, up_gain
 from .mailbox import Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -90,16 +91,17 @@ def phase_block(values, frame, case, after, rate):
     return octet_phase(values, (frame - after) * len(values), rate, GALF)
 
 
-def fft_bank(values):
+def fft_bank(values, scale=128):
     """Candidate receive adapter: one 512-sample period to signed I/Q pairs.
 
     Scale the unnormalised FFT by 1/128, then pack DC through bin 255.
     This is bench reconstruction, not verified hardware gain or byte order.
+    Behind a copper pair the scale is 1/32: see loop.FFT_SCALE.
     """
     if len(values) != 512:
         raise ValueError("expected one full 512-sample FFT period")
     transformed = python_fft(values)
-    return tuple(max(-32768, min(32767, round(y / 128)))
+    return tuple(max(-32768, min(32767, round(y / scale)))
                  for z in transformed[:256] for y in (z.real, z.imag)) + (0,) * 32
 
 
@@ -135,6 +137,14 @@ class Noise:
         rng = Random(f"{self.seed}/{way}/{frame}")
         out = gauss_add(rng, values, 1.0, sigma)
         return tuple(round(v) for v in ([v + rng.gauss(0, sigma) for v in values] if out is None else out))
+
+    def line(self, values, frame):
+        """The same noise at the end of a copper pair, ahead of the converter."""
+        if self.down_db is None:
+            return values
+        rng, sigma = Random(f"{self.seed}/down/{frame}"), self.sigma_down()
+        out = gauss_add(rng, values, 1.0, sigma)
+        return [v + rng.gauss(0, sigma) for v in values] if out is None else out
 
     def down(self, values, frame, clip=True):
         out = self.add(values, self.sigma_down(), frame, "down")
@@ -254,10 +264,11 @@ class PostSilencePeer:
 class TrainingPeer:
     """Clock the G.dmt central endpoint from native 502T symbols."""
 
-    def __init__(self, selection, noise=Noise()):
+    def __init__(self, selection, noise=Noise(), network=None):
         from gdmt_init import Central, Link, Profile
         # The AU firmware starts its upstream scrambler from history 1.
-        self.up = Link(0, 1, noise.sigma_up(), 15 if noise.seed == 1 else f"{noise.seed}/up")
+        seed = 15 if noise.seed == 1 else f"{noise.seed}/up"
+        self.up = Link(0, 1, 0 if network else noise.sigma_up(), seed)
         self.down = Link(0, 1, 0, 72)
         self.central = Central(selection, Profile(ar7_up_descrambler_state=1), self.up, self.down, [])
         self.central.eoc_clear = bool(selection & AnnexA.EOC_CLEAR)
@@ -271,6 +282,11 @@ class TrainingPeer:
         self.request = next(self.rx)
         self.written = 0
         self.observed = bytearray()  # Packed native TX, enough to rebuild this peer.
+        self.cables = (Cable(network), Upstream(network, noise.sigma_up(), seed)) if network else None
+        if network:
+            self.up.agc = 1 / up_gain(network)
+        self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
+        self.showtime_at = None
 
     def emit(self, *, wide_showtime_pcm=False):
         """Return the full FFT period; optionally widen the software intermediate.
@@ -293,6 +309,28 @@ class TrainingPeer:
             return tuple(counts)
         return tuple(max(-32768, min(32767, x)) for x in counts)
 
+    def pull(self, length):
+        """Clock `length` samples off a copper pair, in receive counts."""
+        c = self.central
+        while len(self.stream) < length:
+            samples, label = next(self.tx)
+            if label:
+                c.log(c.tx_time, label)
+            if c.final == "C-SHOWTIME" and self.showtime_at is None:
+                self.showtime_at = c.tx_time
+            c.tx_time += self.down.write(samples)
+            sent = self.down.read(c.tx_time - self.down.taken)
+            self.stream += self.cables[0].push([x * 16000 for x in sent])
+        out, self.stream = self.stream[:length], self.stream[length:]
+        self.pulled += length
+        self.observed += pack("<H", length)
+        return out
+
+    @property
+    def showtime_heard(self):
+        """Whether the last window clocked in is C-SEGUE3's last, or later."""
+        return self.showtime_at is not None and self.pulled - 512 >= self.showtime_at - 544
+
     def observe(self, samples):
         if len(samples) not in (128, 136):
             raise ValueError("missing native training TX block")
@@ -301,9 +339,9 @@ class TrainingPeer:
         # Preserve the prefix on the receive clock, wrapping to the first
         # payload sample for interpolation at the end of the period.
         following = samples[1:] + samples[-128:-127]
-        self.written += self.up.write([
-            ((4 - j) * x + j * y) / 32768
-            for x, y in zip(samples, following) for j in range(4)])
+        fine = [((4 - j) * x + j * y) / 32768
+                for x, y in zip(samples, following) for j in range(4)]
+        self.written += self.up.write(self.cables[1].push(fine) if self.cables else fine)
         c = self.central
         while self.request is not None:
             kind, count, *steering = self.request
@@ -319,13 +357,17 @@ class TrainingPeer:
                 self.request = None
 
 
-def rebuild(selection, observed, noise=Noise()):
+def rebuild(selection, observed, noise=Noise(), network=None):
     """Recreate a peer, whose generators cannot be pickled, from recorded TX."""
-    peer = TrainingPeer(selection, noise)
+    peer = TrainingPeer(selection, noise, network)
     at = 0
     while at < len(observed):
+        if network:
+            peer.pull(*unpack_from("<H", observed, at))
+            at += 2
         size, = unpack_from("<H", observed, at)
-        peer.emit()
+        if not network:
+            peer.emit()
         peer.observe(unpack_from(f"<{size}h", observed, at + 2))
         at += 2 + 2 * size
     return peer
@@ -352,16 +394,19 @@ def load_checkpoint(path, key):
     if saved != key:
         raise ValueError("checkpoint belongs to another image or replay setup")
     if observed is not None:
-        state[1].training = rebuild(state[1].negotiation.selection, observed, state[1].noise)
+        pair = state[1].pair
+        state[1].training = rebuild(state[1].negotiation.selection, observed, state[1].noise,
+                                    pair and pair.network)
     return frame, state, held
 
 
 class CapabilityPeer(PostSilencePeer):
     """Respond to independently validated G.hs messages, on flag boundaries."""
 
-    def __init__(self, flag_delay_blocks, noise=Noise()):
+    def __init__(self, flag_delay_blocks, noise=Noise(), network=None):
         super().__init__("duplex", flag_delay_blocks)
         self.noise = noise
+        self.pair = Pair(network) if network else None
         self.negotiation = Negotiation("c", DEFAULT_CAPABILITIES)
         self.wire = bytearray()
         self.phase_signs = []
@@ -385,7 +430,8 @@ class CapabilityPeer(PostSilencePeer):
             self.clear_at = self.changed + 64 * ((next_frame - self.changed + 63) // 64 + 1)
         if self.clear_at is not None and next_frame >= self.clear_at:
             self.negotiation.trace.append((next_frame, "local", "cleardown complete"))
-            self.training = TrainingPeer(self.negotiation.selection, self.noise)
+            self.training = TrainingPeer(self.negotiation.selection, self.noise,
+                                         self.pair and self.pair.network)
 
     def receive_segment(self, next_frame, segment, heard):
         if self.signal is not Signal.C_FLAG or next_frame < self.changed:
@@ -444,6 +490,7 @@ class Showtime:
         # The ATM hardware hears every byte delivered, including the
         # interleaver's fill.
         self.tc = AtmTc(self.source)
+        self.pair = False       # Set behind a copper pair.
         self.down_bytes = self.up_bytes = self.depth = None  # From the agreed rates.
 
     def check_cell(self, cell):
@@ -461,8 +508,8 @@ class Showtime:
             source.submit(*next(cells))
         return source.take(size)
 
-    def input(self, cpu, values):
-        if self.central.final != "C-SHOWTIME":
+    def input(self, cpu, values, heard=None):
+        if not (self.central.final == "C-SHOWTIME" if heard is None else heard):
             self.previous = values
             return values
         if not self.symbols:
@@ -492,7 +539,9 @@ class Showtime:
         # symbol later, then the firmware skips every 69th FFT for sync.
         self.symbols += 1
         self.tc.present(cpu)
-        values, self.previous = self.previous, values
+        # On a copper pair that late symbol comes from the frame clock instead.
+        if heard is None:
+            values, self.previous = self.previous, values
         return values
 
     def service(self, cpu, writes, state):
@@ -543,7 +592,9 @@ class Showtime:
     def outcome(self):
         up = getattr(self.central, "data", None)
         down = self.report()
-        if self.central.showtime_exit or not up or self.symbols != 10 + 69 * self.count:
+        # A copper pair and its equalisers put the upstream end up to two symbols later.
+        late = self.symbols - (10 + 69 * self.count)
+        if self.central.showtime_exit or not up or not 0 <= late <= 2 * self.pair:
             return "incomplete Showtime"
         for stats in (up, down):
             if (not stats["cells"] or stats["cell_state"] != "SYNC" or
@@ -595,7 +646,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
-           on_pcm=None, frame_cycles=0, noise=Noise()):
+           on_pcm=None, frame_cycles=0, noise=Noise(), network=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     With `frame_cycles`, the foreground program runs between frames for the
@@ -607,6 +658,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
     if showtime_superframes and (not negotiate or showtime_superframes < 3):
         raise ValueError("data verification needs negotiation and at least three superframes")
+    if network and (not negotiate or not showtime_superframes):
+        raise ValueError("a copper pair needs negotiation and data verification")
     if checkpoint and not negotiate:
         raise ValueError("checkpoints need the negotiating peer")
     bench = held = None
@@ -623,7 +676,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     upstream = UpstreamMonitor()
     if negotiate and (handshake != "duplex" or not fft_input):
         raise ValueError("transaction peer requires duplex FFT input")
-    peer = (CapabilityPeer(flag_delay_blocks, noise) if negotiate else
+    peer = (CapabilityPeer(flag_delay_blocks, noise, network) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
     host, messages = (Host(inspect(cpu.image)) if negotiate else None), []
     seen = {}
@@ -632,7 +685,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network,) if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
@@ -642,6 +695,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             cpu = accelerate(cpu)
             if progress:
                 progress("resume", start, last_state)
+    pair = peer.pair if negotiate else None
     for frame in range(start, frames):
         if progress and frame % 64 == 0:
             progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
@@ -658,26 +712,35 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if peer is not None:
             try:
                 # Verification needs the crest headroom the training clamp removes.
-                values = (training.emit(wide_showtime_pcm=True) if training and showtime_superframes
+                values = (training.pull(pair.receiver.next_length()) if training and pair
+                          else training.emit(wide_showtime_pcm=True) if training and showtime_superframes
                           else peer.emit(values, frame, rate))
             except StopIteration:
                 reason = "central transmitter finished"
                 break
+        if pair:
+            if not training:
+                values = pair.down.push(values)
+            line_samples = values
+            values = pair.receiver.convert(noise.line(values, frame), bool(training))
         if training and showtime_superframes:
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
-                bench.previous = held
+                bench.previous, bench.pair = held, pair is not None
             try:
-                values = bench.input(cpu, values)
+                values = bench.input(cpu, values, training.showtime_heard if pair else None)
             except ValueError as exc:
                 reason = str(exc)
                 break
         # The adapter's wide data-mode samples stay unclipped; see TrainingPeer.emit.
-        values = noise.down(values, frame, clip=not (training and training.central.final))
+        if not pair:
+            values = line_samples = noise.down(values, frame, clip=not (training and training.central.final))
         mmio_start, frame_start = len(cpu.mmio), cpu.cycles
-        line_samples = values
         if use_fft:
-            values = fft_bank(values)
+            values = fft_bank(values, FFT_SCALE) if pair else fft_bank(values)
+        elif pair:
+            values = tuple(max(-32768, min(32767, round(v))) for v in values)
+            values += values[:samples - len(values)]
         elif len(values) < samples:             # Training symbols, one period long.
             values = values + values[:samples - len(values)]
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
@@ -710,10 +773,15 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 rejected += op == "CMPEQ A1=00000001"
                 accepted += op == "CMPEQ A1=00000000"
         state = cpu.guest_byte(STATE)
+        if pair:
+            pair.receiver.program(cpu.mmio[mmio_start:])
         emitted = tx_copy_samples(cpu.trace)
         if on_pcm:
             on_pcm(frame + 1, emitted, line_samples)
-        observed = upstream.observe(frame + 1, noise.handshake_up(emitted, frame)) if training is None else None
+        observed = None
+        if training is None:
+            heard = noise.handshake_up(pair.handshake_up(emitted) if pair else emitted, frame)
+            observed = upstream.observe(frame + 1, pair.level(heard) if pair else heard)
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
                 break
@@ -885,7 +953,25 @@ def main():
     p.add_argument("--up-snr", type=float, metavar="DB",
                    help="add white noise at the central end, this far below each R-MEDLEY tone")
     p.add_argument("--noise-seed", type=int, default=1)
+    p.add_argument("--loop", metavar="METRES[/AWG]|NAME",
+                   help="put a copper pair between the two ends: a length of 24 or 26 AWG cable (default 26), "
+                        "or a G.996.1 test loop such as T#7")
+    p.add_argument("--noise-floor", type=float, default=-140, metavar="DBM/HZ",
+                   help="with --loop, the noise at both ends (default %(default)s)")
     args = p.parse_args()
+    network, noise = None, Noise(args.down_snr, args.up_snr, args.noise_seed)
+    if args.loop:
+        if not args.showtime_superframes:
+            p.error("--loop needs --showtime-superframes")
+        if args.down_snr is not None or args.up_snr is not None:
+            p.error("with --loop, set the noise with --noise-floor")
+        if not -160 <= args.noise_floor <= -60:
+            p.error("--noise-floor must be between -160 and -60 dBm/Hz")
+        try:
+            network = parse_loop(args.loop)
+        except ValueError as exc:
+            p.error(f"--loop: {exc}")
+        noise = Noise(*noise_snr(args.noise_floor), args.noise_seed)
     for snr in (args.down_snr, args.up_snr):
         if snr is not None and not (args.negotiate and 0 <= snr <= 100):
             p.error("--down-snr and --up-snr need --negotiate and 0 to 100 dB")
@@ -917,7 +1003,7 @@ def main():
                             showtime_superframes=args.showtime_superframes,
                             checkpoint=args.checkpoint,
                             frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
-                            noise=Noise(args.down_snr, args.up_snr, args.noise_seed))
+                            noise=noise, network=network)
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

@@ -64,8 +64,8 @@ or each other. None is a physical-hardware test.
 - **D-Link DSL-502T (TI AR7)** ([DLINK-DSL-502T.md](docs/DLINK-DSL-502T.md)):
   the firmware runs from cold reset to link-up with error-free ATM cells
   ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to
-  white noise down to 15 dB SNR. Next are loops with a real frequency
-  response, then noise bursts and dropouts on a connected line.
+  white noise and to copper pairs up to 5.5 km. Next are noise bursts and
+  dropouts on a connected line, then crosstalk and echo.
 
 ### 3. Roadmap
 

@@ -166,6 +166,23 @@ pub unsafe extern "C" fn oa_add(n: usize, clean: *const f64, noise: *const f64, 
     }
 }
 
+/// `out[i] = sum(taps[j] * x[m - 1 + i - j])`, added in order of j, as
+/// `dmt.python_fir` does: x holds the m - 1 samples before the first output.
+///
+/// # Safety
+/// x holds m - 1 + n values, taps m, out n.
+#[no_mangle]
+pub unsafe extern "C" fn oa_fir(n: usize, x: *const f64, m: usize, taps: *const f64, out: *mut f64) {
+    let (x, taps) = (slice::from_raw_parts(x, m - 1 + n), slice::from_raw_parts(taps, m));
+    let out = slice::from_raw_parts_mut(out, n);
+    out.fill(0.0);
+    for (j, &h) in taps.iter().enumerate() {
+        for (o, v) in out.iter_mut().zip(&x[m - 1 - j..]) {
+            *o += h * v;
+        }
+    }
+}
+
 // --- G.993.2 SOC symbols (vdsl2_soc.py) -----------------------------------------------
 
 /// The quadrant scrambler's rotations as CPython holds them (vdsl2_soc._TURN:
@@ -351,5 +368,5 @@ pub unsafe extern "C" fn oa_read_medley(ntones: usize, z: *const f64, tones: *co
 /// Library version, so dmt.py can refuse a stale build.
 #[no_mangle]
 pub extern "C" fn oa_version() -> u32 {
-    15
+    16
 }

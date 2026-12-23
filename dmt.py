@@ -69,7 +69,7 @@ def fft(x):
 # Native kernels (native/, Rust): the same transforms, bit for bit, built with
 #     cargo build --release --manifest-path native/Cargo.toml
 # Set OPEN_ADSL_NATIVE=0 to use the Python code, or to a library path.
-NATIVE_VERSION = 15
+NATIVE_VERSION = 16
 _native = None
 _fused = 0                       # Rounding of complex products that matches CPython's.
 
@@ -100,6 +100,7 @@ def native():
                     f.argtypes = [n, p, ctypes.c_double, p, p, i, p]
                 # vdsl2_init.py: the line and the G.993.2 SOC symbols.
                 lib.oa_add.argtypes = [n, p, p, p]
+                lib.oa_fir.argtypes = [n, p, n, p, p]   # fir(), below.
                 lib.oa_medley_symbol.argtypes = [n, n, n, p, ctypes.c_uint32, n, p, n, n, p, p,
                                                  ctypes.c_double, p, p, i, p]
                 lib.oa_equalize.argtypes = [n, p, n, p, p, p, p, i, p]
@@ -193,6 +194,32 @@ def gauss_add(rng, samples, gain, sigma):
     out = array("d", bytes(8 * len(x)))
     lib.oa_gauss_add(len(x), _addr(x), gain, sigma, _addr(words), _addr(nxt), _addr(out))
     rng.setstate((version, tuple(words), None if math.isnan(nxt[0]) else nxt[0]))
+    return out
+
+
+def fir(before, samples, taps):
+    """Filter `samples`; `before` holds the len(taps) - 1 samples ahead of them."""
+    if len(before) != len(taps) - 1:
+        raise ValueError("need one sample of history for every tap but the first")
+    lib = native()
+    if lib is None:
+        return python_fir(before, samples, taps)
+    x, h = array("d", before), array("d", taps)
+    x.extend(samples)
+    out = array("d", bytes(8 * len(samples)))
+    lib.oa_fir(len(samples), _addr(x), len(h), _addr(h), _addr(out))
+    return out
+
+
+def python_fir(before, samples, taps):
+    """fir in Python: the reference for the native kernel."""
+    x, first = [*before, *samples], len(taps) - 1
+    out = array("d", bytes(8 * len(samples)))
+    for i in range(len(out)):
+        total = 0.0
+        for j, h in enumerate(taps):
+            total += h * x[first + i - j]
+        out[i] = total
     return out
 
 

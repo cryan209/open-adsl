@@ -8,17 +8,19 @@ from pathlib import Path
 
 from tools.ar7 import native
 from tools.ar7.line import DSP_MHZ, FRAME_RATE, Noise, boot, replay, waveform
+from tools.ar7.loop import noise_snr, parse_loop
 from tools.ar7.tidsl import parse
 
 
 @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
 @unittest.skipUnless(native.available(), "native kernels not built")
 class ColdStart(unittest.TestCase):
-    def cold(self, frame_cycles, noise=Noise()):
+    def cold(self, frame_cycles, noise=Noise(), network=None):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
         result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",
                         fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
-                        showtime_superframes=3, frame_cycles=frame_cycles, noise=noise)
+                        showtime_superframes=3, frame_cycles=frame_cycles, noise=noise,
+                        network=network)
         self.assertEqual(result.reason, "sustained Showtime")
         self.assertTrue(result.connected)
         for key in ("hec_errors", "damaged_cells", "byte_errors"):
@@ -43,6 +45,10 @@ class ColdStart(unittest.TestCase):
     def test_noise_lowers_the_agreed_rates(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(down_db=30, up_db=30))
         self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5184, 320))
+
+    def test_four_kilometres_of_cable(self):
+        result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3072, 1056))
 
 
 if __name__ == "__main__":
