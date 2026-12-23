@@ -19,7 +19,7 @@ python3 -m unittest -v test_early_modes.BasicRate
 
 ## Two ways to carry 144 kbit/s
 
-`multiplex` packs equal-length B1, B2 and D streams into 18-bit slots: eight
+`multiplex` packs equal-duration B1, B2 and D streams into 18-bit slots: eight
 B1 bits, eight B2 bits, then two D bits. Four slots carry one D byte, so
 every group is 72 bits (nine bytes). `demultiplex` reverses it. Both line
 systems frame the result differently:
@@ -50,6 +50,27 @@ LT 2B1Q: 960 quats, intact=True, delayed CRC=True
 
 The NT1 lines match. `offset=17` is the aligner finding the frame start
 behind 17 leading zero symbols.
+
+### 128 versus 144 kbit/s
+
+In 12 ms the B channels together transport 192 bytes (128 kbit/s). D adds
+24 bytes, bringing the aggregate to 144 kbit/s. When interpreting **IDSL**
+rates, distinguish the capacity of the U interface from which channels
+carry subscriber data. This example transports all three transparently;
+it doesn't model a particular IDSL access server or packet adaptation.
+
+```python
+from g961 import multiplex, demultiplex, TwoB1Q, MMS43
+channels = bytes(range(96)), bytes(range(96, 192)), bytes(range(24))
+data = multiplex(*channels)
+assert len(data) == 216
+wire = TwoB1Q().encode(data)
+assert len(wire) == 960
+assert demultiplex(TwoB1Q().decode(wire).data) == channels
+tx, rx = MMS43(), MMS43()
+frames = [tx.encode(data[i:i+18]) for i in range(0, 216, 18)]
+assert demultiplex(b''.join(rx.decode(f).data for f in frames)) == channels
+```
 
 ## MMS43: four bits in three ternary symbols
 

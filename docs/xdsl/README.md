@@ -15,6 +15,12 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Question | Article |
 | --- | --- |
 | What were CAP, RADSL, HDSL and G.lite? Was VDSL always DMT? | [Early DSL and competing line codes](early-dsl.md) |
+| How did a CAP modem agree to a speed it couldn't use? | [RADSL wake-up, clock exchange and retry](radsl-alert.md) |
+| Can a receiver teach the transmitter to undo copper distortion? | [Precoded CAP versus G.dmt: ATM packet trials](radsl-packets.md) |
+| Which variable CAP clocks actually work, and can both ends transmit together? | [Divider search, two-way packets and ADC isolation](radsl-clocks.md) |
+| Can 40 ppm of clock error wipe out every packet? | [Simultaneous CAP streams, clock recovery and adaptive echo cancellation](radsl-stream.md) |
+| Can an open branch change which modem is faster? | [Sampled CAP RADSL, DMT and original QAM VDSL](radsl-lab.md) |
+| Why might a modem wait 2.1 seconds before trying ANSI? | [T1.413 fallback and Nokia R-MSG1](t1413-lab.md) |
 | Could G.dmt be symmetric or use 2.208 MHz? | [Annexes C, H and I: timing, spectrum and framing](gdmt-annexes.md) |
 | Could original ADSL change rate without retraining? | [G.dmt's proposed dynamic rate changes](gdmt-rate-changes.md) |
 | How could a 7 MHz home LAN interfere with 1.1 MHz ADSL? | [Phone wiring, aliasing and radio notches](phoneline-lan.md) |
@@ -59,6 +65,11 @@ A **DSLAM** (digital subscriber line access multiplexer) has a modem for each su
 | Which DSL chipsets went into Nokia's D50 exchange cards? | [D50 releases, from ADI to Texas Instruments](new-zealand-adsl.md#nokia-d50-exchange-firmware) |
 | Why does a 1 ppm clock error break ADSL? What is the pilot tone for? | [Timing recovery, pilots and loop timing](clock-recovery.md) |
 | Do I need a filter on every phone? What does a splitter do? | [Splitters and microfilters](splitters.md) |
+| What happens if I pick up a phone mid-packet? | [Two-port copper simulator: CAP and G.dmt on changing wiring](copper-sim.md) |
+| Can a modem locate an open circuit, joint or bridged tap? | [Single- and double-ended copper diagnostics from sampled voltages](copper-diag.md) |
+| What do two extensions look like in a pulse trace? | [Mapping two bridged taps and mixed-gauge pairs](copper-map.md) |
+| Can a bad joint pass packets while an open extension breaks DSL? | [Metallic tests: resistance, capacitance, leakage, foreign voltage and balance](metallic-lab.md) |
+| How can the same loop resistance give very different radio interference? | [Common-mode conversion, noisy tones and predictive cancellation](common-mode.md) |
 | What do the capability bytes in a DSL handshake mean? | [G.hs capability bit map](ghs-capabilities.md) |
 | Which company is vendor ID 0x22 or ANDV? Why does the exchange care? | [T1.413 vendor numbers and G.hs provider codes](vendor-ids.md) |
 | Why is sync faster than a download? | [ATM, PTM and packet overhead](transport.md) |

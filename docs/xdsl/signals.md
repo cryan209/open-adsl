@@ -48,4 +48,4 @@ An earlier [G.dmt dynamic rate adaptation proposal](gdmt-rate-changes.md) fell b
 
 ## Follow a trace in Open ADSL
 
-Run `python3 ghs_pcm.py` to inspect mode negotiation and `python3 gdmt_init.py` to follow G.dmt through to data. See [startup notes](../../STARTUP.md) for the message sequence. The [ADSL2+](../../adsl2_init.py) and [VDSL2](../../vdsl2_init.py) Python initialization benches start with a mode already chosen; a missing G.hs exchange there is expected. Add `--clock-ppm 50` to either G.dmt command to watch both ends [recover each other's sample clock](clock-recovery.md).
+Run `python3 ghs_pcm.py` to inspect mode negotiation and `python3 gdmt_init.py` to follow G.dmt through to data. See [startup notes](../../STARTUP.md) for the message sequence. The [ADSL2+](../../adsl2_init.py) and [VDSL2](../../vdsl2_init.py) Python initialization benches start with a mode already chosen by default. Use [the ADSL2/2+ file bench with `--ghs`](adsl-files.md#start-with-ghs) to include the sampled A43 exchange. Add `--clock-ppm 50` to either G.dmt command to watch both ends [recover each other's sample clock](clock-recovery.md).

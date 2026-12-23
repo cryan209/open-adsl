@@ -26,6 +26,8 @@ With a customer splitter, G.996.1 §5.1.4 specifies a different procedure. Train
 
 This helps explain why [G.lite kept retrain profiles](early-dsl.md#glite-remembered-the-telephone) and why a [home network sharing the sockets](phoneline-lan.md) had its own switched-load tests. A passive filter can protect both services: limit how much DSL reaches the phone and limit how much the phone changes the load seen by DSL.
 
+Try the [two-port copper simulator](copper-sim.md) to switch the handset load while CAP or G.dmt packets are in flight, then compare a filter at the phone with one at the building entrance.
+
 ## The 4 kHz step was there for V.90
 
 [Original G.992.1](https://www.itu.int/rec/T-REC-G.992.1-199907-I/en) Annex A, Figures A.1–A.3, Note 5, records an explicit design change to protect **V.90 dial-up**. The proposed mask had sloped down at 21 dB per octave to reach −97.5 dBm/Hz at 3.4 kHz. The designers extended that low limit to 4 kHz instead.

@@ -4,6 +4,8 @@
 
 An old modem might advertise **ANSI T1.413, G.dmt, G.lite and rate adaptation**. Those aren't four competing waveforms. The first three identify specifications; the last describes how the modem chooses a rate. A useful first question about an unfamiliar DSL system is **how many independent signals does the receiver have to equalize?**
 
+Run the [CAP versus DMT copper experiment](radsl-lab.md), inspect the [T1.413 fallback schedule](t1413-lab.md), or compare [two ISDN line codes](isdn-lab.md).
+
 ## CAP versus DMT
 
 **CAP** (carrierless amplitude/phase modulation) sends two streams of coordinates through a pair of pulse-shaping filters in quadrature. Their outputs add to form a real passband waveform. “Carrierless” means the filters do the work of placing the signal in its band without a separate carrier multiplication stage. It doesn't mean the spectrum starts at DC. A distortion anywhere in that band can affect the stream of received symbols.
@@ -57,6 +59,8 @@ There are recognizable recovery signals: the remote sends tone 20; the central e
 The later splitterless ADSL2 recommendation **[G.992.4](https://www.itu.int/rec/T-REC-G.992.4/en)** (07/2002), §6, limits the **mandatory** transport settings to 1,536/512 kbit/s. Higher rates are explicitly optional, not forbidden.
 
 ## VDSL before VDSL2
+
+The [two-carrier QAM experiment](radsl-lab.md#original-vdsl-two-qam-carriers-at-once) sends both bands of one direction through the same real waveform and measures errors separately.
 
 [G.993.1](https://www.itu.int/rec/T-REC-G.993.1/en) has two quite different receiver designs. Annex I §I.2.2.3.2.1 describes QAM with up to **two carriers per direction**, nominal symbol-rate steps of 33.75 kbaud and centre-frequency steps of 16.875 kHz. That's a handful of wide signals, not thousands of DMT tones. [VDSL2](vdsl.md) took the DMT path.
 

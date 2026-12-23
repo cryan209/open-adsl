@@ -61,6 +61,6 @@ Adding the two window lengths would double-count the overlap. Taking only the lo
 
 Those request numbers describe ordinary G.992.3. With [G.INP negotiated on ADSL2 or ADSL2+](adsl-ginp.md), G.998.4 §§A.3.4 and B.3.4 replace type 2 and 3 requests with type 5 to accommodate changes in retransmission framing.
 
-A modem can therefore change how much traffic uses the interleaved path without changing the total line rate. Conversely, an old product labelled [rate adaptive](early-dsl.md) might only choose a rate at startup. Neither description proves support for Appendix II DRA or ADSL2 SRA.
+A modem can therefore change how much traffic uses the interleaved path without changing the total line rate. Conversely, an old product labelled [rate adaptive](early-dsl.md) might only choose a rate at startup. Neither description proves support for Appendix II DRA or ADSL2 SRA. The [ADSL2/2+ file bench](adsl-files.md#change-the-rate-without-retraining) exercises type 1 and a single-path subset of type 3 over sampled signals.
 
 This is a reading of the specifications, not a DRA implementation or evidence of deployment. See also [G.dmt's less familiar annexes](gdmt-annexes.md) and [VDSL2 emergency rate reduction](link-events.md).

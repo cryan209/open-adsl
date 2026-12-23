@@ -14,7 +14,7 @@ or [read a modem's line statistics](docs/xdsl/line-stats.md).
 | Area | What works today |
 | --- | --- |
 | **ADSL (G.dmt)** | G.hs negotiation and G.dmt training reach SHOWTIME in simulation, with byte-exact AAL5 packet transfers in both directions. Annex A is the default; [Annex B and C](specs/REGIONAL.md) are also exercised in the bench. |
-| **ADSL2+ and VDSL2** | Simulated links run channel discovery, training, channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. VDSL2 also bit swaps in showtime. Neither Python initialization bench runs G.hs. |
+| **ADSL2+ and VDSL2** | Simulated links run channel discovery, training, channel analysis and parameter exchange, then carry AAL5 (ADSL2+) or PTM (VDSL2) packets. Both can swap bits in SHOWTIME; ADSL2/2+ also has a single-path [seamless rate change](docs/xdsl/adsl-files.md#change-the-rate-without-retraining). The ADSL2/2+ file bench can start with [sampled G.hs](docs/xdsl/adsl-files.md#start-with-ghs); VDSL2 starts after it. |
 | **SHDSL (G.991.2)** | [Symbol bench](docs/xdsl/shdsl-lab.md) sends one aligned activation frame and tests synchronous data over 16- or 32-TCPAM. Includes a programmable trellis, modulo precoder and Viterbi receiver, not a full startup sequence or copper link. |
 | **Firmware research** | Original vendor firmware runs in emulators against the bench. Two [Metanoia VDSL2](docs/PLANET-METANOIA.md) DSP endpoints reach SHOWTIME, carry PTM and bit swap with each other. The [Nokia M1122](tools/nokia/README.md) ARM firmware negotiates G.hs and trains against the G.dmt bench. The [D-Link DSL-502T](tools/ar7/README.md) line DSP (TI AR7) completes G.hs and G.dmt training with the bench's central-office peer, which reaches SHOWTIME at 7,616 kbit/s down and 1,120 kbit/s up. That run is stitched together from checkpoints, and sustained data transfer is unverified. The [Zyxel DSLAM replay](docs/ZYXEL-HOST-UPLOAD.md) verifies a host upload byte for byte. None of this is a hardware test. See the [firmware references](docs/FIRMWARE.md) and [verified downloads for older modems](docs/EARLY-ADSL-FIRMWARE.md#get-the-exact-firmware-inputs). |
 
@@ -27,6 +27,19 @@ standards coverage and limitations.
 ## Run the bench
 
 The bench uses Python 3 and the standard library.
+
+For a quick end-to-end file transfer through two simulated CAP RADSL modems:
+
+```sh
+python3 -m tools.radsl_link --loop 3000 --input README.md --output received.bin
+cmp README.md received.bin
+```
+
+Add `--upload FILE --received-up OTHER_FILE` to send a second file in the
+opposite direction at the same time. Add `--ppm 40` for a remote clock
+running 40 parts per million fast from the first poll. The [link driver](tools/radsl_link.py)
+checks both byte streams before writing. It runs entirely in simulation,
+not on a physical phone line. See [timing and retries](docs/xdsl/radsl-stream.md).
 
 Optional native kernels in Rust (`native/`) cover:
 - the FFT, synthesis and spectrum, about fourteen times faster
@@ -132,12 +145,77 @@ learn symbol timing and estimate the channel. They then measure SNR
 with MEDLEY and exchange C/R-PARAMS carrying each receiver's bits,
 gains, tone ordering, trellis choice and PMS-TC framing. Both ends enter
 SHOWTIME and carry AAL5 packets with those parameters. Message formats
-are in `adsl2_messages.py`. The bench starts after G.994.1 and omits
+are in `adsl2_messages.py`. The default starts after G.994.1 and omits
 line probing, echo-canceller training and power cutbacks.
 
 ```sh
 python3 adsl2_init.py --metres 1500 --noise -125
 python3 adsl2_init.py --metres 3000 --noise -125 --no-trellis --margin 8
+```
+
+For [bidirectional file transfer](docs/xdsl/adsl-files.md), the trained pair
+keeps sending ATM cells and inserts a sync symbol after every 68 data
+symbols. Both recovered files are verified before either output is written.
+
+```sh
+python3 -m tools.adsl_files --mode 2+ --metres 1500 \
+  --input README.md --output /tmp/adsl-down \
+  --upload adsl2_messages.py --received-up /tmp/adsl-up
+cmp README.md /tmp/adsl-down && cmp adsl2_messages.py /tmp/adsl-up
+```
+
+Start with [G.994.1 negotiation on the same sampled lines](docs/xdsl/adsl-files.md#start-with-ghs).
+`--ghs` uses the fixed ATM profile with uncoded loading and a central
+mode preference; the normal trellis and SRA experiments start after G.hs.
+
+```sh
+python3 -m tools.adsl_files --ghs --mode 2+ --clock-ppm 55 --loop-timing \
+  --input README.md --upload adsl2_messages.py
+```
+
+For [automatic fallback](docs/xdsl/adsl-files.md#automatic-mode-fallback), `--mode auto`
+implies G.hs. It tries ADSL2+, ADSL2, then reach-extended Annex L modes 2 and 1,
+stopping at the first two-way connection. Try a long simulated loop:
+
+```sh
+python3 -m tools.adsl_files --mode auto --metres 6100 --noise -140 --margin 12 \
+  --input adsl2_clock.py --upload radsl.py
+```
+
+Run [independent ADSL2/2+ sample clocks](docs/xdsl/clock-recovery.md#adsl2-and-adsl2-two-free-running-clocks-or-a-steered-transmitter)
+from channel discovery. With `--loop-timing`, the remote modem also steers
+its transmitter, so the exchange measures the remaining clock error.
+
+```sh
+python3 -m tools.adsl_files --mode 2+ --clock-ppm 55
+python3 -m tools.adsl_files --mode 2+ --clock-ppm 55 --loop-timing
+```
+
+Test [timing recovery and selective retransmission](docs/xdsl/adsl-files.md#recover-from-a-sample-slip)
+or allow a cold retrain on the same weakened channel. These file-level
+acknowledgements are experimental, not G.INP.
+
+```sh
+python3 -m tools.adsl_files --mode 2 --metres 3000 --slip -11 --reliable
+python3 -m tools.adsl_files --mode 2 --metres 3000 --loss-db 8 --retrain
+```
+
+Change a live ADSL2/2+ connection without retraining. The first command
+adds noise on one tone and lets the receiver move bits. The second asks
+for 24 fewer bits per downstream data symbol and five fewer upstream.
+
+```sh
+python3 -m tools.adsl_files --mode 2 --bitswap --tone-noise 155 5 --upload adsl2_messages.py
+python3 -m tools.adsl_files --mode 2+ --sra-down -24 --sra-up -5 --upload adsl2_messages.py
+```
+
+For [automatic rate changes](docs/xdsl/adsl-files.md#automatic-rate-changes-as-noise-rises-and-falls),
+raise the simulated noise floor in each direction by 4.5 dB for 1,000 line
+symbols. Use files of at least 100 KiB each to watch both rates recover.
+
+```sh
+python3 -m tools.adsl_files --mode 2 --metres 4000 --auto-sra --bitswap \
+  --noise-rise 4.5 1000 --up-noise-rise 4.5 1000 --input down.bin --upload up.bin
 ```
 
 ### Run a VDSL2 physical layer
