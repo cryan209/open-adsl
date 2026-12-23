@@ -9,11 +9,12 @@ from argparse import ArgumentParser
 from copy import copy, deepcopy
 from dataclasses import dataclass
 from hashlib import sha256
-from math import cos, sin, tau
+from math import cos, sin, sqrt, tau
 from pathlib import Path
+from random import Random
 from struct import pack, unpack_from
 
-from dmt import python_fft
+from dmt import gauss_add, python_fft
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
 from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
@@ -33,6 +34,7 @@ FRAME_RATE = 4000 * 69 / 68  # Interrupts a second, sync symbols included.
 DSP_MHZ = 200  # Assumed. The longest frame handler needs at least 160.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
+RX_FFT = 0x02010478  # 1: the receive bank holds FFT bins. 0: raw samples, while the firmware sets its receive gain.
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
 PULSE_READS = frozenset((0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414))
 CASES = {"quiet": (), "c-tones": CARRIERS["c"], "offset": (39, 55, 63),
@@ -99,6 +101,48 @@ def fft_bank(values):
     transformed = python_fft(values)
     return tuple(max(-32768, min(32767, round(y / 128)))
                  for z in transformed[:256] for y in (z.real, z.imag)) + (0,) * 32
+
+
+DOWN_TONE = 10 ** (108.2 / 20)  # Unnormalised 512-point FFT of one C-MEDLEY tone, receive counts.
+UP_TONE = 4595 * sqrt(2 / 25) / 8192  # Mean R-MEDLEY tone amplitude at the central receiver.
+
+
+@dataclass(frozen=True)
+class Noise:
+    """White Gaussian receiver noise, by the SNR it leaves each MEDLEY tone.
+
+    None is a silent line. The loop is flat and lossless, so an SNR of x dB
+    stands for noise x dB below the transmit PSD. Downstream that PSD is 12 dB
+    under nominal: the peer cuts back its power (nPCB=6) on so short a loop.
+    Every frame has its own
+    seed: a resumed run hears what an uninterrupted one did.
+    """
+    down_db: float | None = None
+    up_db: float | None = None
+    seed: int = 1
+
+    def sigma_down(self):
+        """In counts, each 2.208-MS/s sample at the 502T."""
+        return 0.0 if self.down_db is None else DOWN_TONE / sqrt(512) / 10 ** (self.down_db / 20)
+
+    def sigma_up(self):
+        """In G.dmt peer units, each 2.208-MS/s sample at the central end."""
+        return 0.0 if self.up_db is None else UP_TONE * sqrt(512) / 2 / 10 ** (self.up_db / 20)
+
+    def add(self, values, sigma, frame, way):
+        if not sigma or not values:
+            return values
+        rng = Random(f"{self.seed}/{way}/{frame}")
+        out = gauss_add(rng, values, 1.0, sigma)
+        return tuple(round(v) for v in ([v + rng.gauss(0, sigma) for v in values] if out is None else out))
+
+    def down(self, values, frame, clip=True):
+        out = self.add(values, self.sigma_down(), frame, "down")
+        return tuple(max(-32768, min(32767, v)) for v in out) if clip else out
+
+    def handshake_up(self, values, frame):
+        """The same noise density in the 552-kS/s tap that G.hs decoding uses."""
+        return self.add(values, self.sigma_up() * 8192 / 2, frame, "up")
 
 
 def tx_copy_samples(trace):
@@ -210,10 +254,10 @@ class PostSilencePeer:
 class TrainingPeer:
     """Clock the G.dmt central endpoint from native 502T symbols."""
 
-    def __init__(self, selection):
+    def __init__(self, selection, noise=Noise()):
         from gdmt_init import Central, Link, Profile
         # The AU firmware starts its upstream scrambler from history 1.
-        self.up = Link(0, 1, 0, 15)
+        self.up = Link(0, 1, noise.sigma_up(), 15 if noise.seed == 1 else f"{noise.seed}/up")
         self.down = Link(0, 1, 0, 72)
         self.central = Central(selection, Profile(ar7_up_descrambler_state=1), self.up, self.down, [])
         self.central.eoc_clear = bool(selection & AnnexA.EOC_CLEAR)
@@ -275,9 +319,9 @@ class TrainingPeer:
                 self.request = None
 
 
-def rebuild(selection, observed):
+def rebuild(selection, observed, noise=Noise()):
     """Recreate a peer, whose generators cannot be pickled, from recorded TX."""
-    peer = TrainingPeer(selection)
+    peer = TrainingPeer(selection, noise)
     at = 0
     while at < len(observed):
         size, = unpack_from("<H", observed, at)
@@ -308,15 +352,16 @@ def load_checkpoint(path, key):
     if saved != key:
         raise ValueError("checkpoint belongs to another image or replay setup")
     if observed is not None:
-        state[1].training = rebuild(state[1].negotiation.selection, observed)
+        state[1].training = rebuild(state[1].negotiation.selection, observed, state[1].noise)
     return frame, state, held
 
 
 class CapabilityPeer(PostSilencePeer):
     """Respond to independently validated G.hs messages, on flag boundaries."""
 
-    def __init__(self, flag_delay_blocks):
+    def __init__(self, flag_delay_blocks, noise=Noise()):
         super().__init__("duplex", flag_delay_blocks)
+        self.noise = noise
         self.negotiation = Negotiation("c", DEFAULT_CAPABILITIES)
         self.wire = bytearray()
         self.phase_signs = []
@@ -340,7 +385,7 @@ class CapabilityPeer(PostSilencePeer):
             self.clear_at = self.changed + 64 * ((next_frame - self.changed + 63) // 64 + 1)
         if self.clear_at is not None and next_frame >= self.clear_at:
             self.negotiation.trace.append((next_frame, "local", "cleardown complete"))
-            self.training = TrainingPeer(self.negotiation.selection)
+            self.training = TrainingPeer(self.negotiation.selection, self.noise)
 
     def receive_segment(self, next_frame, segment, heard):
         if self.signal is not Signal.C_FLAG or next_frame < self.changed:
@@ -399,6 +444,7 @@ class Showtime:
         # The ATM hardware hears every byte delivered, including the
         # interleaver's fill.
         self.tc = AtmTc(self.source)
+        self.down_bytes = self.up_bytes = self.depth = None  # From the agreed rates.
 
     def check_cell(self, cell):
         import atm
@@ -422,16 +468,24 @@ class Showtime:
         if not self.symbols:
             if self.previous is None or self.central.stm or self.central.mode != 3:
                 raise ValueError("need the mode 3 ATM handoff from C-SEGUE3")
+            rates = self.central.rates
+            self.down_bytes, self.up_bytes = rates["down_kbps"] // 32, rates["up_kbps"] // 32
+            latency = self.central.c_rates_ra[rates["down_option"] - 1].down
+            self.depth = latency.depth * latency.s  # Symbols the interleaver spans.
             # Status inputs and uninitialized scratch observed on this image.
             for addr in (0x02000308, 0x02010008):
                 cpu.irq_status.setdefault(addr, 0)
             self.tc.attach(cpu)
             for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
-                               (0xe468, 0xe470), (0xe8fe, 0xe900), (0xebcc, 0xebcd),
+                               (0xe468, 0xe470), (0xe8fe, 0xe900),
+                               # One byte past the upstream block, whatever its size.
+                               (0xeba9 + self.up_bytes, 0xebaa + self.up_bytes),
                                (0xf0e8, 0xf0ea), (0xf584, 0xf58c),
                                # Padding of the EOC receiver's flags: 0x1db5c masks it off.
-                               (0x11862, 0x11864)):
+                               (0x11862, 0x11864),
+                               # "Previous message": the first EOC message is compared with it.
+                               (0x11868, 0x1186c)):
                 for offset in range(start, end):
                     cpu.sparse_ram.setdefault(0x80000000 + offset, 0)
         # State 115 consumes one more segue. The first RX DMA follows a
@@ -453,30 +507,30 @@ class Showtime:
                 pending[addr] = value
             if addr in (0x02090084, 0x02090184) and value & 0x80000000:
                 ptr = pending.pop(addr - 4, None)
-                if (ptr, value) == (0x8000e901, 0x80000023) and addr == 0x02090084:
-                    data = self.take(self.source, self.cells, 35)
+                if (ptr, value) == (0x8000e901, 0x80000000 | self.up_bytes) and addr == 0x02090084:
+                    data = self.take(self.source, self.cells, self.up_bytes)
                     cpu.ram_bytes.update((ptr + i, b) for i, b in enumerate(data))
                     self.tx_frames += 1
-                elif (ptr, value) == (0x8000e951, 0x800000ee) and addr == 0x02090184:
+                elif (ptr, value) == (0x8000e951, 0x80000000 | self.down_bytes) and addr == 0x02090184:
                     self.rx_frames += 1
-                    block = [cpu.guest_byte(ptr + i) for i in range(238)]
+                    block = [cpu.guest_byte(ptr + i) for i in range(self.down_bytes)]
                     if None in block:
                         raise ValueError("unknown 502T RX DMA byte")
                     self.tc.delineator.push(bytes(block))
                     self.receive(bytes(block))
                 else:
-                    raise ValueError("unexpected 502T ATM DMA descriptor")
+                    raise ValueError(f"unexpected 502T ATM DMA descriptor {ptr or 0:#x}, {value:#x} at {addr:#x}")
         for elapsed, actual in ((self.symbols - 1, self.rx_frames),
                                 (max(0, self.symbols - 10), self.tx_frames)):
             if actual != elapsed - elapsed // 69:
                 raise ValueError("502T ATM DMA cadence lost")
 
     def receive(self, data):
-        # The D=32 receive pipeline needs two passes before all lanes are valid.
-        if self.rx_frames <= 32:
+        # The interleaved receive pipeline (D=32 at S=1) needs two passes before all lanes are valid.
+        if self.rx_frames <= self.depth:
             return
-        expected = self.take(self.reference, self.expected, 238)
-        if self.rx_frames > 64:
+        expected = self.take(self.reference, self.expected, self.down_bytes)
+        if self.rx_frames > 2 * self.depth:
             self.errors += sum(a != b for a, b in zip(data, expected))
             self.receiver.push(data)
 
@@ -534,13 +588,14 @@ class Result:
     host_messages: tuple = ()
     connected: bool = False
     cell_counts: dict | None = None
+    training: dict | None = None  # Rates, margins and bit loading as the central end knows them.
 
 
 def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=40000,
            phase_case="steady", phase_after=0, rate=FS, respond_to_tx=False,
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
-           on_pcm=None, frame_cycles=0):
+           on_pcm=None, frame_cycles=0, noise=Noise()):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     With `frame_cycles`, the foreground program runs between frames for the
@@ -568,7 +623,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     upstream = UpstreamMonitor()
     if negotiate and (handshake != "duplex" or not fft_input):
         raise ValueError("transaction peer requires duplex FFT input")
-    peer = (CapabilityPeer(flag_delay_blocks) if negotiate else
+    peer = (CapabilityPeer(flag_delay_blocks, noise) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
     host, messages = (Host(inspect(cpu.image)) if negotiate else None), []
     seen = {}
@@ -576,7 +631,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     if checkpoint:
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
-            flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ())).encode()).hexdigest()
+            flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
+            ((noise,) if noise != Noise() else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
@@ -594,7 +650,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         bank = next_frame(cpu)
         base = 0x8000CE54 + 1088 * (1 - bank)
         training = peer.training if negotiate else None
-        use_fft = fft_input and (last_state in (9, 10, 11) or training is not None)
+        use_fft = fft_input and cpu.last_mmio_write(RX_FFT) != 0
         width = 512 if use_fft else samples
         values = phase_block((0,) * width if effective_onset is None
                              else pcm_block(wave, frame, effective_onset, width),
@@ -616,10 +672,14 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             except ValueError as exc:
                 reason = str(exc)
                 break
+        # The adapter's wide data-mode samples stay unclipped; see TrainingPeer.emit.
+        values = noise.down(values, frame, clip=not (training and training.central.final))
         mmio_start, frame_start = len(cpu.mmio), cpu.cycles
         line_samples = values
         if use_fft:
             values = fft_bank(values)
+        elif len(values) < samples:             # Training symbols, one period long.
+            values = values + values[:samples - len(values)]
         cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
 
         def decoded():  # Return from the guest's phase decoder.
@@ -653,7 +713,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         emitted = tx_copy_samples(cpu.trace)
         if on_pcm:
             on_pcm(frame + 1, emitted, line_samples)
-        observed = upstream.observe(frame + 1, emitted) if training is None else None
+        observed = upstream.observe(frame + 1, noise.handshake_up(emitted, frame)) if training is None else None
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
                 break
@@ -769,7 +829,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   rates.get("down_kbps", 0), rates.get("up_kbps", 0),
                   bench.report() if bench else None, getattr(central, "data", None) if bench else None,
                   tuple(messages), bool(host and host.connected),
-                  firmware_counts(cpu) if bench and bench.symbols else None)
+                  firmware_counts(cpu) if bench and bench.symbols else None,
+                  dict(central.rates) if central else None)
 
 
 def boot(image):
@@ -806,7 +867,7 @@ def main():
     p.add_argument("--handshake", choices=("duplex", "half-duplex"),
                    help="after the request, respond only to classified upstream signals")
     p.add_argument("--fft-input", action="store_true",
-                   help="probe the G.hs decoder with packed RX FFT pairs in states 9–11")
+                   help="supply packed RX FFT pairs whenever the firmware enables them")
     p.add_argument("--flag-delay-blocks", default=0, type=int, choices=range(65),
                    metavar="0–64", help="hold GALF across additional blocks before C-FLAG")
     p.add_argument("--live", action="store_true", help="flush state, signals and frame progress as they occur")
@@ -819,7 +880,15 @@ def main():
     p.add_argument("--dsp-mhz", type=float, default=DSP_MHZ,
                    help="assumed DSP clock; with --negotiate, the time left in each frame runs the firmware's "
                         "foreground program (default %(default)s, 0 keeps it parked)")
+    p.add_argument("--down-snr", type=float, metavar="DB",
+                   help="add white noise at the 502T, this far below each C-MEDLEY tone (default: silent)")
+    p.add_argument("--up-snr", type=float, metavar="DB",
+                   help="add white noise at the central end, this far below each R-MEDLEY tone")
+    p.add_argument("--noise-seed", type=int, default=1)
     args = p.parse_args()
+    for snr in (args.down_snr, args.up_snr):
+        if snr is not None and not (args.negotiate and 0 <= snr <= 100):
+            p.error("--down-snr and --up-snr need --negotiate and 0 to 100 dB")
     if not 0 <= args.dsp_mhz <= 1000:
         p.error("--dsp-mhz must be between 0 and 1000")
     if args.checkpoint and (not args.negotiate or len(args.cases) != 1):
@@ -847,7 +916,8 @@ def main():
                             negotiate=args.negotiate, progress=progress,
                             showtime_superframes=args.showtime_superframes,
                             checkpoint=args.checkpoint,
-                            frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0)
+                            frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
+                            noise=Noise(args.down_snr, args.up_snr, args.noise_seed))
             print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 

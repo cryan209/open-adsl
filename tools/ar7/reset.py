@@ -611,6 +611,15 @@ class CPU:
             rhs = self.read(side, src2)
             update = rhs & ~mask if w & 0xfc == 0xc8 else rhs | mask
             name = "CLR" if w & 0xfc == 0xc8 else "SET"
+        elif w & 0xffc in (0xee0, 0xfe0):  # SET/CLR with the bit range in src1
+            control = self.read(side, src1)
+            low, high = (control >> 5) & 31, control & 31
+            if high < low:
+                raise ValueError("inverted CLR bit range")
+            mask = ((1 << (high - low + 1)) - 1) << low
+            rhs = self.read(side ^ ((w >> 12) & 1), src2)
+            update = rhs & ~mask if w & 0x100 else rhs | mask
+            name = "CLR" if w & 0x100 else "SET"
         elif w & 0xffc in (0x7a0, 0x7e0, 0x2a0, 0x2e0):
             rhs = self.read(side ^ ((w >> 12) & 1), src2)
             if w & 0xffc in (0x7a0, 0x7e0):

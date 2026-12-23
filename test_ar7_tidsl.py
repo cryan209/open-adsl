@@ -1,6 +1,7 @@
 import os
 from pathlib import Path
 import struct
+from types import SimpleNamespace
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
@@ -16,6 +17,10 @@ from tools.ar7.tidsl import parse
 def fixture(entries, contents=b"abcd"):
     table = b"".join(struct.pack("<4I", *entry) for entry in entries)
     return struct.pack("<6sHI", b"TIDSL\x01", len(entries), 12 + len(table) + len(contents) + 2) + table + contents + bytes(2)
+
+
+AGREED = dict(rates=dict(down_kbps=7616, up_kbps=1120, down_option=1),
+              c_rates_ra=(SimpleNamespace(down=SimpleNamespace(depth=32, s=1)),))
 
 
 class TidslTests(unittest.TestCase):
@@ -323,6 +328,8 @@ class ResetTests(unittest.TestCase):
                 (0x460, 0x12340000, 0x12340001, 0x0000ffff),
                 (0xae0, (4 << 5) | 24, 0x0fe00000, 0xfe),
                 (0xbe0, (4 << 5) | 24, 0x0fe00000, 0xfffffffe),
+                (0xfe0, (4 << 5) | 11, 0xffffffff, 0xfffff00f),
+                (0xee0, (4 << 5) | 11, 0, 0x00000ff0),
                 (0xdd8, None, 0x12345678, 0xedcba987)):
             with self.subTest(opcode=opcode):
                 src = 1 if left is not None else 31
@@ -351,7 +358,7 @@ class ResetTests(unittest.TestCase):
         from types import SimpleNamespace
         from gdmt_init import Profile
         from tools.ar7.line import Showtime
-        central = SimpleNamespace(profile=Profile(), final=None, stm=False, mode=3)
+        central = SimpleNamespace(profile=Profile(), final=None, stm=False, mode=3, **AGREED)
         bench = Showtime(central, 4)
         cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0, mmio=[])
         self.assertEqual(bench.input(cpu, (1,)), (1,))
@@ -374,12 +381,52 @@ class ResetTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "cadence"):
             bench.service(cpu, [], 116)
 
+    def test_showtime_blocks_follow_the_agreed_rates(self):
+        from types import SimpleNamespace
+        from gdmt_init import Latency, Profile
+        from tools.ar7.line import Showtime
+        central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3,
+                                  rates=dict(down_kbps=1568, up_kbps=320, down_option=2),
+                                  c_rates_ra=(None, SimpleNamespace(down=Latency(rsi=4, s=2, depth=16))))
+        bench = Showtime(central, 4)
+        bench.previous = (0,)
+        cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0, mmio=[])
+        bench.input(cpu, (1,))
+        self.assertEqual((bench.down_bytes, bench.up_bytes, bench.depth), (49, 10, 32))
+        self.assertIn(0x8000eba9 + 10, cpu.sparse_ram)
+        bench.symbols, bench.rx_frames = 2, 0
+        bench.service(cpu, [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x80000031)], 115)
+        self.assertEqual(bench.rx_frames, 1)
+        with self.assertRaisesRegex(ValueError, "descriptor"):
+            bench.service(cpu, [(0, 0x02090180, 0x8000e951), (0, 0x02090184, 0x800000ee)], 115)
+
+    def test_noise_leaves_the_requested_snr(self):
+        from math import log10
+        from dmt import python_fft
+        from gdmt_init import c_medley
+        from tools.ar7.line import Noise, TrainingPeer
+        from ghs_negotiation import AnnexA
+        peer = TrainingPeer(AnnexA.R_ACK1 | AnnexA.ATM)
+        clean = tuple(round(16000 * x) for x in c_medley(0, 6)[-512:])  # A lossless loop cuts back 12 dB.
+        signal = sum(abs(python_fft(clean)[k]) ** 2 for k in range(70, 250)) / 180
+        noise = Noise(down_db=30, up_db=30)
+        errors = [b - a for i in range(8) for a, b in zip(clean, noise.down(clean, i, clip=False))]
+        power = sum(x * x for x in errors) / 8      # Per bin: N sigma^2.
+        self.assertAlmostEqual(10 * log10(signal / power), 30, delta=0.4)
+        self.assertEqual(noise.down(clean, 5), noise.down(clean, 5))
+        self.assertNotEqual(noise.down(clean, 5), noise.down(clean, 6))
+        self.assertNotEqual(noise.down(clean, 5), Noise(30, seed=2).down(clean, 5))
+        self.assertEqual(max(noise.down((32767,) * 512, 0)), 32767)
+        self.assertEqual(Noise().down(clean, 5), clean)
+        self.assertEqual((Noise().sigma_up(), peer.up.noise), (0.0, 0))
+
     def test_showtime_numbered_downstream(self):
         from types import SimpleNamespace
         import atm
         from gdmt_init import Profile, traffic
         from tools.ar7.line import Showtime
         bench = Showtime(SimpleNamespace(profile=Profile()), 4)
+        bench.down_bytes, bench.depth = 238, 32
         source, cells = atm.CellSource(lead_in=8), traffic(35, None)
         for i in range(1, 101):
             bench.rx_frames = i
@@ -439,7 +486,7 @@ class ResetTests(unittest.TestCase):
         from gdmt_init import Profile, traffic
         from tools.ar7.atm_tc import STATE as TC_STATE
         from tools.ar7.line import Showtime
-        central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3)
+        central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3, **AGREED)
         bench = Showtime(central, 4)
         bench.previous = (0,)
         source, cells = atm.CellSource(lead_in=8), traffic(35, None)
@@ -515,10 +562,11 @@ class ResetTests(unittest.TestCase):
         from tempfile import TemporaryDirectory
         from types import SimpleNamespace
         from ghs_negotiation import AnnexA
-        from tools.ar7.line import CapabilityPeer, TrainingPeer, load_checkpoint, save_checkpoint
-        peer = CapabilityPeer(8)
+        from tools.ar7.line import CapabilityPeer, Noise, TrainingPeer, load_checkpoint, save_checkpoint
+        noise = Noise(up_db=20)
+        peer = CapabilityPeer(8, noise)
         peer.negotiation.selection = AnnexA.R_ACK1 | AnnexA.ATM
-        peer.training = live = TrainingPeer(peer.negotiation.selection)
+        peer.training = live = TrainingPeer(peer.negotiation.selection, noise)
         for i in range(12):
             live.emit()
             live.observe((i,) * 128)
@@ -537,6 +585,7 @@ class ResetTests(unittest.TestCase):
         self.assertEqual(restored.training.written, live.written)
         for _ in range(3):
             self.assertEqual(restored.training.emit(), live.emit())
+        self.assertEqual(restored.training.up.rng.getstate(), live.up.rng.getstate())
 
     def test_showtime_verification_requires_sync_and_clean_crcs(self):
         from types import SimpleNamespace

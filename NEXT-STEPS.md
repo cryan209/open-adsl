@@ -62,8 +62,10 @@ or each other. None is a physical-hardware test.
   own bit loading and R-B&G reply. More of the training schedule is moving
   from bench stand-ins to the firmware's own timers and interrupts.
 - **D-Link DSL-502T (TI AR7)** ([DLINK-DSL-502T.md](docs/DLINK-DSL-502T.md)):
-  the DSP image inventory is on `main`. Work on the firmware's own G.hs
-  exchange is on the unmerged `early-adsl-fw` branch.
+  the firmware runs from cold reset to link-up with error-free ATM cells
+  ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to
+  white noise down to 15 dB SNR. Next are loops with a real frequency
+  response, then noise bursts and dropouts on a connected line.
 
 ### 3. Roadmap
 

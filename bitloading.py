@@ -203,6 +203,9 @@ def trim(rows, snr_db, target_bits, gap_db, margin_db, trellis, pilots, keep):
     while excess:
         # Remove one bit, except from a 2-bit tone, which drops to zero.
         candidates = [k for k, b in bits.items() if b > 2 or (b == 2 and excess >= 2)]
+        if not candidates and trellis and sum(1 for b in bits.values() if b) % 2:
+            # Dropping a tone from an odd count also saves an overhead bit.
+            candidates = [k for k, b in bits.items() if b == 2]
         if not candidates:
             raise ValueError(f"cannot load exactly {target_bits} bits")
         k = min(candidates, key=spare)

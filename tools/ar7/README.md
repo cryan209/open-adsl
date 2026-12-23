@@ -7,7 +7,9 @@ simulation. From a cold reset it has [carried exact ATM data both ways for
 101 superframes](#cold-reset-to-sustained-showtime). The firmware then
 [reports link-up](#link-up-report-to-the-router) to its host driver. With
 the native kernels that takes about a minute, with the firmware's
-[foreground program](#foreground-program) running as well. The router's network stack and copper operation are unverified.
+[foreground program](#foreground-program) running as well. On a
+[noisy line](#line-noise) it lowers its rate and still connects. The
+router's network stack and copper operation are unverified.
 
 ## Original router image
 
@@ -315,6 +317,7 @@ scaled 512-point receive FFT allowed the guest phase decoder to return
 GALF (`0x81`) and advance to state 10. This did not happen by the same
 frame with tones moved one bin lower. The adapter is opt-in (`--fft-input`)
 and still does not model calibrated AFE gain or prove copper operation.
+It now follows the [firmware's own switch](#receive-fft-switch).
 `native_rx_octets` reports the decoder output separately from the
 software receiver's CRC-validated upstream segments.
 
@@ -898,3 +901,75 @@ never written. `0x1db5c` masks them off, so they are seeded with zero.
 
 `test_ar7_cold.py` runs both variants from reset to link-up when
 `AR7_DLINK_DSP` names the image.
+
+### Receive FFT switch
+
+`0x02010478` selects what the hardware puts in the receive bank: 1 for FFT
+bins, 0 for raw samples. The name is inferred from what the firmware does.
+It is 1 from boot. The firmware clears it at frame 93, scans 512 samples
+for their peak at each of five gain settings, and sets it again at 148. It
+does the same during C-REVERB1, and clears it once more in C-QUIET5.
+
+`--fft-input` used to go by state number: raw samples before state 9 and
+bins during all of training. Both were wrong:
+
+* States 4, 6 and 7 read bins 40, 56, 64 and 88 to choose which G.hs tone
+  to follow. Given raw samples, the choice was arbitrary. A silent line
+  passed by luck. With noise the firmware often followed tone 88, of the
+  B43 set, and never heard C-GALF1. Three of four runs failed at 24 dB SNR.
+* In training the second gain scan measured FFT bins. The firmware then
+  reported 48.5 dB of downstream attenuation on a line that has none.
+
+Following the register, 32 of 32 G.hs exchanges passed, from a silent line
+down to 5 dB, and the firmware reports 0 dB. Its gain settings still have
+no effect on the bench's signal.
+
+### Line noise
+
+`--down-snr` and `--up-snr` add white Gaussian noise from the first frame,
+G.hs included, at the 502T or at the central end. The value is the SNR of
+each MEDLEY tone. The loop stays flat and lossless.
+
+| SNR, dB | Firmware Bmax, bits | Downstream, kbit/s | Bench Bmax, bits | Upstream, kbit/s |
+| ---: | ---: | ---: | ---: | ---: |
+| silent | 3323 | 7616 | 375 | 1120 |
+| 50 | | | 295 | 800 |
+| 45 | 2659 | 7616 | | |
+| 40 | | | 203 | 576 |
+| 35 | 1771 | 6080 | | |
+| 30 | 1547 | 5184 | 125 | 320 |
+| 25 | 1107 | 3424 | 84 | 192 |
+| 20 | 659 | 1632 | 50 | 96 |
+| 17 | | | 0 | no link |
+| 15 | 443 | 960 | | |
+| 12 | 0 | no link | | |
+
+Noise was in one direction at a time. With both at 30 or both at 20 dB the
+rates were the same as in the table. Every link in it held four superframes
+without a cell, CRC or byte error, and the firmware reported link-up. Other
+noise seeds at 30/30, 20 and 15 dB down and 20 dB up gave the same rates.
+
+* `Bmax` is each receiver's own count of the bits a symbol can carry.
+  Downstream it is the firmware's, from R-MSG-RA; the central end scales
+  its offers to it. Upstream it is the bench's, so that column tests the
+  firmware's transmitter and framing at each rate, not its receiver.
+* 7616 kbit/s is the bench's framing limit (one 255-byte Reed-Solomon
+  codeword a symbol), not the firmware's.
+* At 12 dB and below the firmware reports a capacity of zero. The bench
+  still offers its smallest option, 32 kbit/s, and carries no cells.
+* Four superframes, about 70 ms, are too short to measure the bit error
+  rate of 1e-7 that the 6 dB margin aims for.
+* Downstream the reference tone is 12 dB under nominal, because the
+  central end cuts back its power on so short a loop.
+
+New ground for the firmware at these rates:
+
+* The ATM blocks shrink with the rate: 30 to 238 bytes down, 3 to 35 up.
+  The firmware also reads the byte after its upstream block, so the bench
+  seeds `0x8000eba9` plus the block size.
+* At 35, 30 and 15 dB it decoded an EOC message while the interleaver was
+  still filling, and posted `0x21`, `DSP_EOC`. It compares each EOC word
+  with the last one, at `0x80011868`, which nothing had written. That is
+  seeded with zero.
+* A run at 15 dB, before the FFT switch was followed, reached a `CLR` with
+  its bit range in a register. Both interpreters now have it and `SET`.

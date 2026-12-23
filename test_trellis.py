@@ -124,6 +124,13 @@ class LoadingTests(unittest.TestCase):
         self.assertEqual(sum(e.bits for e in table), 200 + (loaded + 1) // 2 + 4)
         self.assertEqual(trellis.data_bits({i: e.bits for i, e in enumerate(table, 1)}), 200)
 
+    def test_fit_drops_a_tone_and_its_overhead(self):
+        # 25 two-bit tones carry 33 data bits, 24 carry 32.
+        snr = {k: 20.0 for k in range(7, 32)}
+        table = bitloading.fit("c", snr, 32, trellis=True, gap_db=6.8)
+        self.assertEqual(sorted(e.bits for e in table), [0] * 7 + [2] * 24)
+        self.assertEqual(trellis.data_bits({i: e.bits for i, e in enumerate(table, 1)}), 32)
+
     def test_best_option_respects_framing_and_dual_latency(self):
         options = (dual(96, 96, 12, 12), option(64, 8))
         self.assertEqual(best_option(options, "down", 4000, mode=2), 1)

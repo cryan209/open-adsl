@@ -467,6 +467,15 @@ impl Core<'_> {
             let mask = ((1i64 << (high - low + 1)) - 1) << low;
             let y = self.read(side, src2)?;
             Some(if w & 0xfc == 0xc8 { y & !mask } else { y | mask } as i128)
+        } else if op == 0xee0 || op == 0xfe0 {
+            let control = self.read(side, src1)?;
+            let (low, high) = ((control >> 5) & 31, control & 31);
+            if high < low {
+                return None;
+            }
+            let mask = ((1i64 << (high - low + 1)) - 1) << low;
+            let y = self.read(cross, src2)?;
+            Some(if op == 0xfe0 { y & !mask } else { y | mask } as i128)
         } else if matches!(op, 0x7a0 | 0x7e0 | 0x2a0 | 0x2e0) {
             let y = self.read(cross, src2)?;
             let x = if op & 0x40 != 0 { self.read(side, src1)? } else { im5 };
