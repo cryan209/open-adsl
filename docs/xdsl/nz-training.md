@@ -38,7 +38,7 @@ The bench applies [PTC 273](telecom-nz-adsl-profile.md) launch and rate limits, 
 
 The **remote** receiver sends downstream choices in **R-PARAMS**. Under G.992.3 Tables 7-21/7-21a, these five bytes encode `M`, `T`, redundancy/depth and little-endian `L`. For the last row `4f` selects optional depth index 4 (224) and `R=2×(7+1)=16`. The bearer size is elsewhere in the message. The fastest path actually loads **36 fewer coded bits** than the middle row: parity costs 16 of 101 bytes instead of 16 of 71.
 
-Upstream was unchanged: 375 → 373 bits/symbol and 1,198.93 kbit/s. [The regression](../../test_nz_training.py) compares decoded C-PARAMS and R-PARAMS against what the opposite receivers selected. All **12 packets** (two 1,492-byte IP datagrams per direction per case) arrived intact over PPPoA 0/100. This is a finite test, not a sustained TCP speed measurement. The initialization bench still omits the preceding G.hs transaction and SHOWTIME sync symbols.
+Upstream was unchanged: 375 → 373 bits/symbol and 1,198.93 kbit/s. [The regression](../../test_nz_training.py) compares decoded C-PARAMS and R-PARAMS against what the opposite receivers selected. All **12 packets** (two 1,492-byte IP datagrams per direction per case) arrived intact over PPPoA 0/100. This is a finite test, not a sustained TCP speed measurement. This trial omits the preceding G.hs transaction but inserts [SHOWTIME sync symbols](adsl-files.md). The [continuous G.hs file bench](adsl-files.md#start-with-ghs) reuses the same receiver policy with the path capability decoded from the handshake.
 
 ### Why more memory might do nothing
 

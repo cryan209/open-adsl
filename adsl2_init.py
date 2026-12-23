@@ -38,19 +38,21 @@ REVERB, -1 ICOMB, 0 quiet (or C-TREF, with the pilot left out). Each
 takes its symbol boundary and frequency-domain equalizer from the far
 REVERB (C-REVERB3, R-REVERB2) and the cyclic prefix from the far SEGUE1.
 
-Bench stand-ins: there is no G.994.1 phase, so both ATUs leave it at time
-zero. Neither sends a line probe, ECT is quiet, power cutbacks are 0 dB,
+By default the ATUs start after G.994.1. An optional handshake runs on
+these same lines before DMT. Neither sends a line probe, ECT is quiet, power cutbacks are 0 dB,
 NBPds is 0 and there is no windowing. Variable states end a bench-chosen
-number of symbols inside their allowed windows. SHOWTIME sends no sync
-symbols. The line model is adsl2plus_link's.
+number of symbols inside their allowed windows. SHOWTIME sends a sync
+symbol after each 68 data symbols. The line model is adsl2plus_link's.
 """
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Callable
 import math
 import random
 
 import aal5
+import adsl2_clock as clock
 import adsl2_messages as msg
+import adsl2_olr as olr
 import adsl2plus_link as link
 import atm
 import bitloading
@@ -99,13 +101,136 @@ class StreamLine(link.Line):
             # Leave receiver noise referenced to the peak; shape voltage before the channel.
             for k in self.gain:
                 self.gain[k] *= 10 ** ((levels[k] - reference) / 20)
-        self.samples = [self.rng.gauss(0.0, self.sigma) for _ in range(delay)]
+        self.loop = loop
+        self.direction, self.noise_psd = direction, noise_psd
+        self.initial_gain = self.gain.copy()
+        self.wire = None
+        self.psd = link.transmit_psd(direction, profile) if reference is None else reference
+        self.delay = delay
+        self.tone_noise = {}  # Extra independent noise power relative to the white floor, dB.
+        self.tone_rng = random.Random(seed+100)
+        self.noise_left = 0
+        self.noise_factor = 1.
+        self.slip = None
+        self.restart()
+
+    def restart(self):
+        """Flush in-flight PCM for a new activation, keeping the channel and RNG."""
+        self.rx_start = self.rx_rate = 0
+        if self.wire:
+            self.wire.reset()
+        self.samples = [self.rng.gauss(0.0, self.sigma) for _ in range(self.delay)]
+        self.base = 0  # Absolute sample index at the front of the receive buffer.
+
+    def retune(self, profile, levels):
+        """Cold change of DMT grid/mask, not a new loop or random sequence."""
+        delay = round(self.delay*profile.sample_rate/self.profile.sample_rate)
+        reference = max(levels.values())
+        new = link.Line(self.direction, self.loop, delay, self.noise_psd, 0, profile, reference)
+        if levels.keys() != new.gain.keys():
+            raise ValueError('launch PSD must cover exactly the transmit tones')
+        # Tone spacing stays 4.3125 kHz. Carry measured changes to the
+        # physical path, not the previous mode's launch mask, across grids.
+        relative = {k: self.gain[k]/g for k, g in self.initial_gain.items() if g}
+        self.initial_gain = {k: g*10**((levels[k]-reference)/20) for k, g in new.gain.items()}
+        self.gain = {k: g*relative.get(k, 1.) for k, g in self.initial_gain.items()}
+        self.scale, self.sigma, self.psd = new.scale, new.sigma, reference
+        self.profile, self.delay = profile, delay
+        if self.wire:
+            self.wire.delay = delay
+        self.restart()
+
+    @property
+    def launched(self):
+        return self.base+len(self.samples)-self.delay
+
+    def trim(self):
+        # Training revisits the beginning of its REVERB measurement.
+        n = self.profile.size
+        if len(self.samples) > 3*ESTIMATE*n:
+            drop = len(self.samples)-2*ESTIMATE*n
+            del self.samples[:drop]
+            if self.wire:
+                self.wire.trim(drop)
+            self.base += drop
+
+    def receive(self, start, length, local_time, phase=0., rate=0.):
+        """Read one arrived ADC window, or None without advancing the cursor."""
+        end = self.base+len(self.samples)
+        if start+length > min(end, local_time):
+            return None
+        if start < self.base:
+            raise InitError('receiver fell behind PCM history')
+        offset = start-self.base
+        samples = self.samples[offset:offset+length]
+        if not self.wire:
+            return samples
+        first, step = self.wire.window(start, phase, rate)
+        if first+(length-1)*step+2 > min(end, self.wire.arrived(local_time)):
+            return None
+        if first < self.base:
+            raise InitError('clock ran outside PCM history')
+        return self.wire.read(start, first, step, self.base, samples)
+
+    def raise_noise(self, db, symbols):
+        """Raise the white noise floor for the next N line symbols, including sync."""
+        if not 0 <= db <= 100 or not isinstance(symbols, int) or symbols < 0:
+            raise ValueError('expected 0..100 dB noise increase and nonnegative symbol count')
+        self.noise_left = symbols
+        self.noise_factor = 10**(db/20)
+
+    def schedule_slip(self, after, samples):
+        """Bench interruption: insert silence or drop PCM after `after` new samples."""
+        if (not isinstance(after, int) or after < 0 or not isinstance(samples, int)
+                or not 0 < abs(samples) <= self.profile.prefix or self.slip is not None):
+            raise ValueError('expected one sample slip within the prefix')
+        self.slip = after, samples
 
     def send(self, bins, prefixed):
         start = len(self.samples)
-        super().send(bins, prefixed)
-        for i in range(start, len(self.samples)):
-            self.samples[i] += self.rng.gauss(0.0, self.sigma)
+        if self.tone_noise:
+            bins = dict(bins)
+            for k, db in self.tone_noise.items():
+                # A fallback grid may no longer carry the interfered tone.
+                if not self.gain.get(k):
+                    continue
+                # Put noise at the receiver, not through the loop attenuation.
+                sigma = self.sigma*math.sqrt(2/self.profile.size)*10**(db/20)
+                noise = complex(self.tone_rng.gauss(0, sigma), self.tone_rng.gauss(0, sigma))
+                bins[k] = bins.get(k, 0)+noise/(self.scale*self.gain[k])
+        if self.wire:
+            n = self.profile.size
+            prefix = self.profile.prefix if prefixed else 0
+            self.wire.append({k: z*self.gain.get(k, 0.) for k, z in bins.items()}, self.scale, n, prefix)
+            self.samples.extend([0.]*(n+prefix))  # ADC noise, separate from the analogue grid
+        else:
+            super().send(bins, prefixed)
+        if self.slip is not None:
+            after, shift = self.slip
+            length = len(self.samples)-start
+            if after >= length:
+                self.slip = after-length, shift
+            elif shift > 0:
+                if self.wire:
+                    self.wire.slip(start+after, shift)
+                self.samples[start+after:start+after] = [0.]*shift
+                self.slip = None
+            else:
+                count = min(-shift, length-after)
+                if self.wire:
+                    self.wire.slip(start+after, -count)
+                del self.samples[start+after:start+after+count]
+                self.slip = (0, shift+count) if count < -shift else None
+        sigma = self.sigma
+        if self.noise_left:
+            sigma *= self.noise_factor
+            self.noise_left -= 1
+        noisy = dmt.gauss_add(self.rng, self.samples[start:], 1., sigma)
+        if noisy is not None:
+            self.samples[start:] = noisy
+        else:
+            for i in range(start, len(self.samples)):
+                self.samples[i] += self.rng.gauss(0.0, sigma)
 
 
 @dataclass
@@ -126,6 +251,16 @@ class Config:
     vci: int = link.VCI                 # VPI 0, same circuit for transmit and receive.
     choose_params: Callable = None      # Optional receiver policy(direction, SNR, table, coded) -> Params.
     one_bit: bool = False               # Uncoded G.992.3 Figure 8-15, not trellis pairing.
+    sync_flips: frozenset = frozenset()  # Bench Synchflag requests: zero-based sync indices, first must be normal.
+    bitswap: bool = False
+    sra: bool = False  # Prearranged support; ATU-C also signals dynamic RA-MODE.
+    auto_sra: olr.Policy = None
+    clock_recovery: bool = True
+    loop_timing: bool = False  # Tie the upstream DAC period to the recovered downstream period.
+
+    def __post_init__(self):
+        if self.auto_sra is not None:
+            self.sra = True
 
 
 def receiver_tables(snr_db, tones, nsc, margin_db, bimax, coded, pilot=None, *, one_bit=False):
@@ -138,7 +273,7 @@ def receiver_tables(snr_db, tones, nsc, margin_db, bimax, coded, pilot=None, *, 
     for k in range(1, nsc):
         b = 0 if k == pilot or k not in tones else bitloading.tone_bits(
             snr_db[k], margin_db, gap, bimax, min_bits=1 if one_bit else 2)
-        table.append(bitloading.Entry(b, bitloading.UNITY if b else 0))
+        table.append(bitloading.Entry(b, bitloading.UNITY if b or k == pilot else 0))
     loaded = [k for k in range(1, nsc) if table[k - 1].bits]
     order = tuple([k for k in range(1, nsc) if not table[k - 1].bits] + loaded)
     margins = [snr_db[k] - gap - 10 * math.log10(2 ** table[k - 1].bits - 1) for k in loaded]
@@ -157,17 +292,29 @@ class Endpoint:
         self.n = self.profile.size
         self.nscds = self.profile.tones
         self.plus = self.nscds == 512
+        self.olr = olr.Control(self.rx_dir, self.plus, config.sra)
+        self.timing = clock.Loop(self.profile) if line_in.wire and config.clock_recovery else None
         self.tx_tones = link.tones_of(self.tx_dir, self.profile)
         self.rx_tones = tuple(k for k in link.tones_of(self.rx_dir, self.profile) if k not in config.blackout)
         self.pilot = None                 # The C-TREF pilot, once the ATU-R has chosen it.
         self.fixed_pilot = False          # Whether the ATU-C sends {0,0} on it.
-        self.pos = 0                      # Next far sample this receiver windows.
-        self.tx_time = 0
+        self.pos = line_in.rx_start       # First unread window after optional G.hs.
+        self.tx_time = line_out.launched
+        if self.timing:
+            self.timing.rate = line_in.rx_rate
+            if line_in.rx_rate:
+                self.timing.acquired = line_in.rx_rate
         self.tx_count = 0
         self.states = []              # (state, own symbol index, transmit sample).
         self.far = {}                 # What the receiver has learnt, with symbol times.
         self.snr = {}
         self.showtime_packets = []
+        self.source = atm.CellSource(lead_in=link.LEAD_IN)
+        self.submit(config.packets)
+        self.tx_data = self.rx_data = self.tx_sync = self.rx_sync = 0
+        self.sync_inverted = False
+        self.sync_changes = self.sync_misses = self.sync_run_missed = 0
+        self.sync_adjustments = self.sync_shift = 0
         self.report = None
         self.cells = 0
         self._tx = self.transmit()
@@ -184,13 +331,17 @@ class Endpoint:
         self.tx_count += 1
 
     def pump(self):
-        arrived = min(len(self.line_in.samples), self.tx_time)
+        line = self.line_in
+        line.trim()
         while self._want is not None:
-            start, length = self._want
-            if start + length > arrived:
+            phase, rate = (self.timing.phase, self.timing.rate) if self.timing else (0., 0.)
+            samples = line.receive(*self._want, self.tx_time, phase, rate)
+            if samples is None:
                 return
+            if self.timing:
+                self.timing.phase = 0.
             try:
-                self._want = self._rx.send(self.line_in.samples[start:start + length])
+                self._want = self._rx.send(samples)
             except StopIteration:
                 self._want = None
 
@@ -271,23 +422,36 @@ class Endpoint:
         for _ in range(tail):
             yield self._reverb(), True, state
 
+    def submit(self, packets):
+        """Append outgoing AAL5 PDUs, without restarting the ATM scrambler."""
+        for packet in packets:
+            for head, body in aal5.segment(packet, self.config.vci):
+                self.source.submit(head, body)
+
     def showtime(self, params):
         prefix = "C" if self.side == "C" else "R"
         if params.success != msg.SUCCESS or params.framing is None:
             while True:
                 yield {}, True, f"{prefix}-SILENT"
-        cells = atm.CellSource(lead_in=link.LEAD_IN)
-        for packet in self.config.packets:
-            for head, body in aal5.segment(packet, self.config.vci):
-                cells.submit(head, body)
-        framer = pmstc.Transmitter(params.framing, {0: cells.take})
+        framer = pmstc.Transmitter(params.framing, {0: self.source.take})
+        self.olr.framer, self.olr.tx = framer, params
         mapper = trellis.encode_bits if params.trellis else gdmt_data.map_bits
         pilot = self.pilot if self.side == "C" else None
+        inverted = False
         while True:
-            points = mapper(framer.symbol(), params.table, params.order)
-            if pilot is not None:
-                points[pilot] = complex(1, 1)
-            yield points, True, f"{prefix}-SHOWTIME"
+            for _ in range(68):
+                if self.olr.tx_next:
+                    self.olr.advance(True, self.tx_data, framer)
+                    params = self.olr.tx
+                points = mapper(framer.symbol(), params.table, params.order)
+                if pilot is not None:
+                    points[pilot] = (1+1j)*params.table[pilot-1].gain/bitloading.UNITY
+                self.tx_data += 1
+                yield points, True, f"{prefix}-SHOWTIME"
+            if self.tx_sync and (self.olr.flag_tx() or self.tx_sync in self.config.sync_flips):
+                inverted = not inverted
+            self.tx_sync += 1
+            yield msg.sync_bins(self.tx_dir, params.table, pilot=pilot, inverted=inverted), True, f"{prefix}-SHOWTIME"
 
     # Receiver helpers: channel discovery and training -------------------------
     def _window(self):
@@ -319,11 +483,17 @@ class Endpoint:
         if not confirm:
             yield from self._window()
         total = {k: 0j for k in tones}
+        # A completed G.hs fit averages many more windows. Replacing it
+        # with a short, weak COMB fit can lose discovery on long loops.
+        acquire = self.timing and not self.line_in.rx_rate
+        blocks = []
         for _ in range(COMB_AVERAGE):
             c = yield from self._window()
+            if acquire:
+                blocks.append(c)
             for k in tones:
                 total[k] += c[k] / COMB_AVERAGE
-        self.comb_ref = total
+        self.comb_ref = self.timing.train(blocks, tones) if acquire else total
 
     def _comb_window(self):
         return self._comb_score((yield from self._window()))
@@ -374,9 +544,16 @@ class Endpoint:
         reverb = self._far_reverb()
         blocks = []
         self.pos = start
-        for _ in range(ESTIMATE):
+        for i in range(ESTIMATE):
+            if self.timing and i == ESTIMATE//2:
+                # The ATU-R may have steered its DAC since COMB. Remove
+                # that frequency offset before estimating the channel: a
+                # phase rotation alone cannot undo within-symbol leakage.
+                self.timing.train(blocks, self.rx_tones)
+                blocks.clear()
             blocks.append((yield from self._window()))
-        mean = {k: sum(b[k] for b in blocks) / len(blocks) for k in self.rx_tones}
+        mean = (self.timing.train(blocks, self.rx_tones) if self.timing else
+                {k: sum(b[k] for b in blocks) / len(blocks) for k in self.rx_tones})
         q = {k: mean[k] / reverb[k] for k in self.rx_tones}
         lag = sum(q[k + 1] * q[k].conjugate() for k in self.rx_tones if k + 1 in q)
         boundary = round(-math.atan2(lag.imag, lag.real) * self.n / (2 * math.pi)) % self.n
@@ -415,6 +592,8 @@ class Endpoint:
         tones lost in the noise do not swamp the decision."""
         ref, w = self.reverb_rx, self.weight
         top = sum(w[k] * (z[k] * ref[k].conjugate()).real for k in ref)
+        if self.timing:
+            self.timing.observe(z, ref, w, 1 if top >= 0 else -1)
         return top / sum(w[k] * abs(ref[k]) ** 2 for k in ref)
 
     def _read_bits(self, count):
@@ -438,7 +617,10 @@ class Endpoint:
             sent = msg.medley(self.rx_dir, i, self.rx_tones, nsc=self.nscds if self.rx_dir == 'down' else 32)
             if self.rx_dir == "down" and self.fixed_pilot:
                 sent[self.pilot] = complex(1, 1)
-            for k, z in (yield from self._symbol()).items():
+            received = yield from self._symbol()
+            if self.timing:
+                self.timing.observe(received, sent, self.weight)
+            for k, z in received.items():
                 errors[k] += abs(z - sent[k]) ** 2
             if i + 1 >= 64:
                 self.snr = {k: 10 * math.log10(2 * (i + 1) / max(e, 1e-30)) for k, e in errors.items()}
@@ -458,7 +640,11 @@ class Endpoint:
         table, order, snrm = receiver_tables(self.snr, set(self.rx_tones), nsc, margin_db, bimax,
                                              coded, pilot, one_bit=self.config.one_bit)
         if self.config.choose_params is not None:
-            return self.config.choose_params(self.rx_dir, self.snr, table, coded)
+            chosen = self.config.choose_params(self.rx_dir, self.snr, table, coded)
+            # A rate-trimming policy may have zeroed all unused tones.
+            if pilot is not None and not chosen.table[pilot-1].gain:
+                chosen = replace(chosen, table=chosen.table[:pilot-1]+(table[pilot-1],)+chosen.table[pilot:])
+            return chosen
         bits = {i: e.bits for i, e in enumerate(table, 1)}
         try:
             l = trellis.data_bits(bits, order) if coded else sum(bits.values())
@@ -480,19 +666,80 @@ class Endpoint:
         delineator.on_cell = on_cell
         deframer = pmstc.Receiver(params.framing, {0: delineator.push})
         self.report = deframer.reports[0]
+        self.olr.rx = params
+        if self.config.auto_sra is not None:
+            self.olr.auto = olr.Adapt(self.config.auto_sra, params)
+        mapper = trellis.encode_bits if params.trellis else gdmt_data.map_bits
+        measure = self.config.bitswap or self.config.sra
         self._delineator = delineator
         decode = trellis.decode_bits if params.trellis else gdmt_data.unmap_bits
+        pilot = self.pilot if self.rx_dir == 'down' else None
+        sync = msg.sync_bins(self.rx_dir, params.table, pilot=pilot)
+        sync.pop(pilot, None)  # Fixed pilot does not reverse on SS-SEGUE.
+        energy = sum(self.weight[k]*abs(v)**2 for k, v in sync.items())
         while True:
+            errors = {}
+            initial = params
+            for _ in range(68):
+                z = yield from self._symbol()
+                if self.olr.rx_next:
+                    self.olr.advance(False, self.rx_data, deframer)
+                    params = self.olr.rx
+                data = decode(z, params.table, params.order)
+                if measure or self.timing:
+                    # Reconstruct from our own decisions, never the far transmitter.
+                    points = mapper(data, params.table, params.order)
+                    if self.timing:
+                        if pilot is not None:
+                            points[pilot] = 1+1j
+                        self.timing.observe(z, points, self.weight)
+                    if measure:
+                        for k, value in points.items():
+                            errors[k] = errors.get(k, 0.)+abs(value-z[k])**2
+                deframer.symbol(data)
+                if deframer.messages or self.olr.pending:
+                    self.olr.messages(deframer.messages, self.rx_data)
+                self.cells = delineator.user_cells
+                self.rx_data += 1
             z = yield from self._symbol()
-            deframer.symbol(decode(z, params.table, params.order))
-            self.cells = delineator.user_cells
+            # A late arrival rotates bin k by -2πk·lag/N. Evaluate all
+            # integer delays with one inverse transform, including SS-SEGUE.
+            cross = {k: self.weight[k]*z[k]*v.conjugate() for k, v in sync.items()}
+            corr = dmt.synthesize(cross, 1., self.n)
+            radius = self.profile.prefix
+            lag = max(range(-radius, radius+1), key=lambda i: abs(corr[i]))
+            score = corr[lag]
+            power = sum(self.weight[k]*abs(z[k])**2 for k in sync)
+            if not energy or abs(score) < .5*energy or score**2 < .64*energy*power:
+                self.sync_misses += 1
+                self.sync_run_missed += 1
+            else:
+                self.sync_run_missed = 0
+                if lag:
+                    self.pos += lag
+                    self.sync_shift += lag
+                    self.sync_adjustments += 1
+                elif self.timing:
+                    self.timing.observe(z, sync, self.weight, 1 if score > 0 else -1)
+                if (score < 0) != self.sync_inverted:
+                    self.sync_changes += 1
+                    self.sync_inverted = score < 0
+                    self.olr.flag_rx()
+            self.rx_sync += 1
+            if measure:
+                valid = not self.sync_run_missed and not lag and initial is params
+                if valid:
+                    self.olr.snr = {k: 10*math.log10(136*(params.table[k-1].gain/512)**2/max(error, 1e-30))
+                                    for k, error in errors.items() if params.table[k-1].bits}
+                self.olr.observe(valid, self.config.bitswap)
 
 
 class Central(Endpoint):
     side = "C"
 
     def __init__(self, config, line_out, line_in):
-        self.c_msg1 = msg.CMsg1(tarsnrm=round(10 * config.margin_db), ca_medley=config.ca_medley)
+        self.c_msg1 = msg.CMsg1(tarsnrm=round(10 * config.margin_db), ca_medley=config.ca_medley,
+                               ra_mode=3 if config.sra else 2)
         self.c_fmt = msg.CMsgFmt(r_reverb1=config.long_reverb, c_reverb4=config.long_reverb,
                                  r_quiet4=config.r_quiet4, blackout=bool(config.blackout))
         self.c_pcb = msg.CMsgPcb(hook=msg.HOOK_NOT_CAPABLE, blackout=frozenset(config.blackout))
@@ -626,6 +873,7 @@ class Remote(Endpoint):
     side = "R"
 
     def __init__(self, config, line_out, line_in):
+        self.dac_locked = False
         self.r_msg1 = msg.RMsg1(ca_medley=config.ca_medley)
         # Without C-TREF during R-ECT the ATU-R must ask for the long C-REVERB4 (8.13.4.2.7).
         self.r_fmt = msg.RMsgFmt(r_reverb1=config.long_reverb,
@@ -654,6 +902,7 @@ class Remote(Endpoint):
         self.tx_tones = tuple(k for k in self.tx_tones if k not in c_pcb.blackout)
         long_r1 = c_fmt.r_reverb1 or self.r_fmt.r_reverb1
         long_c4 = c_fmt.c_reverb4 or self.r_fmt.c_reverb4
+        self.dac_locked = bool(self.config.loop_timing and self.timing and self.timing.acquired is not None)
         yield from self._unprefixed("R-REVERB1", 592 if long_r1 else 272)
         yield from self._quiet("R-QUIET4", 512 * c_fmt.r_quiet4)
         yield from self._wait("R-REVERB2", self._reverb, "c_reverb2", HANDOVER, 432, 15888)
@@ -733,6 +982,7 @@ class Remote(Endpoint):
         yield from self._segue1(15936 + 576 + (1024 if long_c4 else 256) + 64)
         c_msg1 = msg.parse_msg1(msg.CMsg1, (yield from self._read_bits(LEN_MSG1["C"])), "C-MSG1")
         self.learnt("c_msg1", c_msg1)
+        self.olr.sra = self.config.sra and c_msg1.ra_mode == 3
         self.learnt("c_reverb5")
         yield from self._hunt("C-SEGUE2", 218 + LEN_MSG1["R"] + 64)
         yield from self._medley(msg.len_medley(c_msg1, self.r_msg1))
@@ -760,18 +1010,68 @@ class Result:
     central: Central
     remote: Remote
     symbols: int
+    handshake: Callable = None
 
     @property
     def showtime(self):
         return all(e.state and e.state.endswith("SHOWTIME") for e in (self.central, self.remote))
 
+    def retrain(self, limit=30000):
+        """Cold activation on the existing channels. The caller owns any retries."""
+        c, r = self.central, self.remote
+        down, up = c.line_out, r.line_out
+        down.restart()
+        up.restart()
+        return activate(replace(c.config, packets=[]), replace(r.config, packets=[]),
+                         down, up, 1, limit, self.handshake)
+
+    def set_clock_ppm(self, ppm):
+        """Bench rate change without resetting either ADC cursor or receiver loop."""
+        c, r = self.central, self.remote
+        if not c.line_in.wire:
+            raise ValueError('start the call with a nonzero clock offset')
+        # Anchor both affine time maps at the same physical instant.
+        remote_time = c.line_in.wire.arrived(c.tx_time)
+        c.line_in.wire.set_rate(ppm, c.tx_time)
+        r.line_in.wire.set_rate(ppm, remote_time)
+
+    def step(self):
+        """Advance one transmitted symbol on the earlier ATU's sample clock."""
+        c, r = self.central, self.remote
+        wire = c.line_in.wire
+        central_time = wire.arrived(c.tx_time) if wire else c.tx_time
+        if central_time <= r.tx_time:
+            c.step()
+        else:
+            launch = r.tx_time
+            r.step()
+            if r.dac_locked:
+                # Apply the ATU-R's recovered period to its DAC at launch.
+                # Preserve elapsed wire time on both sides of the change.
+                down = r.line_in.wire
+                period = down.period+r.timing.rate
+                if period != down.scale:
+                    instant = down.arrived(launch)
+                    down.steer(period, launch)
+                    wire.steer(1/period, instant)
+        c.pump()
+        r.pump()
+        self.symbols += 1
+
 
 def initialize(*, metres=1500, gauge=26, noise_psd=-125.0, delay=1500, reverse_delay=None,
-               central=None, remote=None, seed=1, showtime_symbols=400, limit=30000, profile=PROFILE):
+               central=None, remote=None, seed=1, showtime_symbols=400, limit=30000, profile=PROFILE,
+               clock_ppm=0., handshake=None):
     """Run both ATUs until each has decoded `showtime_symbols` of far SHOWTIME
     (or delivered all far packets), or `limit` symbols pass."""
-    loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
     central, remote = central or Config(), remote or Config()
+    down, up = open_lines(central, remote, profile, metres, gauge, noise_psd, delay, reverse_delay, seed, clock_ppm)
+    return activate(central, remote, down, up, showtime_symbols, limit, handshake)
+
+
+def open_lines(central, remote, profile, metres, gauge, noise_psd, delay, reverse_delay, seed, clock_ppm):
+    """Create the physical pair once for one or more activation attempts."""
+    loop = g9961.Loop(f"{gauge} AWG {metres} m", [("section", gauge, metres)]) if metres else None
     if (profile.tones not in (256, 512) or profile.spacing != 4312.5 or profile.prefix != profile.tones//8
             or not profile.upstream or max(profile.upstream) >= 32 or not profile.downstream
             or min(profile.downstream) < 32):
@@ -779,16 +1079,22 @@ def initialize(*, metres=1500, gauge=26, noise_psd=-125.0, delay=1500, reverse_d
     down = StreamLine("down", loop, delay, noise_psd, seed, central.tx_psd, profile)
     up = StreamLine("up", loop, delay if reverse_delay is None else reverse_delay, noise_psd,
                     seed + 1, remote.tx_psd, profile)
+    if clock_ppm:
+        for line in (down, up):
+            line.wire = clock.Wire(clock_ppm, line is up, line.delay)
+    return down, up
+
+
+def activate(central, remote, down, up, showtime_symbols, limit, handshake=None):
+    if handshake is not None:
+        central, remote = replace(central), replace(remote)
+        handshake(down, up, central, remote)
     c = Central(central, down, up)
     r = Remote(remote, up, down)
-    symbols = 0
-    while symbols < limit and not (_finished(c, r, showtime_symbols) and _finished(r, c, showtime_symbols)):
-        e = min((c, r), key=lambda x: x.tx_time)
-        e.step()
-        c.pump()
-        r.pump()
-        symbols += 1
-    return Result(c, r, symbols)
+    result = Result(c, r, 0, handshake)
+    while result.symbols < limit and not (_finished(c, r, showtime_symbols) and _finished(r, c, showtime_symbols)):
+        result.step()
+    return result
 
 
 def _finished(rx, tx, showtime_symbols):
@@ -826,7 +1132,8 @@ def main():
                   f"SNRM {p.snrm / 10:.1f} dB, {path}, net {float(path.net_rate()) / 1e6:.3f} Mbit/s")
         if e.report:
             good = sum(x == y for x, y in zip(e.showtime_packets, other.config.packets))
-            print(f"  receives: {e.report}, {good}/{len(other.config.packets)} packets")
+            print(f"  receives: {e.report}, {good}/{len(other.config.packets)} packets, "
+                  f"{e.rx_data} data + {e.rx_sync} sync symbols ({e.sync_misses} missed)")
     print(f"{result.symbols} symbols simulated; SHOWTIME: {result.showtime}")
 
 

@@ -84,10 +84,38 @@ python3 annex_c_bench.py --continuous --r-ack1 --clock-ppm=-50
 
 The upstream report shows the remote starting from a 50 ppm G.hs estimate and the central receiver measuring a **residual of −0.15 ppm** after the trim. The run takes about 100 seconds. See the [regional notes](../../specs/REGIONAL.md#clocks-and-sample-coverage) for the full set of feedback sources.
 
+## ADSL2 and ADSL2+: two free-running clocks or a steered transmitter
+
+The [file bench](adsl-files.md) starts after mode selection by default. `--ghs` or [automatic fallback](adsl-files.md#automatic-mode-fallback) starts with A43 instead. A nonzero `--clock-ppm` runs the remote crystal at that offset from the exchange from the first quiet samples, not just in SHOWTIME. Add `--loop-timing` to drive the remote transmitter from the recovered downstream period. Compare:
+
+```sh
+python3 -m tools.adsl_files --mode 2+ --clock-ppm 55
+python3 -m tools.adsl_files --mode 2+ --clock-ppm 55 --loop-timing
+python3 -m tools.adsl_files --mode 2 --clock-ppm 40 --no-clock-recovery
+```
+
+With the default 1,500 m loop and **longer files** (102,400 bytes down and 101,655 up, generated as in the [automatic rate test](adsl-files.md#automatic-rate-changes-as-noise-rises-and-falls)), the two receivers measured:
+
+| ADSL2+ remote transmitter | Downstream estimate at R | Upstream estimate at C | Failed RS words |
+|---|---:|---:|---:|
+| Free running | +55.002 ppm | −55.000 ppm | 0 |
+| Steered | +55.000 ppm | +0.002 ppm | 0 |
+
+Both runs verified the files. The upstream reading is the **residual** after steering, not the remote crystal's original error. At 4.416 MS/s, 55 ppm amounts to about 243 samples per second. The short ADSL2 control without recovery failed to detect C-COMB2 even at +40 ppm. These are seeded simulations, not limits on real crystals or interoperability results.
+
+### From COMB to payload
+
+1. The [wire sampler](../../adsl2_clock.py) synthesizes the channel output at four times the line sampling frequency. Eight-point interpolation at fractional ADC times resolves tones close to Nyquist. Adjacent symbols share one bounded sample history. White noise is added on the ADC grid. The simulated clock ratio sets physical sample times and the order of transmitter steps, not the receiver estimates.
+2. Each [receiver](../../adsl2_init.py) fits phase slopes on the stronger tones of 64 repeated COMB windows unless it already has a frequency correction from the longer G.hs measurement. With loop timing, the ATU-R starts steering its DAC at R-REVERB1, before the upstream equalizer measurement. [G.992.3 (04/2009)](https://www.itu.int/rec/T-REC-G.992.3/en) §8.13.4.2.3 requires loop timing before the final 512 symbols of C-TREF1. The bench models a period tie at symbol boundaries, not a hardware PLL or proof of meeting every acquisition deadline.
+3. The first 64 of 128 REVERB windows refine frequency; the last 64 measure the channel after that correction. This matters when the upstream DAC changes rate. Averaging all 128 before applying the trim gave 1,222.7 instead of 1,330.5 kbit/s upstream in the steered example. Rotating a completed FFT can fix a common timing displacement but cannot remove leakage that occurred **within** the FFT window.
+4. Known training signals, local decisions remapped to constellation points, the fixed downstream pilot and sync markers supply feedback. The receiver weights phase slope by learned channel power. A small correction to phase and period is separate from [recovering deleted samples](adsl-files.md#recover-from-a-sample-slip). `peak accepted error` excludes observations rejected by the timing loop.
+
+The [clock tests](../../test_adsl2_clock.py) also move the remote oscillator from +40 to −20 ppm in steps of 1 ppm every 20 data symbols, then transfer two files without resetting the connection. Use `session.call.set_clock_ppm(ppm)` on a clocked session to change the physical oscillator. The zero-offset default retains the original shared-clock fast path. A cold retrain restarts acquisition and the sample-time origin; this is not phase-continuous holdover through a disconnect.
+
 ## Bench limits
 
-- The G.dmt Annex A and B bench doesn't tie the ATU-R's DAC to its ADC. Both receivers interpolate digitally against a free-running transmitter, so the ATU-C also tracks a full offset. Only the Annex C bench models loop timing.
-- The interpolator samples an ideal transmitted waveform. The bench doesn't model jitter, temperature drift or a crystal that wanders during a run.
+- The G.dmt Annex A and B bench doesn't tie the ATU-R's DAC to its ADC. Both receivers interpolate digitally against a free-running transmitter, so the ATU-C also tracks a full offset. For G.dmt, the Annex C bench models loop timing. ADSL2/2+ has the separate option above.
+- The interpolator samples an ideal transmitted waveform. There is no stochastic jitter or physical temperature model. The ADSL2/2+ driver can impose explicit rate changes.
 - The ±100 ppm limit is the bench's, not the standard's: G.992.1 allows each end ±50 ppm.
 
 ## References

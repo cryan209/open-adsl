@@ -82,13 +82,9 @@ PROFILES = {'2+': phy.G992_5_A, '2': phy.G992_3_A, 'L1': phy.G992_3_L1, 'L2': ph
 ADSL2_CAP = Capability(16000, 16, (224,), False)
 
 
-def trial(field, metres=500, delay_ms=8, noise=-140, seed=1, adaptive_r=False, guard=False, *,
-          mode='2+', one_bit=False):
+def receiver_policy(mode, cap, raw, *, delay_ms=8, adaptive_r=False, guard=False):
+    """Build a PARAMS policy from the selected ATM profile and decoded capability."""
     profile = PROFILES[mode]
-    if mode != '2+' and field is not None:
-        raise ValueError('ADSL2+ capability field is not valid for G.992.3')
-    cap = Capability.decode(field) if mode == '2+' else ADSL2_CAP
-    raw = {}
 
     def choose(direction, snr, table, coded):
         if coded:
@@ -106,6 +102,18 @@ def trial(field, metres=500, delay_ms=8, noise=-140, seed=1, adaptive_r=False, g
             return msg.Params(table, tuple(range(1, len(table)+1)), False, None, success=msg.NOT_FEASIBLE)
         entries, order, snrm = trim(table, snr, framing.bits)
         return msg.Params(entries, order, False, framing, snrm)
+
+    return choose
+
+
+def trial(field, metres=500, delay_ms=8, noise=-140, seed=1, adaptive_r=False, guard=False, *,
+          mode='2+', one_bit=False):
+    profile = PROFILES[mode]
+    if mode != '2+' and field is not None:
+        raise ValueError('ADSL2+ capability field is not valid for G.992.3')
+    cap = Capability.decode(field) if mode == '2+' else ADSL2_CAP
+    raw = {}
+    choose = receiver_policy(mode, cap, raw, delay_ms=delay_ms, adaptive_r=adaptive_r, guard=guard)
 
     def endpoint(direction):
         pdus = [ppp.packet(1492, i, reverse=direction == 'up') for i in range(2)]

@@ -49,6 +49,14 @@ def reverb(direction, tones):
     return qam4_bins(reverb_bits(direction), tones)
 
 
+def sync_bins(direction, table, *, pilot=None, inverted=False):
+    """G.992.3 §§8.7, 8.8.1.2: gain-scaled SS-REVERB or SS-SEGUE."""
+    gains = {k: row.gain/bitloading.UNITY for k, row in enumerate(table, 1) if row.gain}
+    pattern = reverb(direction, gains)
+    sign = -1 if inverted else 1
+    return {k: gain*(1+1j if k == pilot else sign*pattern[k]) for k, gain in gains.items()}
+
+
 @lru_cache(maxsize=None)
 def _prbs9():
     """dn = 1 for n = 1..9, dn = dn-4 xor dn-9: period 511 (8.13.5.1.4)."""
