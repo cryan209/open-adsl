@@ -11,7 +11,7 @@ class Rate1Expiry:
     counter_command: int
 
 
-def expire_rate1_timer(exchange, itf, timer, compare):
+def expire_rate1_timer(exchange, itf, compare):
     """Deliver the first compare from the modeled symbol counter.
 
     The state machine itself has not been cold-booted. Use its documented
@@ -21,24 +21,19 @@ def expire_rate1_timer(exchange, itf, timer, compare):
     """
     pilot, irq = exchange.pilot, exchange.irq
     n = pilot.native
-    bank, rd = irq.bank, irq.rd
     vm = n.cpu
-    force_counter_port = 0x130
     caps = n._r32(itf + 8)
     relocation = n._call(0xBCF0, caps + 0x10, 24)
     before = len(irq.events)
-    saved_bytes = [(relocation, bytes(vm.mem_read(relocation, 16))),
-                   (timer + 0xE4, bytes(vm.mem_read(timer + 0xE4, 8)))]
+    saved = bytes(vm.mem_read(relocation, 16))
     try:
-        n._w32(timer + 0xE4, bank)
-        n._w32(timer + 0xE8, force_counter_port // 2)
         n._call(0xBDDC, relocation)
         with irq.installed(itf):
             if irq.rd(0x12A) != 128:
                 raise RuntimeError("Nokia exchange did not arm the first-rate timer")
             irq.poll(True)
             irq.deliver("R-RATES1 compare")
-            command = rd(force_counter_port)
+            command = irq.rd(0x206)
             if command != 0x8000:
                 raise RuntimeError("Nokia timer callback did not request a counter reload")
             irq.poll(True)
@@ -46,8 +41,7 @@ def expire_rate1_timer(exchange, itf, timer, compare):
                 raise RuntimeError("masked timer posted a duplicate event")
             return Rate1Expiry(compare, len(irq.events) - before, command)
     finally:
-        for a, buf in saved_bytes:
-            vm.mem_write(a, buf)
+        vm.mem_write(relocation, saved)
 
 
 class RateExchange:
@@ -115,7 +109,7 @@ class RateExchange:
         # completed selection/setup, and the post-send DSP transitions.
         jumps = {0x2B54E: 0x2B56E, 0x2B582: 0x2B58C, 0x2B596: 0x2B59E,
                  0x2B5AA: 0x2B5B2,
-                 0x2B4C6: 0x2B4DC}
+                 0x2B4C6: 0x2B4CE}
         try:
             n._w32(slot, reply)
             for pc in (*jumps, builder, 0x2B4B0):

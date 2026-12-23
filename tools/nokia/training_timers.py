@@ -90,7 +90,11 @@ class TimedPilot(NativePilotMonitor):
         if self.deadline is None:
             raise RuntimeError("no pending pilot timer")
         self.samples_seen += N
-        self.elapsed += 1  # bench assumption: one RTOS tick per unprefixed symbol
+        if self.boot_receiver is not None:
+            self.boot_receiver.quiet_periods += 1
+            if not self.boot_receiver.advance_grid():
+                return False
+        self.elapsed += 1  # Standalone checkpoints assume one tick per symbol.
         if self.elapsed < self.deadline:
             return False
         self.deadline = None
@@ -108,6 +112,8 @@ class TimedPilot(NativePilotMonitor):
         active = bool(n.cpu.mem_read(self.training + 0x20, 1)[0])
         if active != (self.deadline is not None):
             raise RuntimeError("Nokia pilot state disagrees with timer rearm")
+        if self.boot_receiver is not None and not active and not self.boot_receiver.quiet_complete():
+            raise RuntimeError("booted receiver did not release the pilot timer")
         if not active and hasattr(self, "supervisor"):
             self.supervisor.advance(1)
         return not active

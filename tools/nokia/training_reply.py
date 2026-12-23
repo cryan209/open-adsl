@@ -1,7 +1,7 @@
 """Capture Nokia G.dmt training replies through the firmware transmit FIFO."""
 from dataclasses import dataclass
 from math import sqrt
-from struct import pack
+from struct import pack, unpack
 
 from bitloading import decode
 from gdmt_messages import bytes_to_bits, check_crc
@@ -15,8 +15,7 @@ def _transmit(n, itf, reply, builder, count, expected_timer=None, dispatcher=Non
     """Run the builder with one word of FIFO space per simulated drain."""
     from unicorn import UC_HOOK_MEM_WRITE
 
-    queue, control, data, timer = (n._alloc(size) for size in (0x20, 4, 4, 0xF4))
-    registers = dispatcher.sachem.timer_fields if dispatcher else n._alloc(8)
+    queue, control, data = (n._alloc(size) for size in (0x20, 4, 4))
     slots = [(itf + off, n._r32(itf + off)) for off in (0xEC, 0xC0, 0xF0)]
     words = []
 
@@ -31,21 +30,23 @@ def _transmit(n, itf, reply, builder, count, expected_timer=None, dispatcher=Non
         event = dispatcher.sachem.rx.queue if dispatcher else n._alloc(0x28)
         n._w32(itf + 0xF0, event)
         n._w32(itf + 0xEC, queue)
-        n._w32(itf + 0xC0, timer)
         n._w32(queue + 8, control)
         n._w32(queue + 0x10, data)
-        # Logical timer fields, not physical hardware addresses.
-        for i, off in enumerate((0xA4, 0xB0, 0xC8)):
-            n.cpu.mem_write(timer + off, pack("<IIHH", registers, i, 0, 0xFFFF))
-        n.cpu.mem_write(timer + 0x98, pack("<IIHH", registers, 3, 0, 0xFFFF))
-        n.cpu.mem_write(timer + 0xE4, pack("<II", control + 2, 0))
         if dispatcher:
             dispatcher.exchange.send(builder, reply)
+            fields = dispatcher.sachem.burst_fields()
         else:
+            # Isolated builder checkpoints have no supervisor or DSTU.
+            timer, registers = n._alloc(0xF4), n._alloc(8)
+            n._w32(itf + 0xC0, timer)
+            for i, off in enumerate((0xA4, 0xB0, 0xC8, 0x98)):
+                n.cpu.mem_write(timer + off, pack("<IIHH", registers, i, 0, 0xFFFF))
+            n.cpu.mem_write(timer + 0xE4, pack("<II", control + 2, 0))
             n._call(builder, reply)
+            fields = unpack("<3H", n.cpu.mem_read(registers, 6))
         if builder == 0x2E1F4 and n.cpu.mem_read(event + 0x25, 3) != pack("<BH", 1, 11):
             raise RuntimeError("missing native adaptive event request")
-        if expected_timer and n.cpu.mem_read(registers, 6) != pack("<3H", *expected_timer):
+        if expected_timer and fields != tuple(expected_timer):
             raise RuntimeError("unexpected native training timer programming")
         if len(words) != 1:
             raise RuntimeError(f"{builder:#x} did not fill the single-word FIFO")
@@ -56,7 +57,7 @@ def _transmit(n, itf, reply, builder, count, expected_timer=None, dispatcher=Non
         # Check each word against it *before* its first symbol goes out.
         wire = bytes(n.cpu.mem_read(reply + 0x14, 2 * count))
 
-        def drain():
+        def drain(wire=wire):
             for index in range(count):
                 if len(words) != index + 1 or pack("<H", words[index]) != wire[2 * index:2 * index + 2]:
                     raise RuntimeError(f"{builder:#x} FIFO mismatch at word {index}")
@@ -79,7 +80,8 @@ def _transmit(n, itf, reply, builder, count, expected_timer=None, dispatcher=Non
         if dispatcher:
             # The first word is already in the hardware latch.
             words_left = int.from_bytes(n.cpu.mem_read(queue + 0x18, 2), "little")
-            dispatcher.sachem.queue(builder, drain(), timer, words_left + 1)
+            fifo = drain()
+            dispatcher.sachem.queue(builder, fifo, fields, words_left + 1)
         else:
             for _ in drain():
                 pass
@@ -107,6 +109,20 @@ def _rms_gain(rows):
     return round(sqrt(sum(g*g for g in gains) / len(gains)))
 
 
+def adjust_pilot(cpu, reply, pilot):
+    base = reply + 0x14
+    raw = bytes(cpu.mem_read(base, 510 * 2))
+    if any(raw[1::2]):
+        raise RuntimeError("unexpected Nokia R-B&G builder layout")
+    rows = decode("r", raw[::2])
+    entry = rows[pilot - 1]
+    if entry.bits or not entry.gain:
+        raise RuntimeError("expected a dedicated Nokia pilot")
+    gain = _rms_gain(rows)
+    cpu.mem_write(base + 4 * (pilot - 1), pack("<HH", (gain & 15) << 4, gain >> 4))
+    return entry.gain
+
+
 def capture_reply(probe, reference, pilot):
     from unicorn import UC_HOOK_CODE
 
@@ -117,17 +133,9 @@ def capture_reply(probe, reference, pilot):
         nonlocal original_gain
         # At 0x2dd50 the builder has packed one octet per halfword.
         # 0x2dd5e will call the guest CRC routine over these 510 octets.
-        base = reply + 0x14
-        raw = bytes(cpu.mem_read(base, 510 * 2))
-        if original_gain is not None or cpu.reg_read(n.arm.UC_ARM_REG_R7) != reply or any(raw[1::2]):
+        if original_gain is not None or cpu.reg_read(n.arm.UC_ARM_REG_R7) != reply:
             raise RuntimeError("unexpected Nokia R-B&G builder layout")
-        rows = decode("r", raw[::2])
-        entry = rows[pilot - 1]
-        if entry.bits or not entry.gain:
-            raise RuntimeError("expected a dedicated Nokia pilot")
-        original_gain = entry.gain
-        gain = _rms_gain(rows)
-        cpu.mem_write(base + 4 * (pilot - 1), pack("<HH", (gain & 15) << 4, gain >> 4))
+        original_gain = adjust_pilot(cpu, reply, pilot)
 
     slots = tuple((itf + off, n._r32(itf + off)) for off in (0x68, 0x70))
     try:
@@ -150,17 +158,41 @@ def capture_reply(probe, reference, pilot):
                     n.cpu.hook_del(hook)
             if probe.rms_pilot and original_gain is None:
                 raise RuntimeError("Nokia R-B&G builder missed the pilot correction")
-        if words[::2] != words[1::2]:
-            raise RuntimeError("R-B&G firmware banks differ")
-        wire = bytes(NativeMedley._pair_swap(b) for b in words[::2])
-        check_crc(bytes_to_bits(wire), "native R-CRC5")
-        table = decode("r", wire[:-2])
-        return ReplyCapture(wire, table, table[pilot-1].gain, _rms_gain(table),
-                            all(a == b for k, (a, b) in enumerate(zip(table, reference), 1) if k != pilot),
-                            original_gain if original_gain is not None else table[pilot-1].gain)
+        return decode_reply(words, reference, pilot, original_gain)
     finally:
         for address, original in slots:
             n._w32(address, original)
+
+
+def decode_reply(words, reference, pilot, original_gain):
+    if words[::2] != words[1::2]:
+        raise RuntimeError("R-B&G firmware banks differ")
+    wire = bytes(NativeMedley._pair_swap(b) for b in words[::2])
+    check_crc(bytes_to_bits(wire), "native R-CRC5")
+    table = decode("r", wire[:-2])
+    return ReplyCapture(wire, table, table[pilot-1].gain, _rms_gain(table),
+                        all(a == b for k, (a, b) in enumerate(zip(table, reference), 1) if k != pilot),
+                        original_gain if original_gain is not None else table[pilot-1].gain)
+
+
+def boot_rate(device, adaptive):
+    """Decode and clock the offer already queued by the booted rate task."""
+    from gdmt_messages import R_MSG_RA, R_MSG2, parse_pattern, value_of
+
+    boot = device.boot_medley
+    builder, count, header, split, label = (
+        (0x2E1F4, 15, R_MSG_RA, 96, "R-MSG-RA") if adaptive else
+        (0x2E030, 9, R_MSG2, 48, "R-MSG2"))
+    banks = bytes(boot.modem.dsp.tx_fifo)
+    if len(banks) != count * 2 or banks[::2] != banks[1::2]:
+        raise RuntimeError(f"inconsistent booted {label} banks")
+    wire = bytes(NativeMedley._pair_swap(b) for b in banks[::2])
+    bits = bytes_to_bits(wire)
+    report = header.decode(check_crc(bits[:split], label), label)
+    option = parse_pattern(value_of(check_crc(bits[split:], label)), allow_none=adaptive)
+    fields = device.burst_fields()
+    device.queue(builder, boot.reply_words(fields, builder), fields, count)
+    return (wire, report), option
 
 
 def capture_rate2(probe, option, required_bits, attenuation):
@@ -246,7 +278,6 @@ def capture_rate_ra(probe, option, attenuation):
 
 def capture_rate1(messages):
     """Run the original builder and drain its transmit FIFO one word at a time."""
-    from gdmt_messages import PREFIX, R_MSG1, decode_c_rates, encode_r_rates1
     from .training_messages import select_itu_gdmt
 
     if not messages.checks or not messages.checks[-1].accepted:
@@ -266,13 +297,19 @@ def capture_rate1(messages):
             select_itu_gdmt(n, caps)
         reply = n._call(0x15F38, 0, itf)
         wire = _transmit(n, itf, reply, 0x2DDB4, 29, (90, 3, 160), messages.dispatcher)
-        if wire[:4] != PREFIX:
-            raise RuntimeError("invalid native R-RATES1 prefix")
-        bits = bytes_to_bits(wire)
-        check_crc(bits[32:400], "native R-CRC1")
-        header = R_MSG1.decode(check_crc(bits[400:], "native R-CRC2"), "R-MSG1")
-        if wire[4:48] != encode_r_rates1(decode_c_rates(messages.checks[-1].payload[4:124])):
-            raise RuntimeError("native R-RATES1 does not echo the accepted upstream offers")
-        return wire, header
+        return decode_rate1(wire, messages.checks[-1].payload)
     finally:
         n._w32(cap_slot, original)
+
+
+def decode_rate1(wire, payload):
+    from gdmt_messages import PREFIX, R_MSG1, decode_c_rates, encode_r_rates1
+
+    if wire[:4] != PREFIX:
+        raise RuntimeError("invalid native R-RATES1 prefix")
+    bits = bytes_to_bits(wire)
+    check_crc(bits[32:400], "native R-CRC1")
+    header = R_MSG1.decode(check_crc(bits[400:], "native R-CRC2"), "R-MSG1")
+    if wire[4:48] != encode_r_rates1(decode_c_rates(payload[4:124])):
+        raise RuntimeError("native R-RATES1 does not echo the accepted upstream offers")
+    return wire, header

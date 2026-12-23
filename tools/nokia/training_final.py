@@ -35,6 +35,11 @@ class NativeFinalMessages:
 
     def __init__(self, messages):
         self.messages = messages
+        if messages is None:
+            # 2230 Annex A TX range observed from the channel getters.
+            self.plan = range(7, 30)
+            self.checks = []
+            return
         self.native = n = messages.native
         self.itf = n._r32(messages.message + 4)
         self.checks = []
@@ -59,7 +64,8 @@ class NativeFinalMessages:
             lo, hi = self._tone_range(self.tx)
             if not 1 <= lo <= hi <= 31:
                 raise RuntimeError("invalid Annex A TX carrier range")
-            return range(lo, hi + 1)
+            self.plan = range(lo, hi + 1)
+            return self.plan
         finally:
             n._w32(mode, saved)
             n.cpu.hook_del(hook)
@@ -132,38 +138,49 @@ class NativeFinalMessages:
                 self.checks.append(FinalCheck(cause))
                 raise MessageError(f"Nokia rejected final training: {cause}")
             payload = bytes(n.cpu.mem_read(buf, count * 2))[::2]
-            raw = decode("c", payload[9:71])
-            lo, hi = self._tone_range(tx)
-            if not 1 <= lo <= hi <= len(raw):
-                raise RuntimeError("invalid upstream carrier plan from firmware")
-            # The original TX channel only has rows for its usable carrier
-            # range. Keep the CRC-validated wire entries outside that range.
-            table = list(raw)
-            rows = n.cpu.mem_read(n._r32(tx + 0x78), (hi - lo + 1) * 8)
-            for k, (active, bits, _, _, correction) in enumerate(iter_unpack("<BBBBf", rows), lo):
-                # The native rows store amplitude as dB relative to MEDLEY.
-                gain = round(UNITY * 10**(correction / 20)) if active else 0
-                table[k-1] = Entry(bits, gain)
-                if table[k-1] != raw[k-1]:
-                    raise MessageError(f"Nokia C-B&G diverged from its checked payload at tone {k}: {table[k-1]} vs {raw[k-1]} ({correction:.6g} dB)")
-            backup = tuple(name for name, start, stop in (
-                ("C-MSG2", 0, 6), ("C-RATES2", 6, 9), ("C-B&G", 9, 73)
-            ) if payload[start:stop] != bytes(
-                NativeMedley._pair_swap(w & 0xFF) for w in words[start:stop]))
-            u16 = lambda offset: unpack("<H", n.cpu.mem_read(tx + offset, 2))[0]
-            msg = dict(option=(down_option, u16(0x48) + 1), attenuation=u16(0x56),
-                       margin=n.cpu.mem_read(tx + 0x5D, 1)[0] // 2, bmax=u16(0x52))
             if self.messages.dispatcher:
                 self.messages.dispatcher.supervisor.tx = tx
                 # The runtime mapper calls the same carrier-range getters
                 # again. Keep the Annex A plan that allocated the TX rows
                 # (already so in dispatch, where the firmware is in mode 4).
                 original_annex &= ~0x200
-            self.checks.append(FinalCheck("accepted", backup, (lo, hi), payload))
-            return msg, tuple(table)
+            return self._checked(n.cpu, tx, payload, words, down_option, *self._tone_range(tx))
         finally:
             for hook in hooks:
                 n.cpu.hook_del(hook)
             n._w32(caps + 0x220, original_annex)
             n._w32(itf + 0x74, original_tx)
             n.cpu.mem_write(rx + 0x48, original_opt)
+
+    def booted(self, boot, words, down_option):
+        if boot.final_outcome != "accepted":
+            self.checks.append(FinalCheck(boot.final_outcome))
+            if boot.final_outcome == "no upstream option":
+                return {"option": None}, None
+            raise MessageError(f"Nokia rejected final training: {boot.final_outcome}")
+        return self._checked(boot.modem.cpu, boot.tx_channel, boot.final_payload, words,
+                             down_option, self.plan.start, self.plan.stop - 1)
+
+    def _checked(self, cpu, tx, payload, words, down_option, lo, hi):
+        raw = decode("c", payload[9:71])
+        if not 1 <= lo <= hi <= len(raw):
+            raise RuntimeError("invalid upstream carrier plan from firmware")
+        # The original TX channel only has rows for its usable carrier
+        # range. Keep the CRC-validated wire entries outside that range.
+        table = list(raw)
+        rows = cpu.mem_read(unpack("<I", cpu.mem_read(tx + 0x78, 4))[0], (hi - lo + 1) * 8)
+        for k, (active, bits, _, _, correction) in enumerate(iter_unpack("<BBBBf", rows), lo):
+            # The native rows store amplitude as dB relative to MEDLEY.
+            gain = round(UNITY * 10**(correction / 20)) if active else 0
+            table[k-1] = Entry(bits, gain)
+            if table[k-1] != raw[k-1]:
+                raise MessageError(f"Nokia C-B&G diverged from its checked payload at tone {k}: {table[k-1]} vs {raw[k-1]} ({correction:.6g} dB)")
+        backup = tuple(name for name, start, stop in (
+            ("C-MSG2", 0, 6), ("C-RATES2", 6, 9), ("C-B&G", 9, 73)
+        ) if payload[start:stop] != bytes(
+            NativeMedley._pair_swap(w & 0xFF) for w in words[start:stop]))
+        u16 = lambda offset: unpack("<H", cpu.mem_read(tx + offset, 2))[0]
+        msg = dict(option=(down_option, u16(0x48) + 1), attenuation=u16(0x56),
+                   margin=cpu.mem_read(tx + 0x5D, 1)[0] // 2, bmax=u16(0x52))
+        self.checks.append(FinalCheck("accepted", backup, (lo, hi), payload))
+        return msg, tuple(table)

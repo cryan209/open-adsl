@@ -141,16 +141,7 @@ class BigiProbe:
                 raise RuntimeError("unexpected firmware carrier plan")
             self.count = hi - lo + 1
             for k in range(lo, hi + 1):
-                db = snr.get(k)
-                if k == pilot or db is None:
-                    error = 0   # no measurement
-                elif not isfinite(db):
-                    raise ValueError(f"invalid SNR for carrier {k}")
-                else:
-                    error = max(1, round(ERROR_REFERENCE * 10**(-max(0, min(db, 120)) / 10)))
-                for offset, word in ((0x2006+8*k, error >> 24),
-                                     (0x2800+4*k, (error >> 8) & 0xFFFF),
-                                     (0x2802+4*k, (error & 0xFF) << 8)):
+                for offset, word in error_words(k, pilot, snr.get(k)):
                     n.cpu.mem_write(self.bus + offset, pack("<H", word))
             def q4_snapshot():
                 return unpack(f"<{self.count}h", n.cpu.mem_read(n._r32(r + 0x78), self.count * 2))
@@ -211,8 +202,7 @@ class BigiProbe:
             n.cpu.mem_write(tone_rows, baseline)
 
     def _fit(self, data_bits, coded, tone_rows, address, saved, baseline, target):
-        from bitloading import Entry, UNITY, trellis_overhead
-        from psd import gsync
+        from bitloading import trellis_overhead
 
         n, r = self.n, self.channel
         # Capability 21 makes the original allocator add its own trellis
@@ -238,14 +228,7 @@ class BigiProbe:
             loaded = sum(row[1] != 0 for row in rows)
             needed = data_bits + (trellis_overhead(loaded) if coded else 0)
             if gross == needed:
-                result = [Entry() for _ in range(255)]
-                for tone, (_, bits, gain, _, _) in enumerate(rows, first):
-                    if bits:
-                        # The firmware gain field uses signed 1/16 dB.
-                        q9 = round(UNITY * 10 ** (gain / 320))
-                        result[tone - 1] = Entry(bits, q9)
-                result[pilot - 1] = Entry(0, round(gsync(result) * UNITY))
-                result = tuple(result)
+                result = self._allocation(rows, first, pilot)
                 if self.capture_rbg:
                     from .training_reply import capture_reply
                     self.reply = capture_reply(self, result, pilot)
@@ -254,6 +237,39 @@ class BigiProbe:
                 break
             target = needed
         raise RuntimeError("native Bigi did not fit the selected downstream bit count")
+
+    @staticmethod
+    def _allocation(rows, first, pilot):
+        from bitloading import Entry, UNITY
+        from psd import gsync
+
+        result = [Entry() for _ in range(255)]
+        for tone, (_, bits, gain, _, _) in enumerate(rows, first):
+            if bits:
+                # The firmware gain field uses signed 1/16 dB.
+                q9 = round(UNITY * 10 ** (gain / 320))
+                result[tone - 1] = Entry(bits, q9)
+        result[pilot - 1] = Entry(0, round(gsync(result) * UNITY))
+        return tuple(result)
+
+    @staticmethod
+    def boot_fit(device, data_bits, coded):
+        from bitloading import trellis_overhead
+        from .training_reply import R_BIGI_BUILD, decode_reply
+
+        boot = device.boot_medley
+        if not boot.tone_rows or len(boot.tone_rows) != 218 * 8:
+            raise RuntimeError("booted receiver has no matching downstream allocation")
+        rows = list(iter_unpack("<BBhhh", boot.tone_rows))
+        loaded = sum(bool(row[1]) for row in rows)
+        gross = sum(row[1] for row in rows)
+        if gross != data_bits + (trellis_overhead(loaded) if coded else 0):
+            raise RuntimeError("booted allocation disagrees with negotiated bit budget")
+        reference = BigiProbe._allocation(rows, 38, 64)
+        boot.reply = decode_reply(boot.bits_gains, reference, 64, boot.original_gain)
+        fields = device.burst_fields()
+        device.queue(R_BIGI_BUILD, boot.reply_words(fields, R_BIGI_BUILD), fields, 512)
+        return reference
 
 
 class NativeCapacity:
@@ -282,10 +298,20 @@ class NativeCapacity:
     def fit(self, data_bits, margin, coded):
         return self.probes[margin].fit(data_bits, coded)
 
-
     def wire_reply(self, margin):
         """Return the FIFO payload including its firmware-generated CRC."""
         reply = self.probes[margin].reply
         if reply is None or not reply.data_tones_match:
             raise RuntimeError("native R-B&G did not match the selected data allocation")
         return reply.wire, reply.table
+
+def error_words(k, pilot, db):
+    """Pack normalized FEQ error for one measured tone."""
+    if k == pilot or db is None:
+        error = 0
+    elif not isfinite(db):
+        raise ValueError(f"invalid SNR for carrier {k}")
+    else:
+        error = max(1, round(ERROR_REFERENCE * 10**(-max(0, min(db, 120)) / 10)))
+    return ((0x2006 + 8*k, error >> 24), (0x2800 + 4*k, (error >> 8) & 0xffff),
+            (0x2802 + 4*k, (error & 0xff) << 8))

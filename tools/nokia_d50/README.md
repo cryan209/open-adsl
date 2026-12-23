@@ -1611,10 +1611,308 @@ interleaved profile is supported.
 The modeled comparator checks the previous downstream mux bytes
 against the received CRC-8. A mismatch sets an internal latch until
 the next upstream indicator word, where selector 1 sends active-low
-IB8. No separate latch address has been identified. The transfer
-does not start the statistics IRQ probe or read snapshot 0x3f65c.
-The independent test of the 0x15a68 handler uses inferred interval
-counter 0x541a and IRQ 0x148 bit 4.
+IB8. No separate latch address has been identified. FEBE generation
+remains independent of the statistics handler and snapshot 0x3f65c.
+
+#### R04 statistics IRQ timing
+
+The state transition at 0x2cbae writes state 9 before calling 0x2ce5c.
+At 0x2ce70 it calls 0x159c8 with the object at interface +0x80.
+The native indicator bench runs that part of the startup routine after
+the final 50-tick timer, skipping the surrounding services. The isolated
+setup trace saw just one SACHEM write, 0x0010 to mask 0x14a. The 8
+passed to 0x11914 is stored in the subscription record at 0x11950.
+There is no interval programmed by this registration. Shutdown at
+0x2ceda calls 0x15e80 to remove the subscription.
+
+The first 0x15a68 callback clears object +0x71 and returns before
+reading the statistics bank. The bench injects that first interrupt
+immediately after SHOWTIME. Later callbacks read 0x541a into +0x6c
+and conditionally add it to +0x0e. The isolated test seeds 9 during
+the inhibited callback, then supplies 0, 1, 0 and 5. The four reads
+give a cumulative 6. This shows that the handler accepts batches.
+It cannot establish how often hardware delivers them.
+
+The adjacent call at 0x2ce7a starts the alarm monitor. Its timer
+registration at 0x2b8bc passes 500 ticks and Thumb callback 0x2b8f5.
+That monitor reads 0x542c and 0x542e. Its timer and the statistics
+subscription are independent.
+
+#### SpeedTouch Home hardware seconds
+
+The strongest evidence for a **one-second statistics IRQ** comes from
+the [Alcatel SpeedTouch Home 2.8.1 images](../../docs/LEGACY-ADSL-ARCHIVES.md).
+Their SACHEM debug code counts each accepted callback as one hardware
+second. The PM and BER reports have separate enables and counters.
+Each enabled path increments its own count by one and passes the count
+directly to a format string labelled `measured time = %u hardware s.`.
+Both reporting thresholds initialize to 60. A 500 ms callback would
+double the displayed time unless another layer divided the events.
+
+The first expanded ADNT stream contains big-endian i960 instruction
+words. See the [GNU i960 decoder](https://gnu.googlesource.com/binutils-gdb/%2B/refs/heads/msnyder-checkpoint-072509-branch/opcodes/i960-dis.c)
+for the `addo` and compare-and-branch encodings.
+Offsets below are file offsets. The callback and format pointers
+in this trace use a bias of 0x117000 for GSV7 and GV8B and 0x517000 for
+KHDS. GV8B and KHDS share the relevant code layout.
+
+| Checkpoint | GSV7 | GV8B / KHDS |
+| --- | --- | --- |
+| Subscribe 0x148 bit 4, mode 8 (argument setup) | 0x567d4 | 0x65aa0 |
+| Callback with initial inhibit | 0x567f0 | 0x65ac0 |
+| CRC register literals 0x5418 / 0x541a | 0x56874 / 0x568a8 | 0x65b7c / 0x65bc8 |
+| BER status base 0xc0c | 0x56c20 | 0x661ac |
+| Call into report accumulator | 0x56d94 → 0x37360 | 0x66394 → 0x41b60 |
+| PM increment / format pointer | 0x374a0 / 0x37538 | 0x41ca0 / 0x41d38 |
+| BER increment / format pointer | 0x37888 / 0x37bc8 | 0x42088 / 0x423d8 |
+
+The fast BER branch also labels its excluded count `Resynch seconds`
+at 0x37c7c / 0x42484. This supports a resynchronization interpretation
+for the corresponding R04 counter. It does not establish standardized
+unavailable seconds. The three builds are related, and none measures
+the M1122 clock directly. Retain the 500 ms override for comparison.
+
+**Comparison with Nokia R04.** The subscription and dispatch paths
+agree on how to deliver the statistics IRQ. No software divide-by-two
+step was found. Addresses below refer to the same expanded streams
+as above and the Nokia slot-1 Thumb image.
+
+| Operation | GSV7 | GV8B / KHDS | R04 |
+| --- | --- | --- | --- |
+| Subscribe | 0x4fd70 | 0x5d080 | 0x11914 |
+| Set the local mask bit | 0x59220 | 0x69160 | 0x1713c |
+| Dispatch one pending bit | 0x50170 | 0x5d4d0 | 0x11afc |
+| Post message 0x106 | 0x48bc0 | 0x55180 | 0x11018 |
+| Main mask setter | 0x503c0 | 0x5d800 | 0x11be0 |
+| Sync period setter | 0x59d70 | 0x6aba0 | 0x17800 |
+
+* Subscription saves mode 8 in the handler record. It checks pending
+  enabled events, then sets bit 4 at status + 2 (0x14a). On SpeedTouch
+  the pending scan and normal IRQ scan call the same dispatcher.
+* The dispatcher tests mode bits 1, 2 and 4 (numbered from zero).
+  All three are clear in 0x08. This queues the callback and bypasses
+  both one-shot removal and masking. The initial inhibit in the
+  callback discards only the first event. The R04 test checks that
+  each of the next three events reads 0x541a and leaves 0x14a armed.
+* Both use main masks 0x0c7c and 0x0df2 and the same 127/127,
+  68/127 and 68/68 RX/TX sync settings. The RX output shaper has
+  the same 57634.32 constant. SpeedTouch compares the interleaved
+  product against 53 at 0x5aed0 / 0x6c1e0 where R04 uses 106.
+  This changes a flag in 0xc06, the word following the rate divider
+  at 0xc04. There is no observed connection to the IRQ mask or cadence.
+
+The agreement strengthens the one-second inference. Neither the
+physical SACHEM timebase nor the behavior of undocumented control
+bits can be verified from these paths alone.
+
+`test_speedtouch_home_pm` checks the image hashes, subscription, dispatch,
+mask and sync settings, shaper constants, register
+literals, relative call target, increments, thresholds and report arguments
+statically. It does not execute the i960 code.
+
+```sh
+DSL_CPE_FIXTURES=specs/pdfs/dsl-cpe/local python -m unittest test_speedtouch_home_pm
+```
+
+#### D50 DMT4F and DMT4FI hardware seconds
+
+The R11.1.0 PowerPC line-card drivers have separate clocks for SACHEM
+reports and port management. The PM callback, polling routine, debug
+accumulator and watchdog handler have identical instruction bytes in
+`Dmt4f.o` and `Dmt4fi.o` before relocation. Addresses below are DMT4F
+.text offsets unless indicated.
+
+* `Pm::updateCounters` at `0x4994c` (DMT4FI `0x49000`) skips the first
+  callback when PM+0x70 is set. It reads the fast CRC count at `0x5418`
+  and adds it to the halfword at PM+0x0c. `Pm::defCounterPoll` at
+  `0x49ea0` copies 48 bytes starting at PM+8 without resetting them.
+* The callback calls `DebugSubsystem::updatePerformanceCounters` at
+  `0x49e80`. With reporting enabled, `0x2f59c–0x2f5b8` increments
+  debug+0x1bc once and compares it with debug+0x1c0. The default is
+  60 at `0x2e5a0`. The formatted report uses that count as hardware
+  seconds at `0x2f634` and reads the CRC total separately at `0x2f6dc`.
+* In steady state `lcmIntraModMsgsHandle` rearms the watchdog for
+  `sysClkRateGet()` ticks at `0x79fd4–0x79fec`. The initial arm at
+  `0x79b50` uses ten times that delay. `pgOneSecWDTimerHandle`
+  increments LCM+0x1fc at `0x7ad90–0x7ad9c`. The handler tests this
+  field modulo 900 at `0x7a074` and calls `pgPMHandle` at `0x7a090`.
+  No SACHEM callback count enters that test. The comparison with 59
+  at `0x762e0` belongs to `prtSupTestWDTimerHandle`, which arms a
+  60-second test watchdog for longer durations.
+
+`test_nokia_d50_pm.py` runs both guest callbacks and the separate
+watchdog increment and modulo test. It resolves the PM register calls,
+supplies one CRC error per superframe, emulates the poll's memcpy and
+captures the report before storage and printing. The comparison below
+assumes ideal steady-state host ticks, alignment immediately after the
+inhibited callback and inclusion of an IRQ exactly at the endpoint.
+
+| Supplied IRQ period | Duration of 60 samples | Accepted by 900 s | Complete reports | Samples pending |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 ms | 60.00 s | 900 | 15 | 0 |
+| 59 superframes (1003 ms) | 60.18 s | 897 | 14 | 57 |
+
+Both streams pass through unchanged. The debug counter does not
+compensate for drift at the host boundary. The test runs the paths
+separately and does not model queue delays or measure either clock on
+silicon. A 15-minute bin on its own cannot establish the IRQ period.
+
+```sh
+D50_ROM_DIR=specs/pdfs/dsl-co/local/nokia-d50 python3 -m unittest test_nokia_d50_pm
+```
+
+#### DMT4F CPE statistics and CRC suppression
+
+The CPE object has a shorter callback (0x4d0 bytes versus 0x554).
+The start, callback, poll and two CRC suppression functions have
+identical bytes before relocation across R5.1.2, R9.1.3 and 11.1.0.
+`test_dmt4f_cpe_statistics` executes 11.1.0. Addresses below are
+`Dmt4f_cpe.o` .text offsets.
+
+* `Pm::start` at `0x36e58` clears PM+0x70, sets PM+0x71 and
+  subscribes to status `0x148`, bit 4, mode 8. The first callback
+  at `0x36f74` clears +0x71 and returns. Later callbacks accumulate
+  samples directly, with no network-side debug report call.
+* `cmdNotCorruptCrc` at `0x1ce8c` sets the ignore flag at PM+0x70
+  through `0x374b0`. `cmdNotEndCrc` at `0x1cec0` clears it through
+  `0x374bc`. The separate request path at `0x1ce30` controls the
+  framer's CRC generation. No timer determines the ignore interval.
+* With the flag set, `0x5418` still reaches PM+0x66 but skips the
+  fast total at PM+0x0c. For the revision field above `0x1a02`,
+  `0x541a` likewise reaches PM+0x6c but skips PM+0x0e. At or below
+  that revision the branch at `0x37058` uses a channel field instead.
+  With the flag set and samples 5 and 7, the poll returns 0 and 7
+  for field 7, then 0 and 0 for field 8 in a fresh run.
+* The host rearms its periodic watchdog for 15 OS ticks at `0x3ce0`.
+  On the active path, `0x1938` checks the low two bits of the state
+  manager's invocation count and calls `xcvrGetChipCounterData` when
+  they equal 3. `Pm::defCounterPoll` at `0x37444` copies 48 bytes
+  from PM+8. Neither a poll nor the independent 900-tick management
+  gate at `0x60750` establishes the IRQ period.
+
+For a hardware experiment, verify that CRC suppression is clear
+before using host totals. The emulator supplies one fast CRC error
+per superframe after the inhibited and suppressed samples. Across
+17 accepted callbacks the native poll preserves 1000 errors for the
+one-second input and 1003 for the fixed-59 input. These results test
+the counter path only. Neither input is selected by the CPE driver.
+
+#### One second or a fixed superframe count?
+
+The [R04 DSTU trace](../nokia/README.md#dstu-showtime-schedules)
+shows both directions settling on 68 data frames per superframe.
+The schedule swaps program zero in both compare fields. Neither
+the trace nor the identified schedule counts reveal how many
+superframes the statistics block accumulates before raising an IRQ.
+
+The report code establishes the nominal unit. The physical divider
+remains unknown. In GV8B/KHDS the PM and BER command handlers copy
+the parsed durations into the callback thresholds at 0x47eec and
+0x481d8 (GSV7 0x3e260 and 0x3e410). The separate periodic debug
+timer multiplies seconds by 1000 at 0x4732c (GSV7 0x3dcf0).
+The BER calculation uses observed cells and 384 payload bits per
+cell at 0x42304 (GSV7 0x37af4). None of those operations calibrates
+the hardware interval against a count of data frames.
+
+The [SACHEM design in WO1999067911A2](https://patents.google.com/patent/WO1999067911A2/en)
+gives 58 as the maximum per-second count in its ADSL_Performance
+description. The management application polls modem software and
+also exposes free-running counters. This is a reason to test 58,
+but it does not specify the IRQ divider. At 17 ms per superframe,
+58 is the truncated average and 59 is the nearest integer.
+
+The [EP1280375A2 loopback patent](https://patents.google.com/patent/EP1280375A2/en)
+repeats that management interface. Table 12 defines byte 3 as a count
+of interleaved near-end CRC failures by superframe. Its stated ceiling
+of 58 cannot distinguish the clocks. With continuous errors and no
+inhibition, both a fixed 59 and a one-second clock can produce 59.
+Even the quoted approximate 18-minute wrap time fits both. At one
+error per 17 ms superframe, 65,536 errors take 18.57 minutes with
+either batching scheme. This is overlapping documentation, not an
+independent measurement.
+
+The DMT Symbol Timing Unit descriptions in the
+[ST70235A](https://manuals.plus/m/4ec2e14a9d8005d244ccedaa24417029db6294d80e51d734912d51f9c8af16d9.pdf#page=13)
+and [MTC20455](https://datasheet.octopart.com/MTC20455MB-I-STMicroelectronics-datasheet-181245622.pdf#page=15)
+datasheets describe a hierarchy of sample, symbol and sync counters.
+The sync counter supplies hyperframe timing. The deframer sections
+describe CRC event counters separately. Neither sheet specifies a
+59-sync rollover or connects that rollover to the statistics IRQ.
+These are related designs, not a register specification for R04.
+
+In the ITeX 1483 object, `Dstu::getSymbCnt` (0x1c420) and
+`Dstu::getSyncCnt` (0x1c3d0) select TX 0x212/0x214 and RX 0x252/0x254.
+`test_nokia_itex_pm` checks the register arguments in both builds.
+The three direct getter relocations for the sync count are in
+`BsRx::txBsReq`, `BsTx::checkSwap` and `ReceiveSoc::sendCompleteMessage`.
+The add of 47 at 0x12dac is for bitswap scheduling.
+`test_runtime_crc_irq_and_indicator` watches all four registers
+from R04 PM construction through subscription, inhibit and three
+accepted IRQs. No guest reads occur. This excludes a software test
+of those registers in the replay, leaving the hardware source open.
+
+The bench starts with zero phase after the inhibited callback.
+For a time-based period it posts at the first completed RX sync on
+or after each deadline. These are model predictions.
+
+| Clock | Period | First six sample syncs | Samples after 1000 syncs |
+| --- | --- | --- | --- |
+| Time-based | 1000 ms | 59, 118, 177, 236, 295, 353 | 17 |
+| 58 superframes | 986 ms | 58, 116, 174, 232, 290, 348 | 17 |
+| 59 superframes | 1003 ms | 59, 118, 177, 236, 295, 354 | 16 |
+| 60 superframes | 1020 ms | 60, 120, 180, 240, 300, 360 | 16 |
+
+For the D50 ROM/OAM probe use `--training --native-rbg --superframes 354`
+and compare the default with `--statistics-superframes 59`. The probe
+prints the first 17 sample syncs. The ARM regression supplies one CRC
+anomaly per sync to distinguish the interval sizes in the guest reads.
+
+For a physical check, count RX syncs between 18 consecutive statistics
+edges (17 intervals) on a stable line. A nominal one-second clock spans
+1000 syncs with a mixture of 58 and 59. A fixed 59 spans 1003, all
+intervals equal. Capture at IRQ assertion where possible to exclude
+modem task scheduling latency. This distinguishes the candidate
+clocks without relying on the phase of the first event.
+
+#### Timing evidence from the ITeX Linux objects
+
+Both archived 2.4.16 drivers use the same subscription, startup inhibit
+and CRC registers as R04. The table gives 1483 x86 offsets in `.text`.
+Add 0x150 for the matching code in 1577.
+
+| Code | Observation |
+| --- | --- |
+| `Pm::start` 0x248fa | Sets the inhibit and subscribes to 0x148 bit 4 with mode 8. |
+| `Pm::updateCounters` 0x2493c | The first call clears the inhibit and returns. |
+| 0x249a6 and 0x24a0f | Each read from 0x5418 (fast) or 0x541a (interleaved) above 27 increments a consecutive-interval byte at interface +0x144 or +0x145. A smaller or equal value clears it. |
+| `Fm::start` 0xdb3b and `ISR_xtm_startmsgtimer` 0x2c784 | The alarm callback requests 500 units. The timer multiplies by 1000 before adding the microsecond timestamp. |
+| `Fm::updateDefectsBitmap` 0xe277 | Near-end LOS increments the run at interface +0x11c. A clear sample resets it. |
+| `checkLinkStatus` 0x922d | Reports failure for five consecutive high CRC samples on the active path or ten LOS samples. `amsw_timeout` polls this at 0xa8e4. |
+
+With one CRC per path per 17 ms superframe, five consecutive intervals
+of at least 28 errors require at least 140 CRC opportunities. A single
+superframe per interval cannot explain this policy. The ten LOS samples
+represent five nominal seconds. **If the two thresholds target the same
+duration**, five CRC samples imply one second per statistics interrupt.
+A 500 ms interval could also accommodate 28 errors. The drivers do not
+establish equal durations or the SACHEM oscillator phase. R04 lacks these
+ITeX streak checks, so the emulator does not apply the ITeX retrain policy.
+
+Run the x86 branch tests against both pinned objects with
+
+```sh
+DSL_CPE_FIXTURES=specs/pdfs/dsl-cpe/local python -m unittest test_nokia_itex_pm
+```
+
+The native R04 bench defaults to `--statistics-period-ms 1000`.
+Use 500 to test the shorter hypothesis or 17 for one IRQ per RX sync.
+The clock advances by 17 ms per received superframe, including erasures,
+starting with the first sync after state 9. The first one-second sample
+arrives at sync 59. The bench carries the 3 ms remainder forward.
+At each deadline it presents the accumulated CRC errors at 0x541a and
+raises 0x148 bit 4. It compares the sum of the guest samples at +0x6c
+plus pending errors against the comparator total. Short runs leave the
+partial interval pending. FEBE transmission does not wait for the IRQ.
 
 Repeating the four eight-superframe transfers reproduced the table
 and byte counts above. In a negative control, changing TX 0x51e to
@@ -1622,6 +1920,47 @@ and byte counts above. In a negative control, changing TX 0x51e to
 same downstream mismatch then produced FF FF FF and zero D50 FEBE,
 triggering the expected probe count failure. This checks the modeled
 routing dependency. Physical SACHEM selector behavior remains unverified.
+
+#### ITeX BER status and R04 interval counts
+
+The archived 1483 utility `itexconfig` gives the clearest names.
+`show_dsl_line` prints the near-end interleaved and fast rows using
+the format at 0x804e2c0. Its last field is labelled BER. The loads at
+0x804aa24 and 0x804aa71 select report offsets +0x14 and +0x16.
+These are raw 16-bit readings. The utility applies no rate conversion.
+
+| Near-end path | Status bit 15 | BER word | ITeX PM inverted flag | Report offset | ARM running sum | ARM included / excluded samples |
+| --- | --- | --- | --- | --- | --- | --- |
+| Fast | 0xc0c | 0xc0e | +0x3c | +0x16 | 0x3f614 | 0x3f668 / 0x3f66c |
+| Interleaved | 0xc10 | 0xc12 | +0x52 | +0x14 | 0x3f640 | 0x3f670 / 0x3f674 |
+
+In 1483, `Pm::updateCounters` at 0x24d33–0x24dc2 reads both pairs.
+The relocation at 0x24dab names `BERActive`. When it equals one,
+the routine copies both readings into the report regardless of the
+flags. `Pm::defCounterPoll` at 0x24dd0 copies PM bytes [0x0c, 0x3c),
+excluding both flags. Add 0x150 for 1577. `test_nokia_itex_pm` runs
+the relocated register helpers and report copy for all four bit
+combinations in both objects.
+
+R04 uses the same report order. With 123 and 456 injected into the
+two BER words, `test_arm_statistics_interval_accounting` observes
+both values in every report. Only a clear bit allows the corresponding
+value into the running sum at 0x5e44. A set bit therefore acts as a
+BER sample exclusion flag. Neither driver identifies what asserts
+it, and the excluded interval counts have no demonstrated UAS or
+seconds semantics.
+
+**Measurement setup.** In 1483, `Pm` binds descriptors for 0x5400 and
+0xc0c at 0x2470f and 0x24721. `RxTcLayer` also binds 0xc0c at 0x285d1.
+The immediate 0xc0c at 0x151d1 is EOC transmit data. The 16-bit
+`BERActive` symbol is in .bss. `Pm::start` sets it to one at 0x2484a
+and subscribes to 0x148 bit 4. `Pm::stop` unsubscribes and clears it
+at 0x24e11. The test watches guest writes across the SACHEM aperture
+in both builds during start up to subscription, the BER read and
+report paths, and stop around the external unsubscribe call. None of
+these paths writes a measurement interval. The corresponding
+[ARM setup trace](../nokia/README.md#ber-measurement-setup) covers
+the guest's actual interrupt subscription and line configuration.
 
 #### R04 selector and latch probes
 
@@ -1651,7 +1990,7 @@ slots. In particular, bits 8:6 selecting frame 34 remains a hypothesis.
 0x1d78c with a seeded queue sends the data and count to 0x500 and
 0x508 through 0x1d75c. Neither initialization word changed in this test.
 `test_runtime_crc_irq_and_indicator` watches guest writes across the
-modeled SACHEM bank (0x0000–0x54ff) during three statistics interrupts.
+modeled SACHEM bank (0x0000–0x54ff) during three single-comparison statistics interrupts.
 The samples were 0, 1, 0 with no guest bank writes. These probes
 do not establish a CPU-visible FEBE latch or rule out an internal
 hardware connection or another interrupt path.

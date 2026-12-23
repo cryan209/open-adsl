@@ -24,6 +24,465 @@ class NokiaTrainingTests(unittest.TestCase):
 
         return NativePilot(NativeHandshake(self.image))
 
+    def test_router_ethernet(self):
+        from struct import pack
+        from tools.nokia.wrapper import boot_wrapper
+        from tools.nz_pppoa import checksum
+
+        router = bytes.fromhex("020000000011")
+        peer = bytes.fromhex("020000000002")
+        dst, src = bytes((192, 0, 2, 1)), bytes((192, 0, 2, 2))
+        cfg = (b"system\r\neth\r\n ip address 192.0.2.1 255.255.255.0\r\n"
+               b"vcc1\r\nvcc2\r\nvcc3\r\nvcc4\r\nvcc5\r\nvcc6\r\nvcc7\r\nvcc8\r\nvbridge\r\nmngtvcc\r\ncommon\r\n")
+        raw = (Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()
+        boot = (Path(ROM_DIR) / "1-Bxxxx110.R01").read_bytes()
+        host = boot_wrapper(raw, boot=boot, board_selector=0x21, board_config=1,
+                            startup_cfg=cfg, mac=router).host
+        self.assertIn(b"Nokia Mrouter", host.console.output)
+        modem = host.modem
+        modem.activate()
+        modem.advance(100)
+        link = modem.host_link
+        lan = link.ethernet
+        arp = bytes.fromhex("0806000108000604")
+        lan.send(b"\xff" * 6 + peer + arp + b"\x00\x01" + peer + src + bytes(6) + dst)
+        modem.advance(50)
+        self.assertIn((peer + router + arp + b"\x00\x02" + router + dst + peer + src).ljust(60, b"\0"),
+                      lan.outgoing)
+        # Exercise both 16-entry rings across wrap, including short/odd payloads.
+        replies = []
+        for seq in range(20):
+            data = pack(">HH", 0x1122, seq) + bytes(range(17 + seq))
+            icmp = b"\x08\0\0\0" + data
+            ip = pack(">BBHHHBBH", 0x45, 0, len(icmp) + 20, seq, 0, 64, 1, 0) + src + dst
+            ip = ip[:10] + pack(">H", checksum(ip)) + ip[12:]
+            lan.send(router + peer + b"\x08\0" + ip + icmp[:2] + pack(">H", checksum(icmp)) + data)
+            modem.advance(20)
+            replies.append(data)
+        modem.advance(100)
+        actual = []
+        for frame in lan.outgoing:
+            if frame[:14] != peer + router + b"\x08\0":
+                continue
+            ip = frame[14:34]
+            self.assertEqual((ip[9], ip[12:], checksum(ip)), (1, dst + src, 0))
+            icmp = frame[34:14 + int.from_bytes(ip[2:4], "big")]
+            self.assertEqual((icmp[:2], checksum(icmp)), (bytes(2), 0))
+            actual.append(icmp[4:])
+        self.assertEqual(actual, replies)
+        self.assertEqual((lan.received, lan.events), (21, 0))
+        vm = link.exceptions.vm
+        self.assertEqual(int.from_bytes(vm.mem_read(0x406ed8, 4), "big"), 21)
+        self.assertEqual(int.from_bytes(vm.mem_read(0x406f00, 4), "big"), lan.sent)
+
+    def test_uploaded_receiver_startup(self):
+        from gdmt_init import Profile
+        from tools.nokia.wrapper import boot_wrapper
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import StartupReceiver
+        from tools.nokia.training import run
+
+        raw = (Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()
+        boot = (Path(ROM_DIR) / "1-Bxxxx110.R01").read_bytes()
+        handoff = boot_wrapper(raw, board_selector=0x21, boot=boot, board_config=0, monitor_input=b"mo\rexit\r")
+        self.assertEqual((handoff.entry, handoff.stack), (0x2000, 0x7ffff0))
+        self.assertEqual(handoff.reloads, (125000, 125000))
+        host = handoff.host
+        self.assertEqual((host.pc, host.boot_version, host.flash_ids), (0x12b350, 2, (0x89, 0xaa) * 2))
+        self.assertFalse(host.console.input)
+        self.assertIn(b"Nokia Mboot", host.console.output)
+        self.assertIn(b"mon-a>exit\r\n", host.console.output)
+        self.assertIn(b"entry-in-self-extr       0x00270104\r\n", host.console.output)
+        self.assertIn(b"Nokia Mbridge", host.console.output)
+        self.assertIn(b"login-id: ", host.console.output)
+        host.console.runtime_input.extend(b"X")
+        self.assertGreater(host.ticks, 0)
+        self.assertGreater(host.syscalls, 62)
+        self.assertEqual(host.commands[:4], (0x8001, 0x91, 0x691, 0x41))
+        self.assertEqual(host.commands[4:], (0x8001, 0x8001, 0x851, 0x41, 0x641, 0x341, 0x91))
+        upload = host.upload
+        self.assertEqual((upload.slot, upload.batches, upload.settings), (1, (3, 541), (2, 2)))
+        self.assertEqual(upload.diagnostic.status, 0x82)
+        self.assertEqual(upload.modem, self.image)
+        quiet = StartupReceiver(Modem(upload.modem, mailbox=upload.mailbox))
+        for _ in range(1200):
+            self.assertFalse(quiet((0.0,) * 256))
+        self.assertGreater(quiet.modem.dsp.windows, 3)
+
+        from tools.nokia.modem import MAILBOX
+        self.assertEqual(host.modem.cpu.mem_read(MAILBOX, 1), b"\x03")
+        self.assertEqual(host.modem.cpu.mem_read(MAILBOX + 0x4a, 3), b"\x01\x00\x00")
+        receiver = StartupReceiver(host.modem)
+        writes = []
+        store_word = receiver.modem.dsp.write
+
+        def record_row(offset, value):
+            if receiver.power_at and offset in (6, 14) and value & 0xc000 == 0x8000:
+                writes.append((receiver.modem.ticks, offset, value & 0x3fff))
+            store_word(offset, value)
+
+        receiver.modem.dsp.write = record_row
+        from tools.nokia.modem_dsp import Sachem
+        startup = Sachem()
+        advance = receiver.advance_grid
+
+        def capture_startup():
+            if receiver.quiet_periods == 1:
+                startup.memory[:] = receiver.modem.dsp.memory
+            return advance()
+
+        receiver.advance_grid = capture_startup
+        from unicorn import UC_HOOK_CODE
+        decoded = []
+
+        def observe_octet(cpu, address, size, data):
+            decoded.append(cpu.reg_read(receiver.modem.arm.UC_ARM_REG_R1))
+
+        receiver.modem.cpu.hook_add(UC_HOOK_CODE, observe_octet, begin=0x24840, end=0x24840)
+        down = bytes(range(256))
+        up = down[::-1]
+        from unittest.mock import patch
+        profile = Profile(aal5_down=(down,), aal5_up=(up,), showtime_superframes=64,
+                          eoc_script=(("read", 0),))
+        with patch("tools.nokia.ghs.NativeHandshake", side_effect=AssertionError("second ARM CPU")):
+            result, pilot = run(upload.modem, remote_tones_detector=receiver, profile=profile,
+                                native_dispatch=True, rms_pilot=True, native_indicators=True)
+        self.assertTrue(result.showtime, result.trace[-20:])
+        self.assertEqual(result.downstream["aal5_packets"], (down,))
+        self.assertEqual(result.upstream["aal5_packets"], (up,))
+        self.assertEqual(result.oam["C"]["eoc"], [(("read", 0), b"\x0f\x00ALCB\x00\x00")])
+        self.assertEqual(receiver.windows, [(117, 128, 32), (154, 128, 32),
+                                            (167, 128, 16), (470, 64, 16)])
+        self.assertEqual((receiver.pilot_at, receiver.monitor_at), (3005, 3009))
+        self.assertEqual(receiver.pilot_callbacks, [3159, 3459, 3759])
+        self.assertTrue(receiver.quiet_complete())
+        self.assertEqual(receiver.quiet_periods, 3234)
+        self.assertEqual(receiver.modem.dsp.windows, 9)
+        self.assertEqual(receiver.modem.dsp.sampled, set(range(38, 256)))
+        self.assertEqual(receiver.analysis_windows, [(855, 3957, 16), (1407, 4085, 256),
+                                                     (5076, 4936, 256)])
+        self.assertEqual([period for period, _ in receiver.analysis_events], [1152, 4736, 6272])
+        self.assertEqual(sorted(row for t, port, row in writes if t == 4936 and port == 6),
+                         list(range(256, 512)))
+        self.assertEqual(sorted(row for t, port, row in writes if t == 5222 and port == 14),
+                         list(range(2048, 2176)))
+        self.assertEqual((receiver.reverb_at, receiver.power_at), (3885, 3944))
+        self.assertEqual(receiver.power_periods, 256)
+        dsp = receiver.modem.dsp
+        self.assertEqual((receiver.tx_done_at, receiver.showtime_at), (10250, 10300))
+        self.assertEqual(receiver.state, 9)
+        self.assertEqual(host.console.rx_irqs, 1)
+        self.assertIn(b"login-id: X", host.console.output)
+        link = receiver.modem.host_link
+        self.assertTrue(any(command == 0x31 and tick > receiver.showtime_at
+                            for tick, command in link.commands))
+        self.assertIn(0x13, link.replies)
+        self.assertIn(0x12, link.replies)
+        self.assertGreater(receiver.modem.ticks, receiver.showtime_at + 1000)
+        self.assertEqual(receiver.modem.output_events, [(10499, 0x8000), (10999, 0)])
+        self.assertEqual(receiver.statistics_samples, [0])
+        self.assertEqual(receiver.statistics_samples, pilot.supervisor.statistics.samples)
+        receiver.statistics_irq(7)
+        self.assertEqual(receiver.statistics_samples[-1], 7)
+        self.assertEqual(dsp.word(0x541a), 0)
+        self.assertEqual((dsp.word(0x20e), dsp.word(0x24e)), (68, 68))
+        self.assertEqual((dsp.word(0x102), dsp.word(0x12a)), (0xdf2, 0xc0))
+        for side, base in (("rx", 0x1400), ("tx", 0x3800)):
+            words = pilot.supervisor.maps[side]
+            self.assertEqual(words, tuple(dsp.word(base + 2*i) for i in range(len(words))))
+        from struct import unpack_from
+        for side, address, count in (("rx", 0x3f0e8, 45), ("tx", 0x3f50c, 37)):
+            self.assertEqual(pilot.supervisor.programs[side],
+                             unpack_from(f"<{count}H", upload.modem, address + 2))
+        self.assertEqual((receiver.medley_start, receiver.medley_end), (6202, 6706))
+        self.assertEqual((receiver.medley_count, pilot.sachem.measurement_symbols), (2048, 2048))
+        self.assertEqual(len(receiver.adaptive), 30)
+        self.assertEqual(pilot.rate_ra_replies[0][1]["bmax"], 2908)
+        self.assertEqual(pilot.rate_ra_replies[0][1]["attenuation"], 13)
+        self.assertEqual(receiver.rate1_batches, [16] * 67)
+        self.assertEqual(receiver.rate1, pilot.rate1_replies[0][0])
+        self.assertEqual(receiver.adaptive_batches, [16] * 7 + [18])
+        self.assertEqual(receiver.final_batches, [16] * 3 + [25])
+        self.assertEqual(pilot.rate2_replies[0][1]["bmax"], 3018)
+        from tools.nokia.training_medley import NativeMedley
+        for banks, wire in ((receiver.rate2, pilot.rate2_replies[0][0]),
+                            (receiver.bits_gains, receiver.reply.wire)):
+            self.assertEqual(banks[::2], banks[1::2])
+            self.assertEqual(bytes(map(NativeMedley._pair_swap, banks[::2])), wire)
+        self.assertEqual(tuple(dsp.word(i) for i in (0x21a, 0x21c, 0x216)), (10, 4, 36))
+        self.assertEqual(len(dsp.power_reads), 241)
+        for k in (40, 64, 255):
+            self.assertIn(k, dsp.power_reads)
+            address = 0x1c00 + (k - 3) * 4
+            power = (dsp.word(address) << 16) | dsp.word(address + 2)
+            self.assertEqual(power, round(receiver.powers[k] / 256))
+            self.assertGreater(power, 0)
+        self.assertEqual((receiver.closed_at, receiver.rx_at), (167, 550))
+        # Startup timestamps use the beginning of a block, the RTOS its end.
+        self.assertGreaterEqual(pilot.handshake[0].startup.trace[1][0], receiver.rx_at + 49)
+        guest = receiver.modem
+        from tools.nokia.training_reverb import boot_reverb
+        self.assertEqual(boot_reverb(startup), pilot.reverb.samples)
+        # The booted table starts at tone 5. Flip the I sign on tone 7.
+        row = startup.word(0x3804)
+        startup.write(0x3804, row ^ 0x200)
+        self.assertNotEqual(boot_reverb(startup), pilot.reverb.samples)
+        startup.write(0x3804, row)
+        self.assertEqual(len(receiver.bursts), 6)
+        self.assertTrue(all(words == (0,) * 9 for _, words in receiver.bursts[:3]))
+        self.assertEqual(receiver.bursts[3], (693, (0,) * 6 + (0xfffc, 0xffff, 0xffff)))
+        self.assertTrue(all(any(words) for _, words in receiver.bursts[4:]))
+        self.assertEqual(receiver.galf_at, 799)
+        self.assertEqual(decoded, [0x81, 0x81, 0x7e])
+        self.assertEqual(receiver.flag_at, 845)
+        self.assertEqual(receiver.clr_at, 1360)
+        self.assertEqual([(tick, len(frame)) for tick, frame in receiver.transmissions],
+                         [(1360, 40), (2270, 10), (2431, 16), (2775, 8)])
+        self.assertEqual(receiver.completions, [1956, 2431, 2668, 2906])
+        self.assertFalse(guest.dsp.tx_fifo)
+        remote, central = pilot.handshake
+        self.assertEqual(remote.negotiation.octets[0], ("nokia", bytes.fromhex(
+            "03 01 0f 00 41 4c 43 42 00 00 c0 80 84 89 d2 da "
+            "01 0e 0f 00 41 4c 43 42 81 89 01 17 c0 01 07 c0")))
+        self.assertEqual([entry for entry in central.negotiation.trace if entry[1] == "rx"],
+                         [(1955, "rx", "CLR"), (2430, "rx", "ACK(1)"),
+                          (2652, "rx", "MS"), (2875, "rx", "R-GALF2")])
+        self.assertEqual([msg for side, msg in remote.negotiation.octets if side == "nokia"][1:],
+                         [bytes.fromhex("10 01"), bytes.fromhex("00 01 80 80 80 81 d2")])
+        self.assertEqual(pilot.handshake[0].startup.trace[-1], (845, "R-FLAG1", "ready"))
+        self.assertEqual((guest.dsp.word(0x122), guest.dsp.word(0x13a)), (1, 1))
+        self.assertIn((799, "R-FLAG1", "wait_c_flag"), pilot.handshake[0].startup.trace)
+        self.assertEqual(guest.dsp.word(0x11a), 4)
+        self.assertEqual(guest.dsp.read(0xd00) & 2, 2)
+        with self.assertRaisesRegex(RuntimeError, "underflow"):
+            guest.dsp.read(0xd02)
+
+    def test_booted_rejects_corrupt_final_allocation(self):
+        from gdmt_init import Profile
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import StartupReceiver
+        from tools.nokia.training import run
+
+        receiver = StartupReceiver(Modem(self.image))
+        result, pilot = run(self.image, remote_tones_detector=receiver, native_dispatch=True,
+                            profile=Profile(faults=frozenset({"C-B&G"})))
+        self.assertFalse(result.showtime)
+        self.assertEqual(receiver.final_outcome, "invalid")
+        self.assertIn("rejected final training", result.remote_reason)
+        self.assertIsNone(receiver.bits_gains)
+        self.assertFalse(pilot.sachem.online)
+
+    def test_booted_echo_with_original_pilot(self):
+        from gdmt_init import Profile
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import StartupReceiver
+        from tools.nokia.training import run
+
+        receiver = StartupReceiver(Modem(self.image))
+        packets = (bytes(range(256)),)
+        profile = Profile(showtime_superframes=6, r_echo_canceller=True, hybrid_echo=((4, 0.02),),
+                          aal5_up=packets, aal5_down=packets)
+        result, pilot = run(self.image, remote_tones_detector=receiver, native_dispatch=True,
+                            allow_nokia_pilot=True, profile=profile)
+        self.assertTrue(result.showtime, result.trace[-20:])
+        self.assertEqual(receiver.state, 9)
+        self.assertEqual(receiver.reply.pilot_gain, receiver.reply.original_pilot_gain)
+        self.assertEqual(result.downstream["aal5_packets"], packets)
+        self.assertEqual(result.upstream["aal5_packets"], packets)
+        self.assertEqual(pilot.sachem.tx.stages, [1, 2, 3])
+
+    def test_booted_eoc_crc_commands(self):
+        from gdmt_init import Profile
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import StartupReceiver
+        from tools.nokia.training import run
+
+        receiver = StartupReceiver(Modem(self.image))
+        script = (("command", "REQCOR"), ("pause", 60), ("command", "REQEND"),
+                  ("command", "NOTCOR"), ("pause", 60), ("command", "RTN"))
+        result, pilot = run(self.image, remote_tones_detector=receiver, native_dispatch=True,
+                            rms_pilot=True, native_indicators=True, statistics_period_ms=17,
+                            profile=Profile(showtime_superframes=24, eoc_script=script))
+        self.assertTrue(result.showtime, result.trace[-20:])
+        self.assertEqual(result.oam["C"]["eoc"], [(op, "done") for op in script])
+        # Three replies are required. Two more requests are already in flight
+        # when the third echo arrives. The guest dispatches copies 3, 4 and 5.
+        self.assertEqual(result.oam["R"]["executed"], [7]*3 + [8]*3 + [11]*3 + [240]*3)
+        self.assertEqual(result.oam["R"]["latched"], [])
+        self.assertGreater(result.upstream["crc_errors"], 0)
+        self.assertGreater(result.downstream["crc_errors"], 0)
+        self.assertFalse(pilot.supervisor.indicators.corrupt_crc)
+        self.assertFalse(receiver.modem.dsp.eoc_rx)
+        self.assertFalse(receiver.modem.dsp.eoc_tx)
+
+    def test_continuous_tones_do_not_trigger_galf(self):
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import StartupReceiver
+
+        guest = Modem(self.image)
+        receiver = StartupReceiver(guest)
+        block = tuple(sum(.1 * cos(tau * k * j / 256) for k in (40, 56, 64))
+                      for j in range(256))
+        for _ in range(3000):
+            if receiver(block):
+                break
+        self.assertIsNotNone(receiver.rx_at)
+        with self.assertRaisesRegex(RuntimeError, "held in reset"):
+            guest.receive_words([0])
+        for _ in range(1500):
+            self.assertFalse(receiver.galf(block))
+        self.assertGreater(len(receiver.bursts), 6)
+        self.assertEqual(guest.dsp.word(0x11a), 4)
+
+    def test_reset_interrupt_and_line_setup(self):
+        from unittest.mock import patch
+        from tools.nokia.modem import Modem
+        from tools.nokia.modem_dsp import Sachem
+
+        # Start before the reset vector, including host command 3 and the
+        # guest RTOS. Record writes at the device, before command completion.
+        original = Sachem.write
+        writes = []
+
+        def record(device, offset, value):
+            if 0x100 <= offset < 0x170 or offset in (0x20e, 0x24e) or 0xc00 <= offset < 0xc46:
+                writes.append((offset, value))
+            original(device, offset, value)
+
+        for selector in (0x7a, 0x7c):
+            with self.subTest(selector=selector), patch.object(Sachem, "write", record):
+                writes.clear()
+                modem = Modem(self.image, selector=selector)
+                modem.activate()
+                modem.wait_logger()
+                self.assertEqual(writes, [
+                    (0x11a, 0), (0x14a, 0), (0x11a, 0), (0x11a, 0),
+                    (0xc42, 0), (0xc04, 0xffff), (0x102, 0xc7c),
+                    (0x24e, 127), (0x20e, 127), (0xc44, 0x7bc), (0x12a, 0x80),
+                ])
+
+    def test_arm_timer_and_sachem_clocks(self):
+        from struct import pack, unpack
+        from unittest.mock import patch
+        from tools.nokia.modem import Modem, TIMER
+        from tools.nokia.modem_dsp import BASE, SIZE
+
+        run, write = Modem._run, Modem._write
+        self.assertEqual(unpack("<I", self.image[0x414bc:0x414c0]), (4416,))
+
+        def boot(reload):
+            timer, dsp = [], []
+
+            def start(modem, pc):
+                # Change only the in-memory RTOS configuration before reset.
+                if pc == 4 and reload != 4416:
+                    modem.cpu.mem_write(0x414bc, pack("<I", reload))
+                return run(modem, pc)
+
+            def record(modem, cpu, kind, address, size, value, data):
+                if TIMER <= address < TIMER + 16:
+                    timer.append((modem.pc, address - TIMER, value))
+                if BASE <= address < BASE + SIZE:
+                    dsp.append((address - BASE, value))
+                write(modem, cpu, kind, address, size, value, data)
+
+            with patch.object(Modem, "_run", start), patch.object(Modem, "_write", record):
+                modem = Modem(self.image)
+                modem.activate()
+                modem.wait_logger()
+                self.assertEqual(timer, [(0x216a, 8, reload), (0x2178, 0, 0x48c0)])
+                self.assertEqual(unpack("<I", modem.cpu.mem_read(0x3d6bc, 4))[0], modem.ticks)
+                return modem.ticks, dsp
+
+        ticks, writes = boot(4416)
+        self.assertGreater(ticks, 0)
+        self.assertEqual([(a, v) for a, v in writes if 0x260 <= a <= 0x27a],
+                         [(0x26a, 1), (0x26e, 0x184), (0x26e, 0x194), (0x26e, 0x1b4)] * 2)
+        # At equal numbers of injected expirations, compare every SACHEM write.
+        self.assertEqual(boot(2208), (ticks, writes))
+
+    def test_dpll_sources(self):
+        from struct import pack, unpack
+        from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from types import SimpleNamespace
+
+        n = NativeHandshake(self.image)
+        pilot = SimpleNamespace(native=n, queue=n._alloc(4))
+        irq = Interrupt(pilot)
+        itf = n._alloc(0x200)
+        caps = n._alloc(0x224)
+        n._w32(itf + 8, caps)
+        # Stub the board callback at 0xe020 and complete the codec command.
+        board = n._alloc(0x48)
+        n._w32(itf + 0x10c, board)
+        n._w32(board, board)
+        n._w32(board + 0x44, 0x5e001)
+        n.cpu.hook_add(UC_HOOK_CODE, lambda *_: n._return(), begin=0x5e000, end=0x5e000)
+        codec = irq.bank + 0xb60
+        n.cpu.hook_add(UC_HOOK_MEM_READ, lambda *_: irq.wr(0xb60, 0xdb), begin=codec, end=codec)
+        with irq.installed(itf):
+            pll = n._call(0xdef4, 0, itf)
+            self.assertEqual(n._r32(pll + 0x34), 0x26e // 2)
+            for overlay, gains in ((0, (0x1e8, 0x60bf)), (1, (0x14f, 0x416e))):
+                n.cpu.mem_write(caps + 0x220, pack("<H", overlay << 9))
+                irq.wr(0x26e, 0xffff)
+                n._call(0xdfe4, pll)
+                self.assertEqual(unpack("<HH", n.cpu.mem_read(pll + 0x68, 4)), gains)
+                self.assertEqual(irq.rd(0x26e), 0x1b4)
+                n._call(0xe0d4, pll)
+                self.assertEqual((irq.rd(0x260), irq.rd(0x262)), gains)
+                self.assertEqual(irq.rd(0x26a) & 1, 0)
+                self.assertEqual(irq.rd(0x26e), 0x1b4)
+
+            # Exercise both polarities with each unrelated bit set alone.
+            for bit in range(16):
+                for setter, mask in ((0xe09c, 16), (0xe0b8, 32)):
+                    irq.wr(0x26e, 1 << bit)
+                    n._call(setter, pll, 0)
+                    self.assertEqual(irq.rd(0x26e), (1 << bit) | mask)
+                    n._call(setter, pll, 1)
+                    self.assertEqual(irq.rd(0x26e), (1 << bit) & ~mask)
+
+    def test_sachem_line_divider(self):
+        from itertools import product
+        from struct import pack
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        itf = n._r32(pilot.training + 4)
+        irq = Interrupt(pilot)
+        rate = n._alloc(0x50)
+        with irq.installed(itf):
+            line = n._call(0x18244, 0, itf)
+            self.assertEqual(n._r32(line + 0x14), 0xc0c // 2)
+            # RxTcLayer::setCellFunctions. The capability getter at
+            # 0xc3f4 reads version mode from itf[8] + 8 + 0x20c.
+            caps = n._alloc(0x218)
+            n._w32(itf + 8, caps)
+            for version, a, b, c, d in product((0, 1), repeat=5):
+                n._w32(caps + 0x214, version)
+                n._call(0x18338, line, a, b, c, stack=(d,))
+                expected = 2 | a | (b << 8) | (c << 5) | (d << 2) | ((1 - version) << 12)
+                self.assertEqual(irq.rd(0xc00), expected)
+            n._call(0x18314, line)
+            n._call(0x1839c, line, rate)
+            self.assertEqual(irq.rd(0xc04), 0xffff)
+            # Synthetic rate entries exercise both maxima and the two
+            # thresholds independently. The double at 0x18414 is word-swapped.
+            for fast, interleaved, span in ([(0, k, 1) for k in range(1, 256)] +
+                                            [(53, 1, 1), (54, 1, 1), (54, 53, 2),
+                                             (54, 54, 2), (54, 119, 2), (0, 238, 8)]):
+                n.cpu.mem_write(rate + 0x10, pack("<BxHxB", fast, interleaved, span))
+                n._call(0x1839c, line, rate)
+                self.assertEqual(irq.rd(0xc04), int(57634.32 / max(fast, interleaved)) - 1)
+                flags = int(fast <= 53) | (int(interleaved * span <= 106) << 1)
+                self.assertEqual(irq.rd(0xc06), flags)
+
     def test_sachem_overhead_programs(self):
         from gdmt_data import Buffer, Framing, roles
         from tools.nokia.ghs import NativeHandshake
@@ -99,7 +558,14 @@ class NokiaTrainingTests(unittest.TestCase):
             n._w32(child(0x78) + 12, itf)
             sender = child(0xf4, 0x4100)
             # Isolate timers, startup registration and the AOC consumer.
-            for pc in (0x197f8, 0x1975c, 0x198a4, 0x7154, 0x1afc4):
+            timers = []
+
+            def periodic(cpu, *_):
+                timers.append((cpu.reg_read(n.arm.UC_ARM_REG_R2), cpu.reg_read(n.arm.UC_ARM_REG_R3)))
+                n._return()
+
+            n.cpu.hook_add(UC_HOOK_CODE, periodic, begin=0x197f8, end=0x197f8)
+            for pc in (0x1975c, 0x198a4, 0x7154, 0x1afc4):
                 n.cpu.hook_add(UC_HOOK_CODE, lambda *_: n._return(), begin=pc, end=pc)
             with irq.installed(itf):
                 for p, addr in ((eoc+0x107c, 0x612), (eoc+0x1074, 0x610), (eoc+0x106c, 0x140),
@@ -109,6 +575,7 @@ class NokiaTrainingTests(unittest.TestCase):
                 for i, addr in enumerate((0x500, 0x508, 0x518, 0x51a)):
                     n._call(0x17100, sender + 0x406c + 8*i, itf, addr)
                 n._call(0x2b7d4, alarm)
+                self.assertEqual(timers, [(0x2b8f5, 500)])
                 # Sweep one bit at a time through the periodic alarm monitor.
                 found = {}
                 for addr in (0x602, 0x612, 0xc00):
@@ -187,10 +654,152 @@ class NokiaTrainingTests(unittest.TestCase):
             self.assertEqual((irq.rd(0x500), irq.rd(0x508)), (0x1234, 5))
             self.assertEqual((irq.rd(0x518), irq.rd(0x51a)), (0xc0c, 0xe7bf))
 
+    def test_arm_eoc_crc_suppression(self):
+        from struct import pack, unpack
+        from types import SimpleNamespace
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_runtime import RuntimeStatistics
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        irq = Interrupt(pilot)
+        itf = n._r32(pilot.training + 4)
+        port = n._alloc(0x6cdc)
+        n._w32(itf + 0x40, port)
+        for offset in (0x70, 0x74, 0x84):
+            obj = n._alloc(0x100)
+            n._w32(itf + offset, obj)
+            n._w32(obj + 4, itf)
+            n._w32(obj + 8, 2)
+        rx = n._r32(itf + 0x70)
+        report = n._alloc(48)
+        with irq.installed(itf):
+            tx = port + 0x2578
+            n._call(0x17100, tx + 0x40f8, itf, 0x502)
+            n._call(0x17100, tx + 0x4108, itf, 0x51e)
+            n._call(0x10648, tx, 0, 1)
+        stats = RuntimeStatistics(SimpleNamespace(n=n, itf=itf, irq=irq))
+        with irq.installed(itf):
+            n._call(0x5e24)
+            n._call(0x159c8, stats.stats)
+        stats.start()
+
+        def sample(fast, interleaved, expected):
+            irq.wr(0x5418, fast)
+            stats.sample(interleaved)
+            self.assertEqual(unpack("<H", n.cpu.mem_read(stats.stats + 0x66, 2))[0], fast)
+            self.assertEqual(stats.samples[-1], interleaved)
+            self.assertEqual((n._r32(0x3f630), n._r32(0x3f65c)), (fast, interleaved))
+            n._call(0x15e6c, stats.stats, report)
+            self.assertEqual(unpack("<HH", n.cpu.mem_read(report + 4, 4)), expected)
+            self.assertEqual((n._r32(0x3f668), n._r32(0x3f670)), (len(stats.samples),) * 2)
+
+        n.cpu.mem_write(port + 0x6cd4, pack("<H", 0x1a03))
+        stats.crc_command(7)  # Generate corrupt TX CRCs without suppressing RX.
+        self.assertEqual(irq.rd(0x502) & 3, 3)
+        sample(5, 7, (5, 7))
+        stats.crc_command(0x0b)
+        stats.crc_command(8)
+        self.assertEqual(irq.rd(0x502) & 3, 0)
+        for _ in range(17):
+            sample(58, 59, (5, 7))
+        stats.crc_command(0x0d)
+        sample(1, 2, (6, 9))
+
+        # Before 0x1a03, the selected RX row bypasses the ignore flag.
+        n.cpu.mem_write(port + 0x6cd4, pack("<H", 0x1a01))
+        stats.crc_command(0x0b)
+        n.cpu.mem_write(rx + 0x15, bytes([15]))
+        sample(5, 7, (6, 16))
+        n.cpu.mem_write(rx + 0x15, bytes([16]))
+        sample(5, 7, (6, 16))
+        stats.crc_command(7)
+        stats.crc_command(0xf0)
+        self.assertEqual(irq.rd(0x502) & 3, 0)
+        n.cpu.mem_write(rx + 0x15, bytes([15]))
+        sample(5, 7, (11, 23))
+
+        # The gate is sampled when the callback runs. It does not split
+        # an in-progress hardware count when an EOC command arrives.
+        n.cpu.mem_write(port + 0x6cd4, pack("<H", 0x1a03))
+        irq.wr(0x5418, 0)
+        for sync in range(1, 119):
+            stats.pending_errors += 1
+            if sync == 58:
+                stats.crc_command(0x0b)
+            if sync == 117:
+                stats.crc_command(0x0d)
+            stats.superframe()
+        self.assertEqual(stats.sample_syncs, [59, 118])
+        self.assertEqual(stats.samples[-2:], [59, 59])
+        n._call(0x15e6c, stats.stats, report)
+        self.assertEqual(unpack("<HH", n.cpu.mem_read(report + 4, 4)), (11, 23 + 59))
+
+    def test_arm_statistics_interval_accounting(self):
+        from struct import unpack
+        from tools.nokia.ghs import NativeHandshake
+        from tools.nokia.training_irq import Interrupt
+        from tools.nokia.training_timers import TimedPilot
+
+        n = NativeHandshake(self.image)
+        pilot = TimedPilot(n)
+        irq = Interrupt(pilot)
+        itf = n._r32(pilot.training + 4)
+        n._w32(itf + 0x40, n._alloc(0x7000))
+        for offset in (0x70, 0x74, 0x84):
+            obj = n._alloc(0x100)
+            n._w32(itf + offset, obj)
+            n._w32(obj + 4, itf)
+            n._w32(obj + 8, 2)
+        report = n._alloc(0x30)
+
+        def counts():
+            return unpack("<4I", n.cpu.mem_read(0x3f668, 16))
+
+        with irq.installed(itf):
+            stats = n._call(0x15928, 0, itf)
+            n._w32(itf + 0x80, stats)
+            n._call(0x5e24)
+            n._call(0x159c8, stats)
+
+            def sample(a, b, errors):
+                irq.wr(0xc0c, a << 15)
+                irq.wr(0xc10, b << 15)
+                irq.wr(0x541a, errors)
+                n._call(0x15a68, stats)
+
+            sample(0, 0, 99)  # inhibited
+            sample(1, 1, 0)   # neither path has started
+            self.assertEqual(counts(), (0, 0, 0, 0))
+            sample(0, 0, 0)
+            for i in range(1, 22):
+                sample(1, 0, 28)
+                self.assertEqual(counts(), (1, i, 1 + i, 0))
+            sample(0, 1, 1)
+            self.assertEqual(counts(), (2, 21, 22, 1))
+            n._call(0x15e6c, stats, report)
+            self.assertEqual(n.cpu.mem_read(report, 0x30), n.cpu.mem_read(stats + 8, 0x30))
+            self.assertEqual(unpack("<24H", n.cpu.mem_read(report, 0x30)),
+                             (0,) * 3 + (21 * 28 + 1,) + (0,) * 14 + (255,) * 6)
+            # Same BER field order as ITeX. Only the clear-bit path
+            # adds its word to the separate ARM running total.
+            irq.wr(0xc0e, 123)
+            irq.wr(0xc12, 456)
+            for a, b, totals in ((1, 0, (0, 456)), (0, 1, (123, 456)),
+                                 (1, 1, (123, 456)), (0, 0, (246, 912))):
+                sample(a, b, 0)
+                n._call(0x15e6c, stats, report)
+                self.assertEqual(unpack("<HH", n.cpu.mem_read(report + 20, 4)), (456, 123))
+                self.assertEqual((n._r32(0x3f614), n._r32(0x3f640)), totals)
+            n._call(0x5e24)
+            self.assertEqual(counts(), (0, 0, 0, 0))
+
     def test_runtime_crc_irq_and_indicator(self):
         from types import SimpleNamespace
-        from unicorn import UC_HOOK_MEM_WRITE
-        from gdmt_data import FrameReport, crc8
+        from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+        from gdmt_data import crc8
         from maintenance import Maintenance
         from tools.nokia.ghs import NativeHandshake
         from tools.nokia.training_irq import Interrupt
@@ -240,19 +849,93 @@ class NokiaTrainingTests(unittest.TestCase):
         self.assertNotIn("statistics", irq.events)
 
         # Exercise the independent statistics observer after transmission.
+        # Watch both DSTU symbol/sync counter pairs through construction,
+        # subscription, startup inhibit and consecutive statistics IRQs.
+        timing_reads = []
+        timing_hooks = [
+            n.cpu.hook_add(UC_HOOK_MEM_READ,
+                           lambda cpu, op, addr, *args: timing_reads.append(addr - irq.bank),
+                           begin=irq.bank + offset, end=irq.bank + offset + 3)
+            for offset in (0x212, 0x252)
+        ]
         stats = RuntimeStatistics(SimpleNamespace(n=n, itf=itf, irq=irq))
+        reads, setup = [], []
+        read_hook = n.cpu.hook_add(UC_HOOK_MEM_READ, lambda *args: reads.append(irq.rd(0x541a)),
+                                   begin=irq.bank + 0x541a, end=irq.bank + 0x541b)
+        setup_hook = n.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda cpu, op, a, s, v, *_: setup.append((a-irq.bank, v)),
+                                    begin=irq.bank, end=irq.bank + 0x54ff)
+        with irq.installed(itf):
+            n._call(0x159c8, stats.stats)
+        n.cpu.hook_del(setup_hook)
+        self.assertEqual(setup, [(0x14a, 0x10)])
+        # The ARM dispatcher indexes 12-byte entries by group and bit.
+        slot = irq.irq + 8 + 12 * (8 * 16 + 4)
+        self.assertEqual((n._r32(slot), n._r32(slot + 4), n.cpu.mem_read(slot + 8, 1)[0]),
+                         (stats.stats, 0x15a69, 8))
+        irq.wr(0x541a, 9)
+        stats.start()
+        self.assertEqual(reads, [])
         writes = []
         hook = n.cpu.hook_add(UC_HOOK_MEM_WRITE, lambda cpu, op, addr, *args: writes.append(addr - irq.bank),
                               begin=irq.bank, end=irq.bank + 0x54ff)
         try:
-            for i, bad in enumerate(faults, 1):
-                stats.receive(FrameReport("interleaved", 68*i, b"", 0, 0, crc_error=bad))
+            for bad in faults:
+                stats.sample(bad)
+                self.assertEqual(reads, stats.samples)
+                self.assertEqual(irq.rd(0x14a), 0x10)
         finally:
             n.cpu.hook_del(hook)
+            for timing_hook in timing_hooks:
+                n.cpu.hook_del(timing_hook)
+        self.assertEqual(timing_reads, [])
         self.assertEqual(writes, [])
         self.assertEqual(stats.samples, [0, 1, 0])
         self.assertEqual(bytes(n.cpu.mem_read(stats.stats + 14, 2)), b"\x01\x00")
         self.assertEqual(irq.events.count("statistics"), 3)
+        # Five CRC failures in one interval. No comparison is needed
+        # for the clock to advance, as during a signal outage.
+        runtime.statistics = stats
+        for i in range(58):
+            if i < 5:
+                runtime.update(payload)
+                runtime.check(crc8(payload) ^ 1)
+            stats.superframe()
+        self.assertEqual(stats.pending_errors, 5)
+        self.assertEqual(len(stats.samples), 3)
+        stats.superframe()
+        self.assertEqual(stats.elapsed_ms, 3)
+        self.assertEqual(stats.pending_errors, 0)
+        n.cpu.hook_del(read_hook)
+        self.assertEqual(reads, [0, 1, 0, 5])
+        self.assertEqual(stats.samples[-1], 5)
+        self.assertEqual(bytes(n.cpu.mem_read(stats.stats + 14, 2)), b"\x06\x00")
+        for _ in range(1000 - 59):
+            stats.superframe()
+        self.assertEqual(stats.samples[3:], [5] + [0] * 16)
+        self.assertEqual(stats.sample_syncs[:6], [59, 118, 177, 236, 295, 353])
+        self.assertEqual(stats.sample_syncs[-1], 1000)
+        self.assertEqual(stats.elapsed_ms, 0)
+        with irq.installed(itf):
+            n._call(0x15e80, stats.stats)
+        self.assertFalse(irq.rd(0x14a) & 0x10)
+
+        # Give the real callback one CRC anomaly per sync. Over 17 s,
+        # only the time-based model alternates 58- and 59-CRC batches.
+        for period, batches in ((1000, [59] * 5 + [58] + [59] * 5 + [58] + [59] * 4 + [58]),
+                                (986, [58] * 17), (1003, [59] * 16), (1020, [60] * 16)):
+            with self.subTest(period=period):
+                stats = RuntimeStatistics(SimpleNamespace(n=n, itf=itf, irq=irq), period)
+                with irq.installed(itf):
+                    n._call(0x159c8, stats.stats)
+                stats.start()
+                for _ in range(1000):
+                    stats.pending_errors += 1
+                    stats.superframe()
+                self.assertEqual(stats.samples, batches)
+                self.assertEqual(stats.sample_syncs[-1], sum(batches))
+                self.assertEqual(stats.pending_errors, 1000 - sum(batches))
+                with irq.installed(itf):
+                    n._call(0x15e80, stats.stats)
 
     def test_logger_reads_signed_xy_power_and_status_from_sachem_aperture(self):
         from struct import pack, unpack
@@ -668,6 +1351,140 @@ class NokiaTrainingTests(unittest.TestCase):
                 self.assertEqual(encode("r", result.down_table[0]), reply.wire[:-2])
                 self.assertEqual(result.downstream["aal5_packets"], (down,))
                 self.assertEqual(result.upstream["aal5_packets"], (up,))
+
+    @unittest.skipUnless(os.environ.get("DSL_CPE_FIXTURES"), "requires archived drivers")
+    def test_dstu_showtime_schedules(self):
+        from struct import unpack_from
+        import zlib
+
+        def schedule(blob, offset, length, order="<"):
+            self.assertEqual(unpack_from(order + "H", blob, offset)[0], length)
+            return unpack_from(f"{order}{length}H", blob, offset + 2)
+
+        def c9(words):
+            return [(i, w & 255) for i, w in enumerate(words) if w >> 8 == 0xc9]
+
+        tx = schedule(self.image, 0x3f50c, 37)
+        rx = schedule(self.image, 0x3f0e8, 45)
+        self.assertEqual(c9(tx), [(7, 0), (15, 68)])
+        self.assertEqual(c9(rx), [(11, 0), (17, 68), (38, 68)])
+        root = Path(os.environ["DSL_CPE_FIXTURES"]) / "legacy"
+        for name, start, receive in (
+            ("itex/itex1483-2.4.16.o", 0xaaa00, 0xaaa4c),
+            ("itex/itex1577-2.4.16.o", 0xaac80, 0xaaccc),
+            ("ni200/ITeXWANA.sys", 0x5e838, 0x5e888),
+        ):
+            with self.subTest(driver=name):
+                blob = (root / "nokia" / name).read_bytes()
+                self.assertEqual(schedule(blob, start, 37), tx)
+                self.assertEqual(rx[6], 0xe121)
+                self.assertEqual(schedule(blob, receive, 45), rx[:6] + (0xe101,) + rx[7:])
+
+        khds = (root / "alcatel-ethernet/unpacked/KHDSAA3.281").read_bytes()
+        blob = zlib.decompress(khds[0x12d:])
+        self.assertEqual(schedule(blob, 0x1d40ea, 37, ">"), tx)
+        self.assertEqual(c9(schedule(blob, 0x1d413a, 67, ">")), [(23, 0), (29, 68), (60, 68)])
+
+    def test_showtime_eoc_crc_commands(self):
+        from unittest.mock import patch
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+        from tools.nokia.training_runtime import RuntimeStatistics
+
+        script = (("command", "REQCOR"), ("pause", 60), ("command", "REQEND"),
+                  ("command", "NOTCOR"), ("pause", 60), ("command", "RTN"))
+        profile = Profile(showtime_superframes=24, eoc_script=script)
+        commands = []
+        dispatch = RuntimeStatistics.crc_command
+
+        def record(stats, opcode):
+            dispatch(stats, opcode)
+            flags = stats.n.cpu.mem_read(stats.stats + 0x70, 1)[0]
+            commands.append((opcode, stats.irq.rd(0x502) & 3, flags))
+
+        with patch.object(RuntimeStatistics, "crc_command", record):
+            result, pilot = run(self.image, native_dispatch=True, rms_pilot=True,
+                                native_indicators=True, profile=profile, statistics_period_ms=17)
+        self.assertTrue(result.showtime, result.trace[-20:])
+        self.assertEqual(commands, [(7, 3, 0), (8, 0, 0), (11, 0, 1), (240, 0, 0)])
+        self.assertEqual([entry for entry, _ in result.oam["C"]["eoc"]], list(script))
+        self.assertGreater(result.upstream["crc_errors"], 0)
+        self.assertGreater(result.downstream["crc_errors"], 0)
+        self.assertEqual(sum(pilot.supervisor.statistics.samples), result.downstream["crc_errors"])
+        self.assertFalse(pilot.supervisor.indicators.corrupt_crc)
+
+    def test_showtime_statistics_irq(self):
+        from unittest.mock import patch
+        from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+        from gdmt_init import Profile
+        from tools.nokia.training import run
+        from tools.nokia.training_irq import Interrupt
+
+        # Catch transient guest writes, including indirect register accesses.
+        # Unicorn's host-side mem_write calls supplying samples bypass these hooks.
+        init = Interrupt.__init__
+        writes = []
+        dstu = []
+
+        def trace_init(irq, pilot):
+            init(irq, pilot)
+
+            def record(cpu, op, address, size, value, data):
+                offset = address - irq.bank
+                if offset < 0x260:
+                    if offset in (0x206, 0x20a, 0x20e, 0x218, 0x246, 0x24a, 0x24e):
+                        dstu.append((offset, value))
+                else:
+                    writes.append((offset, size, value))
+
+            # Catch software reads of the DPLL control as well as writes.
+            irq.n.cpu.hook_add(UC_HOOK_MEM_READ, record,
+                               begin=irq.bank + 0x26e, end=irq.bank + 0x26f)
+            for first, last in ((0x200, 0x27b), (0xc00, 0xc1f), (0x5400, 0x54ff)):
+                irq.n.cpu.hook_add(UC_HOOK_MEM_WRITE, record,
+                                   begin=irq.bank + first, end=irq.bank + last)
+
+        for fault, frames, period in (("", 8, 17), ("down", 8, 1000),
+                                      ("down", 64, 500), ("down", 64, 1000)):
+            with self.subTest(fault=fault, frames=frames, period=period):
+                profile = Profile(showtime_superframes=frames, crc_fault=fault)
+                writes.clear()
+                dstu.clear()
+                with patch.object(Interrupt, "__init__", trace_init):
+                    result, pilot = run(self.image, native_dispatch=True, rms_pilot=True,
+                                        native_indicators=True, profile=profile, statistics_period_ms=period)
+                # From the final RX force reload through TX enterShowtime.
+                self.assertEqual(dstu[dstu.index((0x246, 0x8100)):], [
+                    (0x246, 0x8100), (0x206, 0x8000),
+                    (0x24a, 0), (0x246, 0), (0x24e, 68), (0x20e, 127),
+                    (0x20a, 0), (0x206, 0), (0x24e, 68), (0x20e, 68),
+                    (0x218, 6)])
+                self.assertEqual(writes, [(0xc04, 2, 0xffff), (0xc00, 2, 0x1123),
+                                          (0xc04, 2, 241), (0xc06, 2, 1)])
+                self.assertTrue(result.showtime, result.trace[-20:])
+                supervisor = pilot.supervisor
+                samples = supervisor.statistics.samples
+                self.assertEqual(pilot.dispatched[pilot.dispatched.index("SHOWTIME"):],
+                                 ["SHOWTIME", "statistics start"] + ["statistics"] * len(samples))
+                errors = int(bool(fault))
+                intervals, remainder = divmod(frames * 17, period)
+                self.assertEqual(samples, ([errors] + [0] * (intervals - 1)) if intervals else [])
+                self.assertEqual(supervisor.statistics.pending_errors, 0 if intervals else errors)
+                self.assertEqual(supervisor.statistics.elapsed_ms, remainder)
+                self.assertEqual(supervisor.irq.events.count("statistics"), len(samples))
+                self.assertEqual(supervisor.indicators.sent.count(True), errors)
+                irq = supervisor.irq
+                self.assertEqual(irq.rd(0x541a), 0)
+                self.assertEqual((irq.rd(0xc00), irq.rd(0xc04), irq.rd(0xc06), irq.rd(0xc20)),
+                                 (0x1123, 241, 1, 0xe7))
+                self.assertEqual(irq.rd(0x102), 0xdf2)
+                self.assertTrue(irq.rd(0x14a) & 0x10)
+                # Reapply the reset mask while the local subscription stays armed.
+                with irq.installed(supervisor.itf):
+                    supervisor.n._call(0x11be0, irq.irq, 0xc7c)
+                    with self.assertRaisesRegex(RuntimeError, "masked Nokia statistics"):
+                        irq.post(0x148, 4, "statistics")
+                    self.assertEqual(irq.rd(0x104), 0)
 
     def test_d50_strict_pilot_and_crc(self):
         from gdmt_init import Profile

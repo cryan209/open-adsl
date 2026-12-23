@@ -105,3 +105,24 @@ def decode_map(uploaded, count):
     # The software IFFT and level model stand in for the ASIC. Constellation
     # signs come from the actual uploaded mapper words, not from bench PRU.
     return bins
+
+
+def boot_reverb(dsp, active=R_BINS):
+    """Render the booted mapper's signs on the bench Annex A upstream band."""
+    bins = {}
+    for address in range(PROGRAM_OFFSET, 0x3c00, 2):
+        row = dsp.word(address)
+        if row == 0xfc00:
+            break
+        k = row & 0xff
+        if k in active:
+            # Bit 11 also appears on the message banks. Its effect on
+            # fixed training symbols is unknown. Use bits 9 and 8 for I/Q.
+            if row & 0xf400 != 0x5000 or k in bins:
+                raise RuntimeError(f"invalid booted REVERB mapper row {row:#x}")
+            bins[k] = complex(1 - 2 * ((row >> 9) & 1), 1 - 2 * ((row >> 8) & 1))
+    else:
+        raise RuntimeError("unterminated booted REVERB mapper")
+    if tuple(bins) != tuple(active):
+        raise RuntimeError("incomplete booted REVERB band")
+    return synthesize(bins, 1 / 64)

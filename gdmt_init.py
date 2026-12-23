@@ -787,12 +787,20 @@ class Endpoint:
         """dBm at the U interface of a received power, before the AGC gain."""
         return dbm(power / self.link_in.agc ** 2, psd, tone_power)
 
-    def train_canceller(self, block, name):
+    def train_canceller(self, block, name, observe=None):
         """Fit the echo canceller inside our own ECT signal (10.4.7, 10.5.4),
         while the far end is quiet (R-QUIET3) or sends its pilot (C-PILOT3)."""
-        yield ("skip", block * N - self.rx_pos)
+        if observe:
+            while self.rx_pos < block * N:
+                period = self.rx_pos // N - self.start
+                observe((yield ("read", N)), period)
+        else:
+            yield ("skip", block * N - self.rx_pos)
         start = self.rx_time
         received = yield ("read", EC_BLOCKS * N)
+        if observe:
+            for i in range(EC_BLOCKS):
+                observe(received[i*N:(i+1)*N], block + i - self.start)
         self.canceller.fit(self.hybrid, start, received)
         self.log(self.rx_pos, f"trained echo canceller in {name} (window power "
                               f"{self.canceller.residual_db or 0:+.1f} dB after cancelling)")
@@ -816,19 +824,24 @@ class Endpoint:
             out.append((yield ("read", SYMBOL)))
         return out
 
-    def reverb_mean(self, count, bins):
+    def reverb_mean(self, count, bins, observe=None):
         """Acquire the sample rate on repeated REVERB, then measure channel phase."""
         acquire = self.link_in.clock_training and self.profile.clock_recovery
         if acquire:
             clock = clock_recovery.ReverbClock(bins)
             calibration = count // 2
             for _ in range(calibration):
-                clock.observe(spectrum((yield ("read", N))))
+                coefficients = spectrum((yield ("read", N)))
+                if observe:
+                    observe(coefficients)
+                clock.observe(coefficients)
             self.training_rate = clock_recovery.bounded_rate(self.training_rate + clock.correction())
             count -= calibration
         sums = [0j] * (max(bins) + 1)
         for _ in range(count):
             coefficients = spectrum((yield ("read", N)))
+            if observe:
+                observe(coefficients)
             for k in range(1, len(sums)):
                 sums[k] += coefficients[k]
         return {k: sums[k] / count for k in range(1, len(sums))}
@@ -978,6 +991,7 @@ class Endpoint:
         m.start_receive(config, table)
         if dsp:
             m.on_indicators = dsp.receive_indicators
+        rx_superframe_done = getattr(runtime, "rx_superframe_done", None)
         crc = dsp.framer.rx_crc if dsp else getattr(runtime, "interleaved_crc", None)
         seed = self.profile.ar7_up_descrambler_state if self.side == "C" else 0
         deframer = gdmt_data.Deframer(config, interleaved_crc=crc, descrambler_state=seed)
@@ -1097,6 +1111,8 @@ class Endpoint:
             if timing and score > 0.5:
                 timing.observe(equalizer.equalize(symbol, expected), expected)
             m.sync_symbol(score)
+            if rx_superframe_done:
+                rx_superframe_done()
             errors.append(deframer.count("crc_errors") + deframer.count("uncorrectable"))
             payload_errors.append(sum(b.crc_errors + b.uncorrectable
                                       for b in deframer.buffers.values() if any(b.buffer.bearers)))
@@ -1778,7 +1794,12 @@ class Remote(Endpoint):
                 device.tick(False)
             self.log(self.tx_time, "firmware approved showtime")
         self.final = "R-SHOWTIME"
-        yield from data
+        if device:
+            for symbol in data:
+                yield symbol
+                device.tick(False)
+        else:
+            yield from data
 
     def wait(self, ready, name, awaited, extra):
         """Send REVERB until `ready`, then `extra` more symbols; 4000 at most."""
@@ -1889,16 +1910,23 @@ class Remote(Endpoint):
                 return
 
         # 255 blocks well inside C-REVERB1 at any delay: level, timing, FEQ.
-        mean = yield from self.reverb_mean(255, self.down_bins)
+        observe = getattr(detector, "observe_reverb", None)
+        mean = yield from self.reverb_mean(255, self.down_bins, observe)
         probe = self.down_bins[::16]
         power = sum(abs(mean[k]) ** 2 / 2 for k in probe) / len(probe)
         self.downstream_psd = DOWN_PSD + 10 * math.log10(power / DOWN_TONE_POWER)
         self.eq = Equalizer(mean, c_reverb_bins(self.down_bins[0], self.pilot), self.down_bins, self.pilot)
 
         # From R-REVERB2 on, watch for the C-REVERB3 to C-SEGUE1 reversal.
+        observe_analysis = getattr(detector, "observe_analysis", None)
         if self.canceller:
-            yield from self.train_canceller(self.start + schedule[2][0] + EC_MARGIN, "R-ECT")
-        yield ("skip", (self.start + schedule[-3][0]) * N - self.rx_pos)
+            yield from self.train_canceller(self.start + schedule[2][0] + EC_MARGIN, "R-ECT", observe_analysis)
+        if observe_analysis:
+            while self.rx_pos // N < self.start + schedule[-3][0]:
+                period = self.rx_pos // N - self.start
+                observe_analysis((yield ("read", N)), period)
+        else:
+            yield ("skip", (self.start + schedule[-3][0]) * N - self.rx_pos)
         reference = {k: mean[k] for k in probe}
         before = 1.0
         while True:
@@ -1944,7 +1972,7 @@ class Remote(Endpoint):
         low = 33 if self.isdn else C_LOW_OVERLAP
         meter = MedleyMeter("down", range(low if self.isdn else 1, 256), low, self.annex)
         consumed = 0
-        while meter.count < MEDLEY_WINDOW:
+        while meter.count < (getattr(device, "measurement_length", None) or MEDLEY_WINDOW):
             if consumed == MEDLEY:
                 raise RuntimeError("receiver logger did not complete during C-MEDLEY")
             symbol = yield ("read", SYMBOL)
@@ -1987,7 +2015,7 @@ class Remote(Endpoint):
         if (yield from self.watch_segue(eq, "C-SEGUE-RA")) is None:
             return
         yield ("skip", (SEGUE - 1) * SYMBOL)
-        if self.c_final_decoder is not None:
+        if device or self.c_final_decoder is not None:
             try:
                 if device:
                     msg2, table = yield from device.rx.read(self)

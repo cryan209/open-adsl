@@ -1,10 +1,11 @@
-"""Replay R04 PowerPC image selection and the first host upload batch."""
+"""Replay R04 PowerPC image selection and mailbox transfers."""
 from argparse import ArgumentParser
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
 from struct import pack, unpack_from
 
+from .boot_probe import Diagnostic, diagnose
 from .sachem import HOST_BIAS, modem_images
 from .zimg import unpack_zimg
 
@@ -22,9 +23,8 @@ class FirstBatch:
     first_read: int
 
 
-def trace_first_batch(raw: bytes, *, stage: int, strap: int, variant: int) -> FirstBatch:
-    from unicorn import (Uc, UC_ARCH_PPC, UC_MODE_32, UC_MODE_BIG_ENDIAN,
-                         UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE)
+def _host(raw, stage, strap, variant):
+    from unicorn import Uc, UC_ARCH_PPC, UC_MODE_32, UC_MODE_BIG_ENDIAN
     from unicorn.ppc_const import UC_PPC_REG_1, UC_PPC_REG_31
 
     payload = unpack_zimg(raw).payload
@@ -43,6 +43,13 @@ def trace_first_batch(raw: bytes, *, stage: int, strap: int, variant: int) -> Fi
     frame = 0x7ff000
     vm.reg_write(UC_PPC_REG_1, frame)
     vm.reg_write(UC_PPC_REG_31, frame)
+    return vm, payload, frame
+
+
+def trace_first_batch(raw: bytes, *, stage: int, strap: int, variant: int) -> FirstBatch:
+    from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
+
+    vm, payload, frame = _host(raw, stage, strap, variant)
     writes = []
     reads = []
 
@@ -76,13 +83,102 @@ def trace_first_batch(raw: bytes, *, stage: int, strap: int, variant: int) -> Fi
     return FirstBatch(source, stop, data, STATUS)
 
 
+@dataclass(frozen=True)
+class Upload:
+    boot: bytes
+    modem: bytes
+    slot: int
+    batches: tuple[int, int]
+    mailbox: bytes
+    diagnostic: Diagnostic | None
+
+    @property
+    def settings(self):
+        return self.mailbox[0x1fa], self.mailbox[0x1fd]
+
+
+def trace_upload(raw: bytes, *, strap: int, variant: int, selector=0x7c, boot_rom=None) -> Upload:
+    """Run both PPC stages with a synchronous mailbox and validate each transfer."""
+    vm, payload, _ = _host(raw, 1, strap, variant)
+    return transfer(vm, payload, strap, variant, selector, boot_rom)
+
+
+def transfer(vm, payload, strap, variant, selector=0x7c, boot_rom=None):
+    """Continue at the first selector with the caller's live PPC state."""
+    from unicorn import UC_HOOK_MEM_WRITE
+    from unicorn.ppc_const import UC_PPC_REG_PC, UC_PPC_REG_3
+
+    mailbox = STATUS - 2
+    slot = 1 if strap and not variant else 2
+    if boot_rom is not None and slot != 1:
+        raise ValueError("boot ROM input requires slot 1")
+    diagnostic = None
+    images = []
+    batches = []
+    data = bytearray()
+    count = 0
+
+    def command(cpu, access, address, width, value, user):
+        nonlocal count, diagnostic
+        offset, size = unpack_from("<IH", cpu.mem_read(mailbox + 8, 6))
+        if width != 1 or offset != (0 if value == 0x14 else len(data)):
+            raise ValueError(f"unexpected upload destination {offset:#x} for command {value:#x}")
+        if value == 0x12 and 0 < size <= 498:
+            data.extend(cpu.mem_read(WINDOW, size))
+            count += 1
+            cpu.mem_write(mailbox + 1, bytes([0x65, 0, 1]))
+        elif value == 0x14 and data:
+            images.append(bytes(data))
+            batches.append(count)
+            data.clear()
+            count = 0
+            if len(images) == 1 and slot == 1:
+                window = bytes([value]) + bytes(cpu.mem_read(mailbox + 1, 511))
+                diagnostic = diagnose(images[0], window, selector=selector, rom=boot_rom)
+                cpu.mem_write(mailbox + 1, diagnostic.mailbox[1:])
+                if diagnostic.status != 0x80 and not (boot_rom is None and diagnostic.status == 0x82):
+                    raise ValueError(f"ARM boot diagnostic failed with status {diagnostic.status:#x}")
+            # Model ROM command completion. A missing ROM has a known signature
+            # mismatch, retained in diagnostic.status for the caller.
+            cpu.mem_write(mailbox + 1, bytes([0x80, 0, 0]))
+        else:
+            raise ValueError(f"unexpected upload command {value:#x}, length {size}")
+
+    handle = vm.hook_add(UC_HOOK_MEM_WRITE, command, begin=mailbox, end=mailbox)
+    vm.emu_start(SELECT[1], 0x12a494, count=20_000_000)
+    vm.hook_del(handle)
+    if vm.reg_read(UC_PPC_REG_PC) != 0x12a494 or vm.reg_read(UC_PPC_REG_3) != 1 or len(images) != 2:
+        raise ValueError(f"incomplete PPC upload at {vm.reg_read(UC_PPC_REG_PC):#x}")
+    start, size = (0x234408, 0x444) if slot == 1 else (0x23484c, 0x3a6)
+    if images[0] != payload[start-HOST_BIAS:start-HOST_BIAS+size] or images[1] != modem_images(payload)[slot-1].data:
+        raise ValueError("uploaded bytes differ from the selected firmware")
+    return Upload(*images, slot, tuple(batches), bytes(vm.mem_read(mailbox, 512)), diagnostic)
+
+
 def main():
     parser = ArgumentParser(description=__doc__)
     parser.add_argument("image", type=Path)
     parser.add_argument("--strap", type=lambda s: int(s, 0), required=True)
     parser.add_argument("--variant", type=int, required=True)
+    parser.add_argument("--full", action="store_true", help="acknowledge commands and check both images")
+    parser.add_argument("--boot-rom", type=Path, help="slot 1 on-chip ROM dump for --full")
+    parser.add_argument("--selector", type=lambda s: int(s, 0), default=0x7c)
     args = parser.parse_args()
+    if args.boot_rom and not args.full:
+        parser.error("--boot-rom requires --full")
     raw = args.image.read_bytes()
+    if args.full:
+        upload = trace_upload(raw, strap=args.strap, variant=args.variant, selector=args.selector,
+                              boot_rom=args.boot_rom.read_bytes() if args.boot_rom else None)
+        if upload.diagnostic:
+            d = upload.diagnostic
+            print(f"ARM diagnostic {d.status:#x}, ROM signature {d.signature:#010x} "
+                  f"expected {d.expected:#010x}, handoff {d.handoff:#x}")
+            if d.status != 0x80:
+                print("Missing on-chip ROM, modeling PPC acknowledgment as 0x80")
+        print(f"Slot {upload.slot}, boot {len(upload.boot)} bytes, modem {len(upload.modem)} bytes, "
+              f"batches {upload.batches}, settings {upload.settings}")
+        return
     for stage in SELECT:
         run = trace_first_batch(raw, stage=stage, strap=args.strap, variant=args.variant)
         print(f"Stage {stage}: source [{run.source:#x}, {run.stop:#x}), "

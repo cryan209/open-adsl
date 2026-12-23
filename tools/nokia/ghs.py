@@ -284,12 +284,63 @@ class PcmTransaction:
         return ack, ms
 
 
+class BootTransaction:
+    """Observe the booted guest's decisions without composing messages for it."""
+
+    def __init__(self, receiver):
+        from ghs_negotiation import AnnexA
+        self.receiver = receiver
+        self.annex = "A"
+        self.modes = {"A": AnnexA.R_ACK2 | AnnexA.ATM}
+        self.selection = AnnexA(0)
+        self.state = "idle"
+        self.trace = []
+        self.octets = []
+
+    def exchange_pcm(self, now, samples, finished, segment):
+        from ghs import unframe
+        from ghs_negotiation import Message, decode_modes
+
+        phases = self.receiver.exchange(samples, finished)
+        # The bench decoder is only a monitor. All RX decisions use the FIFO.
+        if segment is not None:
+            self.octets.append(("bench", segment))
+            self.trace.append((now, "rx", Message(segment[0]).label))
+        if not phases:
+            return
+        bits = int.from_bytes(phases, "little")
+        wire = (bits ^ (bits << 1)) & ((1 << (8 * len(phases))) - 1)
+        wire = wire.to_bytes(len(phases), "little")
+        if wire == b"~" * 4 + b"\x81" * 4:
+            self.trace.append((now, "queue", "R-GALF2"))
+            self.state = "draining"
+            return phases
+        message = unframe(wire)
+        kind, modes = decode_modes(message)
+        self.octets.append(("nokia", message))
+        self.trace.append((now, "queue", kind.label))
+        if kind == Message.MS:
+            if set(modes) != {"A"}:
+                raise RuntimeError("booted guest selected a mode outside Annex A")
+            self.selection = modes["A"]
+        self.state = "negotiating"
+        return phases
+
+
 def pcm_transaction(image: bytes, capabilities=None, *, config=None, **line):
     """Exchange native Nokia G.hs octets as tones, no direct RX byte injection."""
     from ghs_negotiation import DEFAULT_CAPABILITIES
     from ghs_pcm import simulate_negotiation
 
-    transaction = PcmTransaction(NativeHandshake(image, config or Configuration()))
+    from .modem_dsp import StartupReceiver
+
+    receiver = line.get("remote_tones_detector")
+    if isinstance(receiver, StartupReceiver):
+        if config is not None:
+            raise ValueError("booted G.hs uses guest configuration")
+        transaction = BootTransaction(receiver)
+    else:
+        transaction = PcmTransaction(NativeHandshake(image, config or Configuration()))
     return simulate_negotiation(
         central_capabilities=DEFAULT_CAPABILITIES if capabilities is None else capabilities,
         remote_transaction=transaction, **line,

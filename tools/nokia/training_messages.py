@@ -121,7 +121,8 @@ class NativeMessages1:
                                  params))
         return self.checks[-1]
 
-    def votes(self, equalizer, symbols):
+    @staticmethod
+    def votes(equalizer, symbols):
         """Adapt equalized per-tone signs, not the bench's combined bits or CRC verdict."""
         usable = sorted(k for k in equalizer.sent if k != equalizer.pilot)
         # The checkpoint has no native demapper schedule. Use two disjoint

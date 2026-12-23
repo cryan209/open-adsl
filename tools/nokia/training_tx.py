@@ -3,7 +3,7 @@ from functools import lru_cache
 
 from dmt import N, synthesize, with_prefix
 from gdmt_messages import R_MSG_CARRIERS, half_db
-from gdmt_training import DOWN_PSD, DOWN_TONE_POWER, SILENCE
+from gdmt_training import DOWN_PSD, DOWN_TONE_POWER, SEGUE, SILENCE
 
 from .training_reverb import decode_map
 
@@ -44,10 +44,13 @@ class Transmitter:
         self.device = device
         self.remote = remote
         self.pilot = device.pilot
-        self.exchange = self.pilot.exchange
-        self.map = self.pilot.reverb
-        self.schedule = STARTUP + ((STARTUP[-1][0] + immediate(self.map.startup[61]), None),)
-        self.program(self.map.samples)
+        if self.pilot.boot_receiver:
+            self.schedule = STARTUP + ((STARTUP[-1][0] + SEGUE, None),)
+        else:
+            self.exchange = self.pilot.exchange
+            self.map = self.pilot.reverb
+            self.schedule = STARTUP + ((STARTUP[-1][0] + immediate(self.map.startup[61]), None),)
+            self.program(self.map.samples)
         self.stages = []
 
     def program(self, samples):
@@ -109,8 +112,13 @@ class Transmitter:
         while r.start is None or r.tx_time // N < r.start:
             yield SILENCE, "R-QUIET2" if first else None
             first = False
+        if self.pilot.boot_receiver:
+            from .training_boot import BootMapper
+            self.map = self.pilot.reverb = BootMapper(self.pilot.boot_receiver.modem)
+            self.program(self.map.samples)
+        startup_samples = self.map.samples
         for (start, name), (end, _) in zip(self.schedule, self.schedule[1:]):
-            samples = self.map.samples
+            samples = startup_samples
             if name == "R-QUIET3" or (name == "R-ECT" and not r.canceller):
                 samples = SILENCE
             elif name == "R-SEGUE1":
@@ -120,6 +128,8 @@ class Transmitter:
         r.cp_tx = True
 
     def pending(self):
+        if self.pilot.boot_receiver:
+            return bool(self.pilot.boot_receiver.modem.dsp.tx_fifo)
         return self.exchange.pending is not None
 
     def run(self):
@@ -129,10 +139,17 @@ class Transmitter:
         if not (yield from self.wait(self.pending, "R-REVERB3", "C-CRC2", 20)):
             return
         # Program uploaded by 0x31650 into the emulated sequencer port.
-        self.exchange_program = tuple(dev.irq.rd(0x1000 + 2 * i) for i in range(93))
+        base = 0x3c00 if self.pilot.boot_receiver else 0x1000
+        self.exchange_program = tuple(dev.read(base + 2 * i) for i in range(93))
         self.segue_count = immediate(self.exchange_program[12])
         self.serial_bits = 8 * immediate(self.exchange_program[40])
-        r.rate1_reply()
+        if self.pilot.boot_receiver:
+            from .training_reply import decode_rate1
+            boot = self.pilot.boot_receiver
+            dev.queue(0x2DDB4, boot.rate1_words(), dev.burst_fields(), 29)
+            self.pilot.rate1_replies.append(decode_rate1(boot.rate1, boot.first_payload))
+        else:
+            r.rate1_reply()
         r.local_msg1 = self.pilot.rate1_replies[-1][1]
         yield from self.burst("R-SEGUE2", {0: "R-RATES1", 384: "R-CRC1", 400: "R-MSG1", 448: "R-CRC2"},
                               {32: "R-RATES1", 400: "R-MSG1"})
@@ -140,15 +157,20 @@ class Transmitter:
         period = tuple(medley(self.map))
         for i in range(16384):
             yield from self.emit(period[i % len(period)], "R-MEDLEY" if not i else None)
-        if len(self.map.uploads) != 2 or not self.pending():
+        boot = dev.boot_medley
+        if boot:
+            from .training_reverb import boot_reverb
+            self.program(boot_reverb(boot.modem.dsp, active=self.pilot.final_messages.plan))
+        elif len(self.map.uploads) != 2 or not self.pending():
             raise RuntimeError("missing MEDLEY mapper upload or measurement callback")
-        bins = decode_map(self.map.uploads[-1], len(self.map.schedule))
-        self.program(synthesize(bins, 1 / 64))
+        else:
+            bins = decode_map(self.map.uploads[-1], len(self.map.schedule))
+            self.program(synthesize(bins, 1 / 64))
         # The sequencer IRQ advances the guest state. Only a completed
         # R-B&G retires the subscription without changing the state.
         steps = {1: self.adaptive, 2: self.second, 3: self.bits_gains}
-        while dev.irq.rd(0x16A) & 1:
-            stage = self.pilot.supervisor.tx_state
+        while dev.read(0x16A) & 1:
+            stage = boot.tx_stage if boot else self.pilot.supervisor.tx_state
             if stage not in steps or stage in self.stages:
                 raise RuntimeError(f"unexpected Nokia TX stage {stage}")
             self.stages.append(stage)
@@ -157,32 +179,45 @@ class Transmitter:
                 return
         if self.stages != [1, 2, 3]:
             raise RuntimeError("Nokia TX sequencer stopped before R-B&G")
-        if not (yield from self.wait(lambda: dev.irq.rd(0x16A) & 4, "R-REVERB6", "C-SEGUE3", 0)):
+        if not (yield from self.wait(lambda: dev.read(0x16A) & 4, "R-REVERB6", "C-SEGUE3", 0)):
             return
         yield from self.repeat(self.segue, self.segue_count, "R-SEGUE5")
 
     def adaptive(self):
         r = self.remote
         yield from self.repeat(self.reverb, 128, "R-REVERB4")
-        margin = r.c_msg1["margin"]
-        _, _, data = r.loading(margin)
-        option = r.rate_selector("first", 8 * (max(0, data) // 8))
-        attenuation = (20.3 - 2 * r.c_msg1["n_pcb"]
-                       - r.rx_dbm(r.power_down, DOWN_PSD, DOWN_TONE_POWER))
-        r.rates.update(down_attenuation=attenuation)
-        r.rate_ra_reply(margin, option, half_db(attenuation, 7))
+        if self.device.boot_medley:
+            from .training_reply import boot_rate
+            reply, _ = boot_rate(self.device, True)
+            self.pilot.rate_ra_replies.append(reply)
+            r.rates.update(down_attenuation=reply[1]["attenuation"] / 2)
+        else:
+            margin = r.c_msg1["margin"]
+            _, _, data = r.loading(margin)
+            option = r.rate_selector("first", 8 * (max(0, data) // 8))
+            attenuation = (20.3 - 2 * r.c_msg1["n_pcb"]
+                           - r.rx_dbm(r.power_down, DOWN_PSD, DOWN_TONE_POWER))
+            r.rates.update(down_attenuation=attenuation)
+            r.rate_ra_reply(margin, option, half_db(attenuation, 7))
         yield from self.burst("R-SEGUE3", {0: "R-MSG-RA", 10: "R-CRC-RA1", 12: "R-RATES-RA", 13: "R-CRC-RA2"},
                               {0: "R-MSG-RA", 12: "R-RATES-RA"})
 
     def second(self):
         r = self.remote
-        attenuation = r.rates["down_attenuation"]
-        if not (yield from self.wait(self.pending, "R-REVERB-RA", "C-CRC-RA2", None)):
+        boot = self.device.boot_medley
+        ready = (lambda: r.c_ra is not None) if boot else self.pending
+        if not (yield from self.wait(ready, "R-REVERB-RA", "C-CRC-RA2", None)):
             return
-        margin = r.c_msg_ra["margin"]
-        _, _, data = r.loading(margin)
-        option = r.rate_selector("adaptive", data)
-        _, report = r.rate2_reply(margin, option, half_db(attenuation, 7))
+        if boot:
+            from .training_reply import boot_rate
+            reply, option = boot_rate(self.device, False)
+            self.pilot.rate2_replies.append(reply)
+            report = reply[1]
+        else:
+            margin = r.c_msg_ra["margin"]
+            _, _, data = r.loading(margin)
+            option = r.rate_selector("adaptive", data)
+            _, report = r.rate2_reply(margin, option, half_db(r.rates["down_attenuation"], 7))
         r.rates.update(down_bmax=report["bmax"], down_margin=report["margin"])
         yield from self.burst("R-SEGUE-RA", {0: "R-MSG2", 4: "R-CRC3", 6: "R-RATES2", 7: "R-CRC4"},
                               {0: "R-MSG2", 6: "R-RATES2"})
@@ -195,11 +230,21 @@ class Transmitter:
         r = self.remote
         option = r.down_option
         margin = r.c_msg_ra["margin"]
-        if not (yield from self.wait(self.pending, "R-REVERB5", "C-CRC5", 64)):
+        boot = self.device.boot_medley
+        ready = (lambda: boot.bits_gains) if boot else self.pending
+        if not (yield from self.wait(ready, "R-REVERB5", "C-CRC5", 64)):
             return
         r.rates.update(framing=r.mode, trellis=r.coded)
         bits = r.c_rates_ra[option - 1].bits("down", r.mode)
-        self.pilot.supervisor.feq.seed(r.eq.inverse)
-        r.down_table = r.down_allocate(bits, margin, r.coded)
-        _, r.down_table = r.down_reply(margin)
+        if not boot:
+            self.pilot.supervisor.feq.seed(r.eq.inverse)
+        if boot:
+            from .training_bigi import BigiProbe
+            BigiProbe.boot_fit(self.device, bits, r.coded)
+            if not boot.reply.data_tones_match:
+                raise RuntimeError("booted R-B&G differs from the ARM allocation")
+            r.down_table = boot.reply.table
+        else:
+            r.down_table = r.down_allocate(bits, margin, r.coded)
+            _, r.down_table = r.down_reply(margin)
         yield from self.burst("R-SEGUE4", {0: "R-B&G", 510: "R-CRC5"}, {0: "R-B&G"})

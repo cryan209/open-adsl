@@ -139,6 +139,8 @@ class NativePilotMonitor(NativePilot):
         if len(samples) != N:
             raise ValueError(f"expected one {N}-sample DMT block")
         self.samples_seen += N
+        if self.boot_receiver:
+            self.boot_receiver.pilot(samples)
         self.post_pilot.append(coefficient(samples, self.refs) * ADC_SCALE)
         count = len(self.post_pilot)
         if count < self.window_size:

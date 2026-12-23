@@ -86,6 +86,7 @@ class EocSlave:
         self.gasps = 0
         self.executed = []
         self.on_update = None          # Callback for REQTPU.
+        self.on_crc_command = None     # Optional modem-specific CRC command handler.
         self.on_self_test = None       # Callback for SLFTST: returns register 3.
 
     def receive(self, m):
@@ -182,6 +183,8 @@ class EocSlave:
         return m                            # Echo (idle, pre-read, pre-write).
 
     def _execute(self, op):
+        if self.on_crc_command and op in (REQCOR, REQEND, NOTCOR, NOTEND, RTN):
+            self.on_crc_command(op)
         self.executed.append(op)
         if op == RTN:
             self.latched.clear()

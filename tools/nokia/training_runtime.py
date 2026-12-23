@@ -5,16 +5,24 @@ from .training_tx import immediate
 
 
 class RuntimePath:
-    def __init__(self, supervisor, side, framing, coded):
-        read = supervisor.irq.rd
+    def __init__(self, supervisor, side, framing, coded, dsp=None):
+        read = dsp.word if dsp else supervisor.irq.rd
         rx = side == "rx"
-        base = 0x700 if rx else 0x710
+        if dsp:
+            # Controller +0x158/+0x24a0 contain four register descriptors.
+            inter = 0x900 if rx else 0xa00
+            geometry_reg, fast_reg, control_reg = inter + 0x20, inter + 4, inter + 8
+            monitor, count = 0xe04, 0xe02
+        else:
+            base = 0x700 if rx else 0x710
+            geometry_reg, inter, fast_reg, control_reg = base, base + 4, base + 8, base + 12
+            monitor, count = 0x728, 0x72a
         # 0xcd78/0xed0c select the inactive bank according to bits 2/3.
-        control = read(base + 12)
-        fast = read(base + 8 + (0 if control & 4 else 2))
+        control = read(control_reg)
+        fast = read(fast_reg + (0 if control & 4 else 2))
         bank = 0 if control & 8 else 1
-        interleaved = read(base + 4 + 2 * bank)
-        geometry = read(base) >> (8 * bank)
+        interleaved = read(inter + 2 * bank)
+        geometry = read(geometry_reg) >> (8 * bank)
         s = geometry & 15
         depth = 1 << ((geometry >> 4) & 15)
         s = 0 if s == 15 else 1 << s
@@ -40,7 +48,7 @@ class RuntimePath:
             if 2 <= word >> 10 <= 15 or word >> 10 in (0x15, 0x3C):
                 self.signs[word & 255] = complex(1 - 2 * ((word >> 9) & 1), 1 - 2 * ((word >> 8) & 1))
 
-        if rx and (not read(0x728) & 0x200 or read(0x72A) != len(self.signs) * 64):
+        if rx and (not read(monitor) & 0x200 or read(count) != len(self.signs) * 64):
             raise RuntimeError("Nokia RX monitor disagrees with active carrier count")
 
     def sync_bins(self, table, gain):
@@ -53,27 +61,87 @@ class RuntimeStatistics:
     The hardware counter assignments are inferred.
     """
 
-    def __init__(self, supervisor):
+    def __init__(self, supervisor, period_ms=1000, boot=None):
         self.irq = irq = supervisor.irq
-        self.n = n = supervisor.n
-        self.itf = itf = supervisor.itf
         self.samples = []
-        self.routes = tuple(irq.rd(addr) for addr in (0x51e, 0x520, 0x522))
+        self.boot = boot
+        self.period_ms = period_ms
+        self.elapsed_ms = 0
+        self.sync_count = 0
+        self.sample_syncs = []
+        self.pending_errors = 0
+        self.started = False
+        self._eoc = None
+        read = boot.modem.dsp.word if boot else irq.rd
+        self.routes = tuple(read(addr) for addr in (0x51e, 0x520, 0x522))
         if self.routes != (0x3248, 0x7fff, 0x3a):
             raise RuntimeError(f"unsupported SACHEM TX overhead program {self.routes}")
+        if boot:
+            return
+        self.n = n = supervisor.n
+        self.itf = itf = supervisor.itf
         with irq.installed(itf):
             self.stats = n._call(0x15928, 0, itf)
             n._w32(itf+0x80, self.stats)
-            n._call(0x159c8, self.stats)
-            # The initial callback clears the firmware's startup inhibit.
-            irq.signal(0x148, 4, "statistics start", persistent=True)
 
-    def receive(self, report):
-        if report.buffer != "interleaved" or report.crc_error is None:
+    def start(self):
+        if self.boot:
+            self.boot.statistics_irq()
+            self.started = True
+            return
+        # State 9 must already have subscribed the handler and set its inhibit.
+        if not self.n.cpu.mem_read(self.stats + 0x71, 1)[0]:
+            raise RuntimeError("missing Nokia statistics startup inhibit")
+        with self.irq.installed(self.itf) as irq:
+            irq.signal(0x148, 4, "statistics start", persistent=True)
+        if self.n.cpu.mem_read(self.stats + 0x71, 1)[0]:
+            raise RuntimeError("Nokia statistics interrupt did not clear inhibit")
+
+        self.started = True
+
+    def superframe(self):
+        """Clock the inferred PM interval at RX sync, including erased frames."""
+        from performance import SUPERFRAME_MS
+
+        if not self.started or (self.boot and self.boot.showtime_at is None):
+            return
+        self.sync_count += 1
+        self.elapsed_ms += SUPERFRAME_MS
+        # Keep the fractional interval across sync boundaries. SpeedTouch
+        # Home counts one hardware second per accepted SACHEM PM callback.
+        # R04's physical divider remains unknown.
+        if self.elapsed_ms >= self.period_ms:
+            self.sample(self.pending_errors)
+            self.sample_syncs.append(self.sync_count)
+            self.pending_errors = 0
+            self.elapsed_ms -= self.period_ms
+
+    def crc_command(self, opcode):
+        """Inject a decoded EOC CRC command, bypassing wire transport."""
+        if opcode not in (0x07, 0x08, 0x0b, 0x0d, 0xf0):
+            raise ValueError("unsupported EOC CRC command")
+        n = self.n
+        with self.irq.installed(self.itf):
+            if self._eoc is None:
+                # The constructor registers its receiver at [itf+0xf8]+8.
+                # Keep that registration local to this command probe.
+                saved = n._r32(self.itf + 0xf8)
+                try:
+                    n._w32(self.itf + 0xf8, n._alloc(12))
+                    self._eoc = n._call(0x31b70, 0, self.itf)
+                finally:
+                    n._w32(self.itf + 0xf8, saved)
+            if n._call(0x31c58, self._eoc, opcode, 0):
+                raise RuntimeError("Nokia EOC CRC command failed")
+
+    def sample(self, count):
+        if self.boot:
+            self.boot.statistics_irq(count)
+            self.samples.append(self.boot.statistics_samples[-1])
             return
         # Supply a measured count for this interval, never a prebuilt IB byte.
         with self.irq.installed(self.itf):
-            self.irq.wr(0x541a, int(report.crc_error))
+            self.irq.wr(0x541a, int(count))
             self.irq.signal(0x148, 4, "statistics", persistent=True)
             self.irq.wr(0x541a, 0)
         self.samples.append(int.from_bytes(self.n.cpu.mem_read(self.stats+0x6c, 2), "little"))
@@ -91,8 +159,10 @@ class RuntimeIndicators:
     TX = 0x51e
     PROGRAM = (0x3248, 0x7fff, 0x3a)
 
-    def __init__(self, irq):
-        self.irq = irq
+    def __init__(self, irq, statistics=None):
+        self.statistics = statistics
+        boot = statistics.boot if statistics else None
+        self.read = boot.modem.dsp.word if boot else irq.rd
         self.pending = False
         self.data = bytearray()
         self.checked = self.errors = 0
@@ -102,7 +172,12 @@ class RuntimeIndicators:
                 raise RuntimeError(f"unsupported SACHEM overhead at {base:#x}: {self.routes(base)}")
 
     def routes(self, base):
-        return tuple(self.irq.rd(base+i) for i in (0, 2, 4))
+        return tuple(self.read(base+i) for i in (0, 2, 4))
+
+    @property
+    def corrupt_crc(self):
+        # REQCOR/REQEND change both CRC generation bits together.
+        return (self.read(0x502) & 3) == 3
 
     def update(self, data):
         self.data.extend(data)
@@ -115,17 +190,19 @@ class RuntimeIndicators:
 
     def check(self, received):
         # First selector is the CRC slot. Erasures call finish without check.
-        if self.irq.rd(self.RX) & 7:
+        if self.read(self.RX) & 7:
             raise RuntimeError("SACHEM interleaved CRC slot disabled")
         mismatch = self.finish() != received
         self.checked += 1
         self.errors += mismatch
         self.pending |= mismatch
+        if self.statistics is not None:
+            self.statistics.pending_errors += mismatch
         return mismatch
 
     def transmit(self, octets):
         # Slots 1, 34 and 35 use selector 1. IB8 is active low in slot 34.
-        selector = (self.irq.rd(self.TX) >> 6) & 7
+        selector = (self.read(self.TX) >> 6) & 7
         if selector not in (1, 7):
             raise RuntimeError(f"unexpected SACHEM IB1 selector {selector}")
         active = selector == 1 and self.pending

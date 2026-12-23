@@ -35,9 +35,12 @@ WORDS = {octet: rotations(octet) for octet in (GALF, FLAG)}
 class Transmitter:
     def __init__(self, side, annex="A", *, phase_octet=None):
         self.c_tones = None
+        self.finish_galf = False
         self.modulator = None
         self.phase_octet = phase_octet
         self.phase_bits = 0
+        self.raw_phase = False
+        self.phase_complete = False
         self.positive = tuple(table(side, annex))
         self.negative = tuple(-x for x in self.positive)
         self.signal = None
@@ -45,6 +48,7 @@ class Transmitter:
         self.phase = 1
         self.octet = None
         self.pending = deque()
+        self.pending_phases = deque()
         self.stop_when_empty = False
         self.silent = False
 
@@ -57,6 +61,9 @@ class Transmitter:
         return OCTETS[self.signal]
 
     def emit(self, signal):
+        if (self.finish_galf and self.signal is Signal.C_GALF and signal is Signal.C_FLAG
+                and self.elapsed % (8 * BPS)):
+            signal = Signal.C_GALF
         if signal is not self.signal:
             self.signal, self.elapsed = signal, 0
         n = self.elapsed
@@ -72,16 +79,25 @@ class Transmitter:
                 self.phase *= -1
         elif signal in OCTETS and n % BPS == 0:
             bit = (n // BPS) % 8
-            if bit == 0:
+            if bit == 0 and self.pending_phases:
+                # TX FIFO phases are relative to the polarity at frame start.
+                if not self.raw_phase:
+                    self.phase_invert = 255 if self.phase < 0 else 0
+                self.raw_phase = True
+                self.phase_bits = self.pending_phases.popleft() ^ self.phase_invert
+            elif bit == 0:
+                self.raw_phase = False
                 self.octet = self.next_octet()
                 if self.octet is None:
                     return ZERO
                 if self.phase_octet is not None:
                     self.phase_bits = self.phase_octet(self.octet, self.phase < 0)
-            if self.phase_octet is not None:
+            if self.phase_octet is not None or self.raw_phase:
                 self.phase = -1 if self.phase_bits & (1 << bit) else 1
             elif self.octet & (1 << bit):
                 self.phase *= -1
+        if self.raw_phase and not self.pending_phases and self.elapsed % (8 * BPS) == 0:
+            self.phase_complete = True
         return self.positive if self.phase > 0 else self.negative
 
 
@@ -349,6 +365,7 @@ class Modem:
         self.epoch_samples = 0
         self.pcm_observer = None
         self.request_detector = None
+        self.tones_detector = None
         self.demodulator = None
         self.frame_receiver = None
 
@@ -371,8 +388,33 @@ class Modem:
             detected = self.request_detector(tuple(samples))
             if self.startup.state == "wait_request":
                 peer_signal = Signal.R_REQUEST if detected else None
+        state = self.startup.state
+        if self.tones_detector is not None:
+            if state == "wait_c_tones":
+                if not self.tones_detector(tuple(samples)):
+                    peer_signal = None
+            elif state in ("remote_silence", "wait_galf") and hasattr(self.tones_detector, "galf"):
+                detected = self.tones_detector.galf(tuple(samples))
+                if state == "wait_galf":
+                    peer_signal = Signal.C_GALF if detected else None
+            elif state == "wait_c_flag" and hasattr(self.tones_detector, "flag"):
+                peer_signal = Signal.C_FLAG if self.tones_detector.flag(tuple(samples)) else None
         self.startup.step(now, peer_signal)
         if negotiate and self.startup.ready:
+            if hasattr(self.negotiation, "exchange_pcm"):
+                if state == "wait_c_flag":  # Already consumed by the flag detector.
+                    return
+                phases = self.negotiation.exchange_pcm(now, samples, self.tx.phase_complete,
+                                                       self.rx.segment)
+                self.tx.phase_complete = False
+                if phases:
+                    self.tx.pending_phases.extend(phases)
+                if self.negotiation.state == "draining":
+                    self.tx.stop_when_empty = True
+                if self.tx.silent and peer_signal is Signal.SILENCE and not self.done:
+                    self.negotiation.trace.append((now, "local", "cleardown complete"))
+                    self.done = True
+                return
             self._negotiate(now, peer_signal)
 
     def _negotiate(self, now, peer_signal):
@@ -439,7 +481,7 @@ def _nominal_exchange(r, c, up, down, negotiate, limit):
 def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilities=None,
               *, clock_ppm=0.0, recover_clock=True, mute_samples=None, annex="A",
               remote_transaction=None, upstream_observer=None, central_request_detector=None,
-              central_tones=None, central_modulator=None, central_encoder=None, central_transaction=None, central_demodulator=None, central_frame_receiver=None):
+              central_tones=None, central_modulator=None, central_encoder=None, central_transaction=None, central_demodulator=None, central_frame_receiver=None, remote_tones_detector=None):
     negotiate = capabilities is not None
     remote_caps, central_caps = capabilities or (DEFAULT_CAPABILITIES, DEFAULT_CAPABILITIES)
     track = bool(clock_ppm) and recover_clock
@@ -447,6 +489,8 @@ def _simulate(delay_samples, gain, noise, reverse_gain, reverse_delay, capabilit
     c = Modem("c", central_caps, track, annex, transaction=central_transaction)
     c.pcm_observer = upstream_observer
     c.request_detector = central_request_detector
+    r.tones_detector = remote_tones_detector
+    c.tx.finish_galf = hasattr(remote_tones_detector, "flag")
     c.demodulator = central_demodulator
     c.frame_receiver = central_frame_receiver
     c.tx.c_tones = central_tones
@@ -497,7 +541,7 @@ def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, 
                          mute_samples=None, annex="A", remote_transaction=None,
                          upstream_observer=None, central_request_detector=None, central_tones=None,
                          central_modulator=None, central_encoder=None,
-                         central_transaction=None, central_demodulator=None, central_frame_receiver=None):
+                         central_transaction=None, central_demodulator=None, central_frame_receiver=None, remote_tones_detector=None):
     """Run startup, mode negotiation and cleardown over PCM in both directions.
 
     Each capabilities argument is AnnexA options for `annex`, or an ordered
@@ -508,6 +552,12 @@ def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, 
     upstream_observer receives each central RX block after line effects.
     central_request_detector receives the same blocks throughout the exchange.
     Its boolean result exclusively controls the initial C-TONES transition.
+    remote_tones_detector gates remote recognition of C-TONES from received PCM.
+    Its optional galf method receives subsequent blocks through C-GALF detection.
+    With a flag method, the central transmitter finishes its GALF octet and
+    the detector controls C-FLAG recognition from subsequent PCM blocks.
+    A transaction with exchange_pcm supplies phase octets from received
+    PCM and gets a completion event after its last transmitted grid period.
     central_tones optionally supplies each 256-sample C-TONES block.
     central_transaction replaces the central message layer.
     central_encoder converts each outgoing central segment into wire octets.
@@ -522,6 +572,7 @@ def simulate_negotiation(delay_samples=387, gain=1, noise=0, reverse_gain=None, 
                      clock_ppm=clock_ppm, recover_clock=recover_clock, mute_samples=mute_samples,
                      annex=annex, remote_transaction=remote_transaction,
                      upstream_observer=upstream_observer,
+                     remote_tones_detector=remote_tones_detector,
                      central_request_detector=central_request_detector, central_tones=central_tones,
                      central_modulator=central_modulator, central_encoder=central_encoder,
                      central_transaction=central_transaction, central_demodulator=central_demodulator,

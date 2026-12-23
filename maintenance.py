@@ -71,6 +71,7 @@ class Maintenance(gdmt_data.Overhead):
         self.far = {}                   # Counts of far-end indicators seen active.
         self.on_indicators = None
         self.runtime_indicators = None
+        self.runtime_eoc = None
         self.reported = {}              # Conditions the next indicator bits carry.
         self.defects = {"los": False, "sef": False, "lcd_i": False, "lcd_f": False}
         self.tx_superframe = self.rx_superframe = 0
@@ -142,6 +143,8 @@ class Maintenance(gdmt_data.Overhead):
     @property
     def corrupt_crc(self):
         if self.side == "R":
+            if self.runtime_indicators is not None:
+                return self.runtime_indicators.corrupt_crc
             return "REQCOR" in self.eoc_endpoint.latched
         return self.corrupt_notified
 
@@ -175,6 +178,10 @@ class Maintenance(gdmt_data.Overhead):
         return not self.aoc_tx.stream
 
     def eoc(self):
+        if self.runtime_eoc and not self.eoc_endpoint.gasps:
+            pair = self.runtime_eoc.modem.transmit_eoc()
+            if pair is not None:
+                return pair
         link = self.clear_eoc
         if link is not None and not self.eoc_endpoint.autonomous_tx:
             byte = link.take()
@@ -486,6 +493,10 @@ class Maintenance(gdmt_data.Overhead):
         elif role == "eoc0":
             self._eoc_half = byte
         elif role == "eoc1" and self._eoc_half is not None:
+            if self.runtime_eoc and self._eoc_half & byte & 1:
+                self.runtime_eoc.modem.receive_eoc(self._eoc_half, byte)
+                self._eoc_half = None
+                return
             m = oam.Eoc.from_bytes(self._eoc_half, byte)
             self._eoc_half = None
             if self.side == "C":
@@ -647,6 +658,8 @@ class Maintenance(gdmt_data.Overhead):
         if self.side == "C":
             out.update(eoc=list(self.eoc_endpoint.results), lpr=self.eoc_endpoint.lpr, gasps=self.eoc_endpoint.gasps,
                        autonomous=bytes(self.eoc_endpoint.autonomous))
+        elif self.runtime_eoc:
+            out.update(self.runtime_eoc.eoc_report())
         else:
             out.update(latched=sorted(self.eoc_endpoint.latched), executed=list(self.eoc_endpoint.executed),
                        registers={k: bytes(v) for k, v in self.eoc_endpoint.registers.items()},

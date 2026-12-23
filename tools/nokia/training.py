@@ -45,6 +45,7 @@ class NativePilot:
         from unicorn import UC_HOOK_CODE, UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
 
         self.native = native
+        self.boot_receiver = None
         self.windows = deque(maxlen=WINDOW)
         self.refs = reference(PILOT_BIN)
         self.detected_at = None
@@ -136,6 +137,8 @@ class NativePilot:
             raise ValueError(f"expected one {N}-sample DMT block")
         self.samples_seen += N
         self.windows.append(coefficient(samples, self.refs) * ADC_SCALE)
+        if self.boot_receiver and not self.boot_receiver.pilot(samples):
+            return False
         if len(self.windows) < WINDOW:
             return False
         coherent = sum(self.windows)
@@ -159,10 +162,15 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         native_messages=False, native_medley=False, native_bigi=False, native_bits_gains=False,
         native_final=False, native_rbg=False, allow_nokia_pilot=False, native_rate2=False,
         native_rate_ra=False, native_rate1=False, shared_capabilities=False, mask_upstream=True,
-        central_request_detector=None, rms_pilot=False, handshake=None, native_indicators=False, **options):
+        central_request_detector=None, rms_pilot=False, handshake=None, native_indicators=False,
+        statistics_period_ms=1000, remote_tones_detector=None, **options):
     """Run G.hs and selected native training checkpoints against the bench."""
     import gdmt_init
+    from performance import SUPERFRAME_MS
 
+    if (not isinstance(statistics_period_ms, int) or statistics_period_ms <= 0 or
+            (statistics_period_ms not in (500, 1000) and statistics_period_ms % SUPERFRAME_MS)):
+        raise ValueError("M1122 statistics period must be 500 ms, 1000 ms or whole superframes")
     if native_indicators and not native_dispatch:
         raise ValueError("M1122 indicator reporting requires native dispatch")
     if native_dispatch:
@@ -173,9 +181,12 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
     if allow_nokia_pilot and not native_rbg:
         raise ValueError("Nokia pilot compatibility is only for unmodified native R-B&G")
     native_final |= native_rbg
+    if handshake is not None and remote_tones_detector is not None:
+        raise ValueError("startup detection requires a live handshake")
     if handshake is None:
         handshake = pcm_transaction(image, gain=gain, reverse_gain=reverse_gain,
                                     central_request_detector=central_request_detector,
+                                    remote_tones_detector=remote_tones_detector,
                                     noise=noise, delay_samples=delay, reverse_delay=reverse_delay)
     if native_timers:
         from .training_timers import TimedPilot
@@ -187,7 +198,24 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
         detector_class = NativePilotMonitor
     else:
         detector_class = NativePilot
-    detector = detector_class(handshake[0].negotiation.native)
+    from .ghs import BootTransaction, NativeHandshake
+    transaction = handshake[0].negotiation
+    if native_dispatch and isinstance(transaction, BootTransaction):
+        from .training_boot import BootPilot
+
+        detector = BootPilot(handshake, rms_pilot, native_indicators, statistics_period_ms)
+        if mask_upstream:
+            options["upstream_mask"] = detector.final_messages.plan
+        if allow_nokia_pilot:
+            options["down_pilot_tolerance_db"] = 1.0
+        result = gdmt_init.run(delay_samples=delay, reverse_delay=reverse_delay,
+                               gain=gain, reverse_gain=reverse_gain, noise=noise, ghs=handshake,
+                               remote_pilot_factory=lambda: detector, max_restarts=0, **options)
+        return result, detector
+    native = NativeHandshake(image) if isinstance(transaction, BootTransaction) else transaction.native
+    detector = detector_class(native)
+    if isinstance(transaction, BootTransaction):
+        detector.boot_receiver = transaction.receiver
     detector.handshake = handshake   # (remote, central) G.hs session, for audits.
     if native_dispatch:
         from .training_acquisition import ReverbAcquisition
@@ -213,6 +241,7 @@ def run(image, *, gain=-0.7, reverse_gain=0.8, noise=0.002, delay=387, reverse_d
             detector.exchange = RateExchange(detector, detector.native._r32(detector.messages.message + 4))
             from .training_showtime import Supervisor
             detector.native_indicators = native_indicators
+            detector.statistics_period_ms = statistics_period_ms
             detector.supervisor = Supervisor(detector.exchange)
             from .training_sachem import TrainingSachem
             detector.sachem = TrainingSachem(detector)
@@ -313,9 +342,17 @@ def main():
     parser.add_argument("--shared-capabilities", action="store_true", help="share the native capability container across training")
     parser.add_argument("--rms-pilot", action="store_true",
                         help="correct the sender's pilot gain before firmware R-CRC5 generation")
+    parser.add_argument("--native-indicators", action="store_true",
+                        help="use firmware showtime indicators and EOC CRC commands")
+    parser.add_argument("--host-boot", type=Path, help="run the PPC wrapper and application with Bxxxx110.R01")
+    parser.add_argument("--board-config", type=int, choices=range(4), help="simulated boot provisioning word")
+    parser.add_argument("--host-upload", action="store_true",
+                        help="gate C-TONES on the uploaded R04 guest arming its RX queue")
     parser.add_argument("--d50-activation", action="store_true",
                         help="use the D50 tone model to trigger G.hs C-TONES")
     args = parser.parse_args()
+    if args.native_indicators and not args.native_dispatch:
+        parser.error("--native-indicators requires --native-dispatch")
     if args.rms_pilot and (args.allow_nokia_pilot or not (args.native_dispatch or args.native_rbg)):
         parser.error("--rms-pilot requires --native-dispatch or --native-rbg without --allow-nokia-pilot")
     request_detector = None
@@ -325,14 +362,63 @@ def main():
     if args.native_dispatch:
         args.native_timers = args.native_reverb = args.native_rbg = True
         args.native_rate1 = args.native_rate_ra = args.native_rate2 = True
-    result, pilot = run(late_slot1(args.rom.read_bytes()), native_dispatch=args.native_dispatch,
+    raw = args.rom.read_bytes()
+    receiver = None
+    if (args.host_boot is None) != (args.board_config is None):
+        parser.error("--host-boot and --board-config must be supplied together")
+    if args.host_upload or args.host_boot:
+        from .host_upload import trace_upload
+        from .modem import Modem
+        from .modem_dsp import StartupReceiver
+
+        if args.host_boot:
+            from .wrapper import boot_wrapper
+            host = boot_wrapper(raw, board_selector=0x21, boot=args.host_boot.read_bytes(),
+                                board_config=args.board_config).host
+            print(host)
+            upload = host.upload
+            if upload.slot != 1:
+                parser.error("training requires slot 1")
+        else:
+            upload = trace_upload(raw, strap=0x100, variant=0)
+        print(f"Boot diagnostic {upload.diagnostic.status:#x}, modeled ROM acknowledgment 0x80")
+        image = upload.modem
+        receiver = StartupReceiver(host.modem if args.host_boot else Modem(image, mailbox=upload.mailbox))
+    else:
+        image = late_slot1(raw)
+    # The booted ARM holds user traffic for 50 ms (almost three superframes).
+    options = {}
+    if receiver and args.native_dispatch:
+        from gdmt_init import Profile
+        options["profile"] = Profile(showtime_superframes=6)
+    result, pilot = run(image, native_dispatch=args.native_dispatch, remote_tones_detector=receiver, **options,
                         monitor=args.monitor, native_timers=args.native_timers,
                         native_reverb=args.native_reverb, native_messages=args.native_messages,
                         native_medley=args.native_medley, native_bigi=args.native_bigi, native_bits_gains=args.native_bits_gains, native_final=args.native_final, native_rbg=args.native_rbg,
                         allow_nokia_pilot=args.allow_nokia_pilot, native_rate2=args.native_rate2,
                         native_rate_ra=args.native_rate_ra, native_rate1=args.native_rate1,
-                        shared_capabilities=args.shared_capabilities,
+                        shared_capabilities=args.shared_capabilities, native_indicators=args.native_indicators,
                         central_request_detector=request_detector, rms_pilot=args.rms_pilot)
+    if receiver is not None:
+        print(f"Booted guest closed DPLL at tick {receiver.closed_at}, armed RX at {receiver.rx_at}, "
+              f"detected C-GALF at {receiver.galf_at} and C-FLAG at {receiver.flag_at}, "
+              f"queued CLR at {receiver.clr_at}")
+        print(f"Booted guest TX completions {receiver.completions}, C-PILOT1 at {receiver.pilot_at}")
+        if receiver.tx_done_at is not None:
+            print(f"Booted ARM TX completion at tick {receiver.tx_done_at}, "
+                  f"showtime at {receiver.showtime_at}, state {receiver.state}")
+    if receiver and receiver.modem.host_link:
+        link = receiver.modem.host_link
+        print(f"PPC issued {len(link.commands)} runtime commands, consumed {len(link.replies)} replies "
+              f"with status bytes {sorted(set(map(hex, link.replies)))}")
+    if receiver and args.native_dispatch:
+        rx = [(name, sum(batches)) for name, batches in pilot.sachem.rx.transfers]
+        print(f"Booted ARM FIFO drains {pilot.sachem.drains}, RX words {rx}")
+        if receiver.reply:
+            print(f"R-B&G pilot gain {receiver.reply.pilot_gain}, original {receiver.reply.original_pilot_gain}")
+        print(f"ARM rate reports {[header for _, header in pilot.rate_ra_replies + pilot.rate2_replies]}")
+        print(f"Simulated link {result.central} / {result.remote}, {result.rates}")
+        return
     if args.d50_activation:
         print("D50-triggered central startup", pilot.handshake[1].startup.trace)
     print(f"Nokia native C-PILOT1: bin {pilot.carrier} after {pilot.detected_at} samples")

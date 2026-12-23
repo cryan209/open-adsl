@@ -41,11 +41,12 @@ NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_zimg te
   a candidate selector nibble `0x20` at `0x03000000` and tracks a small set of
   MPC8xx SPRs without simulating their hardware effects (see the
   [MPC850 user manual](https://www.nxp.com/docs/en/reference-manual/MPC850UM.pdf)).
-  It stops at `0x3005c8` before the first timer-wait read. The guest has copied
-  the decrementer handler to vector `0x900`; that handler clears the wait word
-  at `0x306e84`. Timer delivery, the post-decompression copy to `0x100`, and
-  entry into the host application are not verified by this probe. This is not
-  a flash reset test.
+  At both waits (`0x3005c8` and `0x300640`) a modeled decrementer
+  expiration enters the guest vector at `0x900`. The handler clears
+  `0x306e84`, reloads DEC with 125000 and returns via `rfi`. The wrapper
+  copies the verified bytes to `0x100` and enters `0x2000` with stack
+  `0x7ffff0`. Without `--boot` this probe starts at the ZIMG entry.
+  With `--boot` the R01 loader supplies the image and initial registers.
 - **ARM images**: a separate probe places one payload at zero with 1 MiB scratch
   RAM and begins at `+4`. Native ARM/Thumb startup gets through the RAM
   initialization and calls board setup. The strict control stops at the first
@@ -77,18 +78,17 @@ NOKIA_ROM_DIR=/path/to/archived/mrouter python -m unittest -v test_nokia_zimg te
   documents separate analog-front-end and DMT devices for a related DynaMiTe
   design, but does not assign these ARM addresses or identify the Nokia silicon.
 
-Next: identify the selector source and the two register sequences before
-providing any peripheral-completion event, and trace the PPC upload. The [archived ITeX Linux package](https://web.archive.org/web/20040801190814id_/http://www.nzdsl.co.nz/software/other/Kernel-2.4.16.tar.gz)
-contains named SACHEM routines that can help with comparison. No ARM/PPC mailbox,
-line handshake, Showtime, or data link has been demonstrated yet. Firmware
+The [archived ITeX Linux package](https://web.archive.org/web/20040801190814id_/http://www.nzdsl.co.nz/software/other/Kernel-2.4.16.tar.gz)
+contains named SACHEM routines for comparison. Firmware
 binaries are not tracked in git.
 
 ### PowerPC upload handoff (2230 R04)
 
 The host has **two upload stages**. It first chooses a small boot payload and
 later chooses **one**, not both, of the larger modem binaries identified above.
-The new probe starts at the selection checkpoint of each stage independently,
-after the preceding initialization or handshakes would have happened.
+The default probe starts at each stage independently and stops on the first
+status read. With `--full`, PPC execution runs from `0x129de4` through both
+stages to the success checkpoint at `0x12a494`.
 
 | PowerPC inputs (bench) | Boot payload source and length | Modem payload source and length |
 | --- | --- | --- |
@@ -97,15 +97,47 @@ after the preceding initialization or handshakes would have happened.
 
 For all four combinations tested, native PPC writes the first 498 selected
 image bytes verbatim to `0x0500000e..0x050001ff` and reads `0x05000002` next.
-The probe stops before supplying that status. No later commands, boot
-acknowledgments, physical board strap, or relation between the two PPC inputs
-and the ARM byte at `0x0200001c` were verified. The next step is to decode the
-rest of the host transaction and trace the original small ARM boot payload.
+The full model handles command `0x12` with a little-endian destination at
++8 and length at +12, then acknowledges immediately with bytes `65 00 01`
+at +1. Command `0x14` closes an image at entry zero and gets `80 00 00`.
+Both images match the source byte for byte, including the short final
+batches. Slot 1 takes 3 and 541 batches, slot 2 takes 2 and 354.
+Mailbox +0x1fa ends at 2. Byte +0x1fd ends at 2 with strap bit 8 set
+and 10 with it clear, even when the variant forces slot 2.
+
+`modem --host-upload` uses strap `0x100` and variant zero, carries the
+512-byte mailbox and uploaded slot 1 image into ARM reset, and runs the
+guest RTOS. The selector remains an independent bench input. The physical
+strap, acknowledgment timing and shared mailbox state at reset remain
+unverified. Earlier PPC initialization is skipped. Slot 2 stops at transfer verification. Slot 1 can continue through
+training and showtime on a modeled line using the command below.
 
 ```sh
-python -m tools.nokia.host_upload "$ROM" --strap 0x100 --variant 0
-python -m tools.nokia.host_upload "$ROM" --strap 0 --variant 0
+python -m tools.nokia.host_upload "$ROM" --strap 0x100 --variant 0 --full
+python -m tools.nokia.host_upload "$ROM" --strap 0 --variant 0 --full
+python -m tools.nokia.modem "$ROM" --host-upload --ticks 20
 ```
+
+#### Slot 1 ARM boot diagnostic
+
+At the first execute command the uploaded ARM code starts at +4. It
+checks 0x1ac bytes at `0x02000000`, tests RAM from `0x4000` through
+`0x1fffff` in both directions, builds a translation table at `0x180000`,
+and initializes the shared mailbox. It writes status at +1 and branches
+to Thumb entry `0x02000017`. The second upload receiver therefore lies
+outside this payload. The emulator stops at that branch.
+
+| Selector | Guest expected signature | Zero-filled ROM with selector |
+| --- | --- | --- |
+| 0x7a | 0x9b8c2f15 | 0xa4eaa7f4 |
+| 0x7c | 0x3ff563ef | 0x4c2f90ad |
+
+Without an on-chip ROM dump the guest reports `0x82` (signature mismatch,
+RAM test passed). The PPC poll at `0x12b11c` requires exactly `0x80`.
+The bench reports both results and supplies the modeled success byte to
+continue. With `--full --boot-rom FILE --selector 0x7c` the file must
+start at the ROM base and the guest must report success. A mismatched
+dump stops the transfer. ROM command handling remains simulated in either case.
 
 ### Recovered FFT/IFFT program words
 
@@ -213,6 +245,365 @@ one program pair, not extra independent examples for decoding the ISA.
 python -m tools.nokia.fft_compare "$ROM" /path/to/KQD6P2.eni /path/to/ZZZLP2.eni --replay-kqd6
 DSL_CPE_FIXTURES=/path/to/local python -m unittest -v test_nokia_fft_compare
 ```
+
+### R01 flash boot, R04 startup and activation
+
+```sh
+BOOT="$(dirname "$ROM")/1-Bxxxx110.R01"
+python -m tools.nokia.wrapper "$ROM" --boot "$BOOT"
+python -m tools.nokia.wrapper "$ROM" --boot "$BOOT" --board-config 0 --board-selector 0x21
+python -m tools.nokia.training "$ROM" --host-boot "$BOOT" --board-config 0 --native-dispatch --rms-pilot --native-indicators
+```
+
+All three commands start the PPC at the R01 vector mapped at
+`0x01000100`. The actual board reset alias and power-on strap state remain
+unknown. The vector branches to `0x01002000`, sets up the MPC8xx registers,
+tests the first 256 bytes of RAM and copies the 128 KiB boot sector to
+zero. The emulator checks that copy before execution continues at `0x26d0`.
+By default the monitor receives no serial input. Each timebase read at `0xf61c`
+advances the simulated counter by 50,000 to expire the keypress timeout.
+
+The bench constructs a volatile flash filesystem from the record layout
+observed in R04's startup.cfg writes. Each 512-byte data record starts
+with `40 ff`, a big-endian file ID and zero-based block index, followed
+by up to 506 bytes. A directory record holds `81`, the 15-byte padded
+name `image.exe`, a 32-bit length and the same 16-bit ID. R01 mounts
+this volume, finds the file and loads all 910,126 bytes into RAM.
+A modeled DEC expiration at `0x718c` runs the guest vector before the
+handoff at `0xf7a4`. The emulator verifies every loaded byte against R04,
+entry `0x270104`, r3 `0x270000` and stack `0x7ffff0`. The same RAM,
+peripherals and flash continue through wrapper and application startup.
+
+The first command stops at the first idle dispatch at `0x16244` after 62
+system calls. R04 reads boot version 2 from the R01 image at `0x01000004`.
+The board lookup at `0x15e2f8` falls back from the erased byte at +0x34
+to the big-endian word at +0x30. Both fields are erased in this update.
+With the erased word the task reaches the repeating blink path at `0x7e6c`.
+The second command overlays zero at +0x30 in memory after checking the
+archive hash. The third uses the same selector 0x21 for slot 1. These
+inputs are bench assumptions. No archived bytes are changed on disk.
+
+One PPC instance handles decompression, installation, RTOS system calls,
+the mailbox self-test (`5a c3` at `0x0500000e`) and both transfers.
+The bench maps a volatile 2 MiB flash array at `0x01020000` with
+modeled IDs 89/aa, byte programming and assumed 64 KiB erase units.
+Command completion is immediate for flash and CPM. The model supports
+SMC1 serial transfers and SCC2 Ethernet DMA.
+The scheduler offers a decrementer interrupt every 50,000 instructions
+when enabled. This quantum gives no evidence for SACHEM IRQ timing.
+
+Slot 1 boots the uploaded ARM application and returns its 512-byte reset
+mailbox to the PPC. The host writes `01 00 00` at +0x4a and stores command
+3 at `0x12b34c`. The wrapper CLI stops at `0x12b350`. Training delivers the host
+IRQ to that ARM instance and interleaves the same PPC through showtime.
+The missing on-chip ROM still requires the modeled acknowledgment above.
+
+Each ARM timer tick allows a PPC scheduling slice. The CPUs exchange
+512-byte snapshots at slice boundaries. Runtime writes to command byte
+zero cause an ARM host IRQ after the slice. The PPC issues `0x31` at
+`0x12b764`. The ARM writes replies at `0x5764` to mailbox +1, while the
+PPC polls +3 at `0x12b7a4` and then reads +1. The model sets +3 on the
+ARM write and clears it on the first PPC status read. Without that
+assumption the PPC keeps retrying without consuming the reply. The
+64-superframe test checks that polling continues in showtime and that
+the PPC reads both `0x13` and `0x12`. Latch semantics, relative clocks,
+and the full meanings of the status codes still need verification.
+Packet transfer uses the simulated line and AAL5 bench. PPC network
+Ethernet is tested separately below. Forwarding between the PPC and
+the DSL data path remains unverified.
+
+### Host serial console
+
+```sh
+python -m tools.nokia.wrapper "$ROM" --boot "$BOOT" --board-config 0 --board-selector 0x21 --monitor-roundtrip --console
+```
+
+The console captures bytes from SMC1 transmit buffers. The CLI escapes
+control characters. CPCR command `0x91` selects the descriptor rings from
+parameter RAM at `0x02203e80`. R01 sets RX/TX offsets `0x210/0x208`
+relative to `0x02202000`. R04 switches to `0xdf8/0xdf0` after CPM reset.
+On a descriptor poll the model transfers the buffer and clears ownership
+bit 15, following wrap bit 13. Without transmit completion R01 times out
+after its first output buffer.
+
+The optional round trip queues `mo\rexit\r` for Mboot on the synthesized
+volume. R01 consumes eight single-byte buffers across its four-entry RX
+ring, echoes `exit` and loads R04. R04 prints the Mbridge banner and login
+prompt. With the two CPUs running, bytes queued in `host.console.runtime_input`
+are offered one per enabled scheduling boundary. The model fills the RX
+descriptor, asserts the SMC1 receive event and posts external vector
+`0x500` with SIU offset `0x24`. The RTOS acknowledges CIVR and receives
+source 4. The guest handler at `0x40dc8` rearms the descriptor and the
+console task echoes the character. The regression sends one character
+without submitting a login. SMC1 and SCC2 share the modeled CPM vector. Baud timing,
+arbitration and other CPM sources remain unverified. This console is
+separate from the ARM modem UART.
+
+### Isolated R04 Ethernet
+
+```sh
+NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_training.NokiaTrainingTests.test_router_ethernet
+```
+
+With selector `0x21`, provisioning word 0 produces the Mbridge banner and
+rejects the Ethernet IP configuration. Word 1 produces Mrouter and installs
+the IP callback `0xc15ec` at `0x401990`. The firmware reads the Ethernet
+address from R01 offset `0x72`, confirmed by varying that field separately
+from `0x7a` and observing the source in the ARP reply. These are simulated
+board settings. The actual unit's provisioning remains unknown.
+
+`boot_wrapper(..., board_config=1, board_selector=0x21, boot=boot,
+startup_cfg=cfg, mac=mac)` installs the supplied configuration bytes as
+`startup.cfg` on the volatile volume and a six-byte unicast address in
+the boot overlay. The test uses an indented `ip address 192.0.2.1
+255.255.255.0` line under `eth`. Once the ARM is running,
+`host.modem.host_link.ethernet.send(frame)` queues an Ethernet frame
+without FCS. Advance the modem clock to service the queue and read the
+guest's transmitted frames from the port's `outgoing` deque. The port
+has no connection to a physical network.
+
+R04 sets up 16-entry TX and RX rings at `0x02202c00` and `0x02202c80`.
+The model adds padding and FCS to ingress frames, transfers one frame
+per descriptor and raises SCC2 events 8 (RX) and 2 (TX) on CPM source
+29. R04's handler at `0x23be0` strips four bytes from the RX length,
+returns descriptor ownership and accounts for transmitted buffers.
+The test checks a native ARP reply and 20 ICMP replies across ring wrap,
+including payloads, IP and ICMP checksums and guest completion counts.
+The model assumes clean frames already selected for this port. PHY
+timing, filtering, error events and fragmented DMA remain unmodeled.
+
+### Booted G.hs receiver through simulated showtime
+
+```sh
+python -m tools.nokia.training "$ROM" --host-upload --native-dispatch --rms-pilot --native-indicators
+```
+
+With both flags `--host-upload --native-dispatch`, one ARM CPU runs
+from slot 1 reset through G.hs, training, showtime and EOC. The booted
+path does not create a NativeHandshake checkpoint. The bench supplies
+the central peer, sample clock, FFT, signal detectors, demapper and
+data path. The PPC upload and modeled ROM acknowledgment are described
+above. The other native training modes below remain useful as isolated
+firmware probes.
+
+The R04 slot 1 guest receives host command 3 after reset. Its RTOS and
+SACHEM logger run on downstream PCM after line delay, noise and gain.
+The adapter doubles the sample rate by linear interpolation and assumes
+one RTOS tick per millisecond. On the default line the guest scans
+seven bins, then 255 bins, then bin 40. At tick 167 it clears bit 0
+of DPLL register `0x26a`. A fourth logger window ends at tick 470.
+It uses mask `0x40` at `0x12a` and control `0x1a34` at `0xe00`.
+The model returns 16 symbols of measurements through the same aperture
+as the earlier bit 7 events and posts bit 6 at `0x128`. The guest
+reads bin 40 again and toggles the DPLL. At tick 550 it arms bit 2
+of `0x11a`. The bench requires this RX subscription before counting
+50 ms of continuous C-TONES. Silence alone leaves the loop open in
+the 278 ms regression case.
+
+At tick 560 the guest releases FIFO reset. The line adapter projects
+each received 256-sample grid period onto carriers 40, 56 and 64. It
+compares their combined polarity to the first period after reset and
+packs one decision per period, least significant bit first. This is a
+model of the demapper. The physical threshold and combining rule remain
+unverified.
+
+`Modem.receive_words` posts bit 2 at `0x118` and `0x104`. The ARM
+handler at `0x23d7c` checks `0xd00` bit 1 for empty and reads up to nine
+halfwords at `0xd02` into its alignment buffer. It counts votes across
+eight samples per bit. On the default line the first three bursts have
+constant polarity and the fourth spans the beginning of C-GALF.
+Two guest matches of `0x7f` at `0x24144` lead to the subscriptions at
+`0x24354`. The change at `0x11a` from 4 to 7 drives R-FLAG1 at tick
+799.
+
+With this receiver the central transmitter finishes the current GALF
+octet before switching to FLAG. The adapter interprets the guest write
+of 25 to `0x25a` as a grid offset from the start of the last 144-period
+burst. This skips nine further periods modulo 64. The register timing
+is inferred from the bench. The handler at `0x247e8` now gets four
+halfwords per octet. It votes on groups of eight samples at `0x246ac`
+and decodes phase changes at `0x24718`. On the default line the ARM
+comparison at `0x24840` sees `81 81 7e`. The resulting bit 0 enables
+at `0x122` and `0x13a` mark readiness at tick 845.
+
+The booted guest continues receiving C-FLAGs while its RTOS runs.
+At tick 1360 on the default PCM line it programs 40 octets at `0x21a`
+and writes 20 little-endian phase words through `0xd06`. The bench
+buffers the entire frame and plays the guest phase bits directly on
+the upstream carriers, preserving polarity at the octet boundary.
+The FIFO capacity and drain timing are modeled. A separate differential
+decode and FCS check records the CLR payload for inspection.
+
+```text
+03 01 0f 00 41 4c 43 42 00 00 c0 80 84 89 d2 da
+01 0e 0f 00 41 4c 43 42 81 89 01 17 c0 01 07 c0
+```
+
+The simulated ATU-C accepts CLR at 1955 ms and replies with CL.
+The same ARM guest receives CL through its demapper FIFO. The bench
+clears `0x218` and raises bit 0 at `0x138` after each complete phase
+burst. The handler at `0x239dc` can queue another burst immediately.
+The following times are simulated RTOS ticks on the default line.
+
+| Guest transmission | Queued | Octets | Completion |
+| --- | ---: | ---: | ---: |
+| CLR | 1360 | 40 | 1956 |
+| ACK(1) | 2270 | 10 | 2431 |
+| MS | 2431 | 16 | 2668 |
+| R-GALF2 including four flags | 2775 | 8 | 2906 |
+
+The bench checks guest output and reports the selected mode. Its
+parallel receiver logs incoming frames independently, so its timestamps
+can lag the guest decision by a trailing flag. The boot path uses no
+checkpoint message composer. The same guest consumes the quiet interval
+and detects C-PILOT1 on bin 64 at tick 3005. The follow-up measurement
+ends at tick 3009 with native monitoring enabled. Logger bit 7 uses the
+low exponent in `0xe00`, while bit 6 uses bits 7–10. For `0x1a35`
+these give 32 and 16 grid periods respectively.
+
+With `--native-dispatch` the same booted receiver continues through
+the three pilot callbacks at ticks 3159, 3459 and 3759. The RTOS timer
+advances at the modeled 1 ms rate during R-QUIET2. The bench checks
+that the booted callback owner's active byte at +0x20 has cleared
+before releasing quiet. The default line takes 3234 unprefixed grid
+periods after the monitor window.
+
+At tick 2987 the booted ARM had already written its startup mapper at
+`0x3800` and sequencer at `0x3c00`. The model reads the 73 sequencer
+words and checks the SEGUE count at index 61. It uses the booted
+mapper's bits 9 and 8 for I/Q signs through R-SEGUE1. The upload
+contains additional tones outside the simulated upstream band of
+7–31. The bench filters them, ignores bit 11 on the message banks
+and models the IFFT, level and stage durations. The physical band
+selection and transmit trigger are unverified.
+
+The strict-peer example above uses an RMS pilot correction. To leave
+the ARM's pilot gain untouched, substitute `--allow-nokia-pilot` for
+`--rms-pilot`. This relaxes the simulated peer's gain tolerance to
+1 dB. With the original pilot and a four-sample, 0.02 gain echo, the
+software ATU-R canceller recovered both 256-byte AAL5 payloads in
+six superframes. The ARM receives the analysis windows during this
+test. The bench still fits and applies the cancellation filter.
+
+A software detector checks broadband REVERB coherence on the PCM
+line. The modeled sequencer samples this decision every 32 periods
+using the low exponent in `0xe00`. With the default PCM line the booted guest gets bit 0 at
+`0x138` at tick 3885 and programs `0xe0e` through 0, 8, `0x1008`
+and `0x5008`. The bench interprets the low nibble as a window exponent,
+averaging squared FFT magnitudes in ADC units across the accepted
+block and the 255 following REVERB periods. Scaling, event source,
+and window timing are unverified.
+
+At tick 3944 bit 5 at `0x128` invokes `0x31398`. The loop at
+`0x19bc4` calls `0x19ac8` with tone index minus three. Each 32-bit
+value occupies two halfwords at `0x1c00 + 4 * (tone - 3)`, high half
+first. The guest accesses 241 distinct rows and arms bit 6 at
+`0x12a`.
+
+With native dispatch, the guest continues receiving
+PCM during the interval previously skipped before R-REVERB2. The bench
+posts sequencer interrupts at R-REVERB1 offsets 1152, 4736 and 6272.
+These are modeled offsets 128 periods after the nominal C-PILOT2,
+C-REVERB2 and C-PILOT3 boundaries. They are unverified on silicon.
+The handler at `0x29870` selects echo measurement, starts the delayed
+channel measurement and then advances to message exchange. Its timer
+callback at `0x29920` arms the channel logger after 20 ticks.
+
+| Measurement | Periods | Completion tick |
+| --- | ---: | ---: |
+| Pilot rescale | 16 | 3957 |
+| Echo | 256 | 4085 |
+| Channel | 256 | 4936 |
+
+The ARM writes port 6 rows 256–511 during channel processing and
+port 14 rows 2048–2175 at tick 5222. The software equalizer still
+provides the two vote banks. The booted guest receives 67 batches
+of 16 halfwords through the RX FIFO. Its 58-byte R-RATES1 reply and
+DSTU fields (90, 3, 160) drive the serial waveform. The bench checks
+both CRCs and the echoed offers against the ARM's accepted payload.
+It clocks 16 prefixed symbols per word. When the bench echo canceller
+is enabled, the analysis clock also advances during R-ECT.
+
+At the end of R-RATES1 the modeled compare posts bit 7 at `0x128`.
+The booted guest reloads the counter through `0x206`. TX sequence
+bit 0 at `0x168` then dispatches MEDLEY setup. On the default line the
+guest writes `0x11b5` to `0xe00` at tick 5922, then `0x11bb` at
+tick 6202. The model uses the low exponent 11 for 2048 received
+symbols, retaining the C-MEDLEY reference index while waiting for the
+guest. Measurement ends at tick 6706. The software meter estimates SNR
+directly from PCM correlation and energy sums. It packs normalized
+per-tone error using the standalone capacity probe's scale. The ARM
+reads rows 38–255 and builds both banks of R-MSG-RA and R-RATES-RA.
+The model reads the PRU sequence from guest memory at `0x7d382`
+and uses the new mapper's active upstream band of tones 7–29.
+
+On the default line the ARM reports a 2908-bit initial budget, 217
+loaded tones and attenuation code 13. The previous parallel checkpoint
+quantized PCM moments and ran a separate channel analysis before
+supplying SNR. That gave 2791 bits initially and 2961 after rate
+adaptation. The difference measures sensitivity to the logger model.
+Neither measurement establishes the hardware scaling.
+
+The booted ARM receives C-MESSAGES-RA in seven batches of 16 words
+and one of 18, then C-MESSAGES2 in three batches of 16 and one of 25.
+The default R-MSG2 reports 3018 bits and selects option 1. The ARM
+supplies both R-MSG2/R-RATES2 and R-B&G to the simulated transmitter.
+At `0x2dd50` the adapter captures the 218 downstream allocation rows.
+With `--rms-pilot` it also changes the pilot gain before the guest
+computes R-CRC5. The bench verifies both 512-byte banks, the CRC,
+the data allocation and the selected trellis bit budget.
+The call at `0x17966` reads the channel halfword at +0x64 through
+`0xcbe8`, then scales it by 64
+for the RX monitor. The runtime check compares this with the active
+carriers in the programmed map.
+
+After R-B&G, the ARM enables bit 2 at `0x162`. C-SEGUE3 posts that
+bit at `0x160` (summary bit 11). The ARM then switches `0x20e` from
+127 to 68 and arms bit 2 at `0x16a`. R-SEGUE5 completion posts the
+corresponding TX interrupt at tick 10250 on the default line. The
+booted ARM enters state 9 at tick 10300. User traffic waits for state 9. The
+host-upload CLI with native dispatch observes six superframes to
+include payload after the modeled 50 ms startup delay.
+
+The runtime reads both QAM maps from the booted SACHEM and checks
+the ordered carrier allocations against the negotiated tables. On
+the default line eight RX control words differ from the checkpoint.
+TX map words agree. The model checks the booted runtime programs
+at `0x4000` (RX) and `0x3c00` (TX) for termination and 68-frame counts. Controller
+descriptors at `+0x158` and `+0x24a0` identify the framing registers.
+
+| Function | RX | TX |
+| --- | --- | --- |
+| Interleaved K and parity | 0x900/902 | 0xa00/a02 |
+| Fast K and parity | 0x904/906 | 0xa04/a06 |
+| Bank control | 0x908 | 0xa08 |
+| Codeword and interleaving geometry | 0x920 | 0xa20 |
+| Trellis enable | 0x402 bit 15 | 0xf00 bit 0 |
+
+RX monitor enable and count use `0xe04` and `0xe02`. The software
+mapper takes its gain corrections from port 14 rows 2048–2175,
+checked against all 256 ARM coefficients at controller +0x689c.
+The software FFT and guest logger have different phase and amplitude
+references. For each loaded carrier the model multiplies the measured
+REVERB inverse by the ratio of port 6 row k to row 256+k and compensates
+for the slicer's constellation scaling. This uses the booted FEQ bank
+change while retaining the software channel estimate.
+
+The booted RTOS continues on the TX sample clock during showtime.
+With native indicators enabled the model posts bit 4 at `0x148`
+(summary bit 8) on entry to clear the statistics inhibit. Subsequent
+RX sync intervals drive the guest using the modeled period and
+count at `0x541a`. The 64-superframe packet regression covers
+one periodic sample at the provisional 1000 ms setting. It also
+checks that injecting seven errors yields seven at statistics
+offset `+0x6c`. The ARM writes `0x8000` then zero to `0x94000010`
+at ticks 10499 and 10999. The output function is unknown. These
+writes do not establish the statistics IRQ period.
+
+The bench
+supplies the startup transmitter, sustained tone detection and the
+modeled ROM acknowledgment described above. The observed 7616/512 kbit/s
+uses the RMS pilot correction. It is a simulated result.
 
 ### Native G.994.1 messages against the bench ATU-C (2230 slot 1)
 
@@ -374,7 +765,8 @@ services (modeled as successful), and decides whether to rearm. From
 reset it fires at ticks 150, 450 and 750. Starting the counter at two
 in a test gives just the first expiry. The bench uses the cleared
 active flag to release R-QUIET2 and begin R-REVERB1. This mapping and
-one RTOS tick per unprefixed DMT symbol are bench assumptions. The
+one RTOS tick per unprefixed DMT symbol are standalone checkpoint
+assumptions. The booted path above uses the fractional grid clock. The
 physical tick duration and actual transmitter trigger remain unverified.
 Later training phases still use the bench schedule. The separate startup
 registers programmed during message transmission are outside this model.
@@ -428,7 +820,7 @@ modem task (`0x14a70`).
   offsets `0x600/602/604`. The completion handler uses the same FEQ
   descriptor to stop logging. Disabling capability 30 blocks this path.
   The transmit sequencer starts the 280-tick timer.
-  The logger arms at R-MEDLEY symbol 290. The receiver counts only
+  In standalone checkpoint runs the logger arms at R-MEDLEY symbol 290. The receiver counts only
   samples taken while the logger is active, preserving the C-MEDLEY
   reference sequence index. The 512th sample completes the window and
   triggers the native capacity calculation. Rate selection reuses the
@@ -507,6 +899,387 @@ the measurement at logger arm changed the clean-line gross bit budget
 from 3008 to 3004. A corrupt C-RATES-RA prevents the second rate reply.
 Withholding the final TX interrupt leaves the modem in state 6. These
 results use the 2230 slot 1 ROM.
+
+### R04 SACHEM setup and statistics timing
+
+The reset and training probes cover different parts of startup.
+`test_reset_interrupt_and_line_setup` boots the ARM from its reset vector
+with both selectors, sends mailbox command 3 and runs the RTOS until the
+first logger arm. The training checkpoint recreates the relevant register
+descriptors and runs the original RX and TX configuration routines.
+Offsets below are bytes from the SACHEM base.
+
+| Offset | Evidence | Interpretation |
+| --- | --- | --- |
+| `0x102` | `0x117c4` binds the descriptor. `0x17762` and `0x2faca` pass `0x0c7c` to `0x11be0`. The call at `0x30334` passes `0x0df2`. | Main IRQ mask. Bit 8 enables the group at `0x148` before state 9. |
+| `0x14a` | Cleared during activation. The state-9 statistics subscription sets bit 4. | Local mask for `0x148`. Both masks must pass for the training bench to post statistics. |
+| `0x20e`, `0x24e` | `0x17800` writes the low seven bits. TX/RX progress from 127/127 to 127/68 at `0x2b52a` and 68/68 at `0x3025e`. | Sync periods. The 68 matches the runtime programs. |
+| `0xc04`, `0xc06` | `0x18314` initializes `0xc04` to `0xffff`. RX setup calls `0x1839c` at `0x17936`. | Receive TC output shaper. |
+| `0xc44` | `0x17b74` packs two five-bit fields, bit 10 and mode bits. The reset trace gives `0x07bc`. | UTOPIA addressing and mode. |
+
+The archived ITeX `itex1483-2.4.16.o` names the corresponding routines
+`setMaskMainIrq`, `setSyncPeriod`, `RxTcLayer::programOutputShaper` and
+`programUtopia`. The shaper at x86 `.text+0x28760` uses the same double
+at `.rodata+0x7aa8` as R04 at `0x18414` (ARM stores the high word first).
+For selected row fields F, I and S at +0x10, +0x12 and +0x15 relative
+to the channel plus eight times the row index, R04 writes
+
+- `0xc04 = trunc(57634.32 / max(F, I)) - 1` for a nonzero maximum.
+- `0xc06` bit 0 for F ≤ 53 and bit 1 for I × S ≤ 106. The ITeX
+  second threshold is 53, so the ARM result matters here.
+
+`test_sachem_line_divider` sweeps I from 1 through 255 and checks
+mixed rows around both thresholds. At 7616 kbit/s the bench sees
+`0xc04 = 241` and `0xc06 = 1`. The emulator records these settings
+without simulating cell pacing. None of these writes establishes a
+statistics clock. The [statistics IRQ trace](../nokia_d50/README.md#r04-statistics-irq-timing)
+describes the first inhibited callback. The
+[SpeedTouch Home report code](../nokia_d50/README.md#speedtouch-home-hardware-seconds)
+provides the strongest evidence for the one-second bench default.
+The [ITeX driver comparison](../nokia_d50/README.md#timing-evidence-from-the-itex-linux-objects)
+gives a separate policy-based clue and the alternative periods.
+
+#### ARM timer and SACHEM clock controls
+
+R04 loads 4416 from `0x414bc` at `0x33c82` and calls `0x2160` with
+selector zero. The writes are a reload of `0x1140` at `0x84000108`
+and control `0x48c0` at `0x84000100`. The elapsed-count routine at
+`0x21b0` computes `(ticks + 1) * reload - 1 - downcounter`, reading
+ticks at `0x3d6bc` and the low half of `0x8400010c`. A 4.416 MHz input
+would give a 1 ms tick. The firmware trace does not measure that input.
+The other two aligned literals of 4416 at `0x18470` and `0x184b8` are
+the TX TC object's virtual table address. Its first entry points to
+the Thumb destructor at `0x18478`.
+
+`test_arm_timer_and_sachem_clocks` halves the reload in guest RAM
+before reset. Through the first logger arm, both runs require the
+same number of injected ARM timer expirations and issue identical
+SACHEM writes. This checks software dependencies only. ARM timer
+IRQ mask `0x20` is separate from DSP IRQ mask `0x40`.
+
+The SACHEM block at `0x260–0x27a` matches the ITeX 1483 `Dpll`
+constructor at .text+0x1af00. Both startup passes write 1 to
+`0x26a` (disable at `0xe140`), then `0x184` to `0x26e` at `0xe070`.
+The RX and TX interrupt source setters at `0xe09c` and `0xe0b8`
+set bits 4 and 5 in succession, producing `0x194` and `0x1b4`.
+Those changes select sources. No observed write ties the ARM reload or PLL setup to
+the statistics interrupt at `0x148` bit 4. In particular a 1000-tick
+mailbox publication interval is compatible with either IRQ period.
+
+#### DPLL control at 0x26e
+
+R04 binds this halfword at `0xdf5c` to the Dpll descriptor at object
+offset `+0x30`. ITeX 1483 does the same at .text+0x1af79.
+
+| Bits | Observed use |
+| --- | --- |
+| 4 | RX source. Argument 0 sets the bit, 1 clears it. |
+| 5 | TX source. Same polarity. The handshake calls at `0x1dd46` and `0x1dd54` select RX 0 and TX 1. |
+| 0–3 | SpeedTouch 330 Rev 4 identifies RX filter, TX filter, RX interpolator and TX interpolator signs respectively. R04 sets only bit 2 of these four. |
+| 6–7 | D50 network-side builds set bit 6 and customer-side builds set bit 7. SpeedTouch Rev 4 can clear both. Exact function unknown. |
+| 8 | Set in every initial value compared, including the manual sign path. Function unknown. |
+| 9–15 | Written clear at initialization. Their function and whether they are writable on silicon remain unknown. |
+
+SpeedTouch GV8B and KHDS retain the assertion naming the two choices
+`REGISTER` and `DPLL`. Its order alone does not establish the enum values.
+Both write `0x184` at `0x4e1f4` and call the source setters with zero.
+GSV7 binds the register at `0x27304` and writes the combined `0x1b4`
+directly at `0x27424`. These three Home images agree on the initial sign and high bits.
+
+`test_dpll_sources` runs the ARM constructor, initialization and loop
+closure with the board callback stubbed and codec completion supplied.
+Changing overlay mode changes the gains written to `0x260/0x262` from
+`0x1e8/0x60bf` to `0x14f/0x416e`. Loop closure clears bit 0 of
+`0x26a` and leaves `0x26e` at `0x1b4`. Single-bit inputs confirm
+the source setters preserve all unrelated bits in the modeled bank.
+
+The separate training checkpoint stubs loop closure. Its guest access
+trace in `test_showtime_statistics_irq` sees no read or write of
+`0x26e` during statistics setup or callbacks. This excludes a software
+period selection through that register on the traced path. A fixed
+hardware function of the constant bits cannot be inferred from these
+images, so they do not distinguish 1000 ms from 59 superframes.
+
+#### DVCO comparison across SACHEM devices
+
+SpeedTouch 330 Rev 4 provides names for the low bits. In the decoded
+`ZZZLP2.eni` image (offsets relative to `0x10000000`), the constructor
+at `0x7a86e` binds Dpll+0x20 to `0x26e`. The menu switch at `0x5cd34`
+maps indices 67–70 to `RxFilterSign`, `TxFilterSign`, `RxIntSign` and
+`TxIntSign` (0 positive, 1 negative). The lookup at `0x5d824` uses
+`0x2c0 + 4 * index`, matching the flags at `0x3cc–0x3d8` read by
+`0x7a8bc`. Each enabled value at flag+2 shifts by 0, 1, 2 or 3.
+The diagnostic at `0x7a9c0` calls this manual DVCO configuration.
+The code ORs in bit 8 before writing the result. This supports the
+same sign interpretation for M1122 by analogy across revisions.
+
+| Firmware | Initial word before source setters | Evidence |
+| --- | --- | --- |
+| M1122 R04, ITeX 1483, SpeedTouch USB KQD6 | `0x184` | KQD6 binds at `0x6782c` and writes at `0x6787c`. |
+| SpeedTouch 330 ZZZL defaults | `0x184` or `0x103` | Rotor or interpolator respectively, selected by the analog front end (AFE). |
+| SpeedTouch 330 ZZZL manual | `0x100–0x10f` | All 16 binary sign combinations. Both source setters subsequently add `0x30`. |
+| D50 DMT4F and DMT4FI | `0x144` | 10 network-side objects in R5.1, R5.1.2, R9.1.3, 11.1.0 and 11.1.1. |
+| D50 DMT4F CPE | `0x184` | Three customer-side objects in R5.1.2, R9.1.3 and 11.1.0. |
+
+In D50 11.1.0 `Dmt4f.o`, the PowerPC constructor loads `0x26e` at
+.text+0x3acac and `Dpll::init` loads `0x144` at +0x3adcc.
+The corresponding CPE initializer loads `0x184` at +0x29678.
+All 13 objects and the Rev 4 subscription at `0x717aa` use status
+`0x148`, bit 4, mode 8. The shared subscription
+does not establish the hardware period.
+
+##### SpeedTouch 330 Rev 4 front-end selection
+
+Without manual sign overrides, the choice follows **rotor versus
+interpolator**. Both POTS and ISDN support both paths. Offsets below
+are relative to the decoded ZZZL image base. The menu at `0x5a0fe`
+pairs each numeric ID with an AFE name. The factory at `0x8a018`
+constructs the selected object, stored at interface offset `+0x12c`
+by `0x3c49a` on the direct path.
+
+| AFE ID | Menu option | Constructor | Method at vtable +0x54 | Initial → after RX/TX selection |
+| --- | --- | --- | --- | --- |
+| `0x404` | POTS rotor | `0x88b3c` | `0x89200` returns 0 | `0x184` → `0x1b4` |
+| `0x405` | POTS interpolator | `0x89218` | `0x89648` returns 1 | `0x103` → `0x133` |
+| `0x407` | ISDN rotor | `0x89660` | `0x89b44` returns 0 | `0x184` → `0x1b4` |
+| `0x408` | ISDN interpolator | `0x89b5c` | `0x89f90` returns 1 | `0x103` → `0x133` |
+
+The call at `0x7a986` dispatches through that slot via `bx r1` at
+`0x2739e`. An independent call at `0x80c7e` selects the diagnostic
+`USING ROTOR` or `USING INTERPOLATOR`. Manual configuration bypasses
+this choice for the DVCO write. The default words differ by XOR
+`0x087`, changing three signs and bit 7 together. This associates
+bit 7 with the rotor preset on Rev 4 without isolating its electrical
+function. Bit 8 stays set. The M1122 value matches the rotor preset,
+but this alone cannot identify its analog front end.
+
+`test_speedtouch_signs` supplies allocation storage and executes the
+factory, constructors, virtual calls and register writes. For each ID
+it also runs the separate PM subscription and callback fragments.
+The first callback clears the inhibit at PM+0x80. The next obtains
+the fixed base `0x4400` from `0x85030` and adds the sample at `0x4420`
+to PM+8. The test stops after that addition. It supplies callback
+entries, so the identical results cannot distinguish 1000 ms from
+59 superframes (1003 ms). No timing selector surfaced in these paths.
+
+Run the comparison with the local USB images and D50 release archives.
+
+```sh
+DSL_CPE_FIXTURES=specs/pdfs/dsl-cpe/local D50_ROM_DIR=specs/pdfs/dsl-co/local/nokia-d50 python3 -m unittest test_sachem_dvco
+```
+
+#### SpeedTouch 330 Rev 4 hardware seconds
+
+`test_speedtouch_rev4_pm.py` runs the ZZZL Thumb callback at `0x717c0`
+through both debug reports. It supplies register samples and callback
+entries, stubs indicator notifications and report storage, and captures
+format arguments at `0x77264`. Run it with `DSL_CPE_FIXTURES` as above.
+
+* `0x529a0` initializes the PM and BER limits at debug offsets
+  `+0x26c` and `+0x278` to 60 and disables reporting. The test enables
+  both. The initial inhibit discards one callback before either count starts.
+* The call at `0x71cc8` enters `0x53fa8`. It increments PM count
+  `+0x268` at `0x540b8` and BER count `+0x274` at `0x54326`.
+  The comparisons at `0x540c8` and `0x54696` use those counts directly.
+  Both headers label their units hardware seconds. A separate debug
+  timer multiplies seconds by 1000 at `0x5994e–0x59954`.
+* With bit 15 set continuously at both `0xc0c` and `0xc10`, each BER
+  resynchronization count is 59 in a 60-sample report and 16 when
+  the test sets the limits to 17. The checks at `0x54630` and
+  `0x54678` exclude the first sample of each window from these counts.
+  This 59 is unrelated to the number of superframes in one IRQ.
+* The aligned literal 1003 at `0x82424` is passed alongside the
+  `EocRx.cc` source path in a diagnostic at `0x82416`. It provides
+  no evidence for a 1003 ms timer.
+
+The fast CRC sample at `0x4418` reaches the superframe error report
+at `0x541ce`. With a synthetic error on every superframe, the guest
+reports **1000** errors for 17 nominal one-second samples and **1003**
+for 17 fixed 59-superframe samples. Both reports say 17 hardware seconds.
+The totals are inputs accumulated by the firmware, not measurements of
+the silicon. A hardware capture under continuous CRC errors without
+retraining, inhibition or counter saturation could use this difference.
+The M1122 uses a different statistics bank, and Rev 4 alone cannot
+establish its divider.
+
+#### DSTU showtime schedules
+
+The dispatched bench runs the R04 TX and RX constructors at `0x1a294`
+and `0x16fa0`. Both call `0xe894`, with RX registers displaced by
+`0x40`. The synchronous swap at `0xea6c` writes the same packed value
+to the compare and reload registers. The force operation at `0xeb08`
+sets bit 15 on the reload write. `test_showtime_statistics_irq`
+captures the final sequence of guest writes across the handoff.
+
+| ARM call | SACHEM writes in order |
+| --- | --- |
+| RX and TX force, `0x2b4d8`, `0x2b4f8` | `0x246 = 0x8100`, `0x206 = 0x8000` |
+| RX swap and sync periods, `0x2b51e`, `0x2b52a` | `0x24a = 0`, `0x246 = 0`, `0x24e = 68`, `0x20e = 127` |
+| TX swap and sync periods, `0x30252`, `0x3025e` | `0x20a = 0`, `0x206 = 0`, `0x24e = 68`, `0x20e = 68` |
+| TX enterShowtime, `0x30182` | `0x218 = 6` |
+
+The apparent 4000-symbol interval earlier in training belongs to the
+TX message builder at `0x1a318`. For R-B&G it splits 522 into 10 and
+4 at `0x21a` and `0x21c`, then writes `floor((522 + 4000) / 128) + 1 = 36`
+to `0x216`. That write precedes the final TX force reload.
+
+`test_dstu_showtime_schedules` compares the length-prefixed uploads.
+Counting words from zero after the length, TX at `0x3f50c` has
+`c900` at 7 and `c944` at 15. RX at `0x3f0e8` has `c900` at 11 and
+`c944` at 17 and 38. The ITeX 1483 and 1577 Linux objects and NI200
+Windows driver match all 37 TX words. Only RX word 6 differs among
+the 45 words (R04 `e121`, ITeX `e101`). SpeedTouch KHDS AA3.281
+also matches TX and retains the same C9 values in its longer RX program.
+
+The only nonzero C9 operand is 68, consistent with one superframe
+of data. There is no visible C9 count of 59. The bench supplies a
+training symbol position at `0x214` and does not execute the complete
+DSTU instruction set. A separate hardware divider could still count
+59 superframes (1003 ms). The trace cannot distinguish that from
+the current 1000 ms default.
+
+#### BER measurement setup
+
+R04 binds the RX TC descriptor at object +0x10 to `0xc0c` at
+`0x18278`. The constructor stores a bank pointer and a halfword index
+in RAM. The descriptor at +8 targets `0xc00`. The routine at `0x18338`
+(ITeX `RxTcLayer::setCellFunctions`) writes that second register.
+`test_sachem_line_divider` exercises all 32 combinations of four boolean
+arguments and two version modes. Bit 1 is set, the arguments control
+bits 0, 8, 5 and 2 respectively, and bit 12 is clear for version mode 1.
+There is no separate period argument.
+
+`test_showtime_statistics_irq` hooks guest stores to `0xc00..0xc1f` and
+`0x5400..0x54ff` from interrupt-bank creation through showtime. At
+7616 kbit/s the complete sequence for bench periods 17, 500 and 1000 ms
+is four halfword writes in order.
+
+| Offset | Value | Source |
+| --- | --- | --- |
+| 0xc04 | 0xffff | RX TC initialization |
+| 0xc00 | 0x1123 | Cell functions |
+| 0xc04 | 241 | Output shaper |
+| 0xc06 | 1 | Shaper flags |
+
+The hooks exclude host-injected samples. The separate reset trace above
+covers the RX TC window before training. The [ITeX replay](../nokia_d50/README.md#itex-ber-status-and-r04-interval-counts)
+also found no explicit BER period. These traces cannot determine a
+hardware default or exclude an undocumented effect of a control bit.
+Changing the bench clock only changes when the emulator posts the IRQ.
+
+#### R04 deliberate CRC corruption and PM suppression
+
+`RuntimeStatistics.crc_command(opcode)` passes a decoded command to
+the native EOC dispatcher at `0x31c58` using the table at `0x410ec`.
+The standalone probe bypasses wire decoding and command repetition.
+
+With host upload, native dispatch and native indicators the booted
+ARM instead receives overhead pairs at `0x610` with empty status at
+`0x612` bit 5. The model queues early pairs until subscription and
+posts `0x140` bit 1. The guest writes the reply to `0x500` and its
+repeat count to `0x508`. The model posts bit 2 after those slots drain.
+Register 0 returns `0f 00 41 4c 43 42 00 00`. In the CRC regression
+the central peer sends five copies while waiting for three echoes.
+The ARM dispatcher runs for copies three through five. The booted
+report records those calls and the observed TX and RX CRC flags.
+The FIFO timing and depth remain modeled.
+
+On the checkpoint-only path with native indicators, the modeled EOC slave accepts
+three matching repetitions before dispatch. The simulated transmitter
+then uses guest register `0x502` to corrupt CRCs seen by the peer.
+`test_showtime_eoc_crc_commands` checks both directions and recovery.
+
+| Opcode | Thumb handler | Effect |
+| --- | --- | --- |
+| `0x07` / `0x08` | `0x31d48` / `0x31d68` | Start / end TX corruption. Set / clear bits 0 and 1 of `0x502`. |
+| `0x0b` / `0x0d` | `0x31d90` / `0x31dac` | Start / end RX suppression through `0x15ea0` / `0x15ea8`. The EOC latch is +0xd2 and the PM flag is +0x70. |
+| `0xf0` | `0x31dd0` | End both operations. |
+
+The separate PM+0x71 startup inhibit skips the first callback entirely.
+After that, the callback reads fast and interleaved CRC counts from
+`0x5418` and `0x541a` even during suppression. The raw samples reach
+PM+0x66 and +0x6c and the snapshots at `0x3f630` and `0x3f65c`.
+The poll at `0x15e6c` instead exposes cumulative totals at PM+0x0c
+and +0x0e. Fast accumulation checks the flag at `0x15ac6`.
+
+Interleaved accumulation depends on the DSP controller halfword at
++0x6cd4. The bench now reserves the full 0x6cdc bytes and uses the
+constructor default `0x1a01` from `0x17584`. Below `0x1a03`, the branch
+at `0x15af2` bypasses the flag and counts when the selected RX row's
+byte at +0x15 is below 16. At or above `0x1a03` the flag controls
+both paths. This resembles the [D50 CPE branch](../nokia_d50/README.md#dmt4f-cpe-statistics-and-crc-suppression)
+with a different channel threshold.
+
+`test_arm_eoc_crc_suppression` verifies 17 suppressed callbacks with
+both status bits clear. Both interval counts advance. Switching the
+flag just before successive bench callbacks excludes one entire batch
+of 59 errors and includes the next. No timer or superframe count in
+the command handlers selects the IRQ period. To distinguish 1000 ms
+from 1003 ms on hardware, prefer raw samples over gated poll totals.
+
+#### ARM interval accounting and errored seconds
+
+The R04 ARM paths traced here give no conversion from statistics IRQs
+to seconds. `test_arm_statistics_interval_accounting` calls the Thumb
+callback at `0x15a68` directly, independently of the bench clock.
+
+* The callback inverts bit 15 of `0xc0c` and `0xc10` independently.
+  With the bit clear, `0x5e44` increments the first word of the
+  corresponding pair at `0x3f668` or `0x3f670`. With it set, the
+  companion starts counting only after the first word is positive.
+  Switching back takes effect immediately. Across 21 consecutive
+  flagged samples the companion increments every time, including
+  samples 10 and 20. The reset at `0x5e24` clears both pairs.
+* The separate query at `0x13d36` calls `0x15e6c` to copy 48 bytes
+  from the statistics object at +8. With 21 samples of 28 interleaved
+  CRC failures followed by one failure, only the CRC total changes
+  (589). The final six halfwords retain the constructor's `0x00ff`
+  values from `0x15968`. No errored-second count appears in this reply.
+
+The only aligned address literals into the `0x3f610..0x3f677` block
+in slot 1 belong to the reset, accumulator and mailbox serializer.
+The [ITeX BER fields](../nokia_d50/README.md#itex-ber-status-and-r04-interval-counts)
+associate these pairs with fast and interleaved receive paths.
+Bit 15 set excludes that sample from the ARM running BER total.
+The exact hardware condition is unknown. There is no basis here for
+converting the excluded samples to unavailable seconds or choosing
+between 500 ms and 1 s.
+
+#### R04 PowerPC heartbeat
+
+The host checks for progress. Both 500 ms and 1 s statistics intervals
+pass the check. There are three separate clocks to consider.
+
+* **Accumulation.** The ARM statistics callback calls `0x5e44` at
+  `0x15df2`. With both status bits clear each accepted sample increments
+  the words at `0x3f668` and `0x3f670`. Each has a companion at +4
+  for excluded samples after counting has started.
+* **Publication.** ARM timer ID 1 requests 1000 ticks at `0x2606c`.
+  Its state-9 path at `0x2638c` calls `0x27140` to publish the pairs
+  little-endian at mailbox offsets `0xa5/0xa9` and `0xb2/0xb6`.
+  The adjacent 500-tick timer (ID 2) calls `0x26ba4` instead.
+  The 1000-tick snapshot can include multiple IRQs.
+* **Polling.** In the PowerPC OPER loop at `0x1308ec`, fifteen clean
+  GET.SIGNAL.LOST and DEFECT.BITMAP pairs lead to a HEARTBEAT.
+  Each reply requests a delay of 1000 at `0xa5fc`, giving 31 delays
+  between checks, excluding transport latency. At `0x130c74` the host
+  calls `0x131920` to compare the OR of the two pair sums with the
+  previous value at `0x6bd82c`. One quirk at `0x131a94` is that it
+  reads offset `0xb5` again for the low byte of the last word instead
+  of `0xb6`. Both bytes are zero in the active-line replay.
+  Repeated zero is allowed. Repeated
+  nonzero means LOCK. The post-close MODEM.STATUS path at `0x130e80`
+  reuses this check if still in OPER, with a delay of only 100.
+
+`test_nokia_host_pm.py` runs the ARM accumulator and serializer and
+feeds their mailbox bytes to the PowerPC reply handlers. It supplies
+successful replies and intercepts logging and timer requests. Both
+31 and 62 additional samples pass, then a frozen count trips LOCK.
+These are injected sample counts, not a measurement of elapsed time.
+
+```sh
+NOKIA_ROM_DIR=specs/pdfs/dsl-cpe/local/legacy/nokia/mrouter python -m unittest test_nokia_host_pm
+```
 
 ### Spec audit of the firmware's output
 

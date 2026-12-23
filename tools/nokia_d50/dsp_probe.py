@@ -456,11 +456,21 @@ if __name__ == '__main__':
                         help='use D50 R-CRC5 and mapper with independent sync gain')
     parser.add_argument('--rms-pilot', action='store_true', help='correct M1122 pilot before CRC generation')
     parser.add_argument('--mute-reverb1', action='store_true', help='mute only C-REVERB1 on the wire')
+    clock = parser.add_mutually_exclusive_group()
+    clock.add_argument('--statistics-period-ms', type=int, choices=(17, 500, 1000), default=1000,
+                       help='assumed M1122 statistics interval in ms (default 1000)')
+    clock.add_argument('--statistics-superframes', type=int, metavar='N',
+                       help='post M1122 statistics every N received superframes')
     parser.add_argument('--crc-fault', choices=('up', 'down', 'both'), default='',
                         help='invert the first populated SHOWTIME CRC in the selected direction')
     parser.add_argument('--corrupt', choices=('C-RATES1', 'C-MSG1'),
                         help='invert one outgoing payload symbol without updating the CRC')
     args = parser.parse_args()
+    if args.statistics_superframes is not None:
+        from performance import SUPERFRAME_MS
+        if args.statistics_superframes < 1:
+            parser.error('--statistics-superframes must be positive')
+        args.statistics_period_ms = args.statistics_superframes * SUPERFRAME_MS
     if args.crc_fault and (not args.native_rbg or args.superframes < 2):
         parser.error('--crc-fault needs --native-rbg and at least two superframes')
     if args.bulk and not args.training:
@@ -531,7 +541,8 @@ if __name__ == '__main__':
                 try:
                     result, pilot = run(late_slot1(args.rom.read_bytes()), native_dispatch=True,
                                         handshake=(remote, central), central_training_dsp=dsp, profile=profile,
-                                        rms_pilot=args.rms_pilot, native_indicators=args.native_rbg)
+                                        rms_pilot=args.rms_pilot, native_indicators=args.native_rbg,
+                                        statistics_period_ms=args.statistics_period_ms)
                     print("Native MEDLEY", pilot.medley.symbols, pilot.medley.selections)
                     print("Acquired", pilot.acquisition.confirmed, "cutback", dsp.cutback)
                     if hasattr(pilot, "bigi") and 6 in pilot.bigi.probes:
@@ -547,6 +558,13 @@ if __name__ == '__main__':
                             if (indicators.checked, indicators.errors) != (result.downstream["crc_checked"],
                                                                           result.downstream["crc_errors"]):
                                 raise RuntimeError("M1122 CRC comparator mismatch")
+                            stats = pilot.supervisor.statistics
+                            print("M1122 statistics period (ms)", stats.period_ms,
+                                  "first 17 sample syncs", stats.sample_syncs[:17])
+                            print("M1122 ARM CRC-I intervals/errors", len(stats.samples), sum(stats.samples),
+                                  "pending errors", stats.pending_errors)
+                            if sum(stats.samples) + stats.pending_errors != indicators.errors:
+                                raise RuntimeError("M1122 ARM statistics mismatch")
                             counters = transaction.read_counters()
                             print("D50 received IB", [word.hex() for word in transaction.indicator_words])
                             print("D50 ARM events", [msg.hex() for msg in transaction.alarm_messages])

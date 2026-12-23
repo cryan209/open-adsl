@@ -22,6 +22,8 @@ def coefficient(words):
 class RuntimeFeq:
     def __init__(self, pilot, controller):
         self.pilot = pilot
+        if controller is None:
+            return
         n = pilot.native
         # Construct the embedded FEQ on the pilot monitor's indirect bus.
         self.base = n._call(FEQ_CTOR, controller + 0x228, n._r32(pilot.training + 4))
@@ -34,6 +36,20 @@ class RuntimeFeq:
             n._call(0xF414, self.base + 0x88 + k * 12, *args)
         self.start = len(self.pilot.feq_transfers)
         n._call(0xF868, self.base, 0)
+
+    def apply_booted(self, dsp, equalizer, table):
+        # The logger and the software FFT have different phase and amplitude
+        # references. Apply the guest's change of basis on each measured bin.
+        try:
+            before = tuple(coefficient(dsp.rows[6, k + 256]) for k in range(256))
+            self.values = tuple(coefficient(dsp.rows[6, k]) for k in range(256))
+        except KeyError as exc:
+            raise RuntimeError(f"missing booted FEQ row {exc}") from exc
+        for k, entry in enumerate(table, 1):
+            if entry.bits:
+                if not before[k] or not self.values[k]:
+                    raise RuntimeError(f"missing booted FEQ coefficient for tone {k}")
+                equalizer.inverse[k] *= self.values[k] / before[k] * qam_scale(entry)
 
     def apply(self, equalizer, table):
         # 0xfefc reads the active bank, rescales the loaded carriers and
@@ -58,10 +74,12 @@ class GainRam:
 
         n = native
         # Logical aperture: three data words, command, bank and scale latch.
-        self.port = n._alloc(12)
         self.values = []
         # Full-rate reference used by the guest at 0x109f0.
         self.reference, = unpack("<f", n.cpu.mem_read(0x10A18, 4))
+        if controller is None:
+            return
+        self.port = n._alloc(12)
         gain = controller + 0x6814
         self.shadow = gain + 0x88
         n._w32(gain + 4, itf)
@@ -82,6 +100,23 @@ class GainRam:
         if tuple(self.values) != shadow:
             raise RuntimeError("Nokia TX gain RAM disagrees with the firmware coefficients")
 
+    def load_booted(self, boot):
+        """Decode the 128 paired gain rows on the booted second indirect port."""
+        values = []
+        for row in range(0x800, 0x880):
+            words = boot.modem.dsp.rows.get((14, row))
+            if words is None:
+                raise RuntimeError(f"missing booted TX gain row {row:#x}")
+            values.extend(self.decode(*unpack("<3H", words)))
+        shadow = boot.controller + 0x6814 + 0x88
+        if tuple(values) != unpack("<256I", boot.modem.cpu.mem_read(shadow, 1024)):
+            raise RuntimeError("booted TX gain RAM disagrees with ARM coefficients")
+        self.values = values
+
+    @staticmethod
+    def decode(low, even, odd):
+        return (even << 2) | (low >> 14), (odd << 2) | ((low >> 10) & 3)
+
     def corrections(self, table):
         """Replace software constellation scaling with the uploaded coefficients."""
         return {k: self.values[k] / (self.reference * qam_scale(entry))
@@ -95,5 +130,5 @@ class GainRam:
             return
         if command != 0x8100 + len(self.values) // 2 or len(self.values) >= 256:
             raise RuntimeError(f"unexpected Nokia TX gain command {command:#x}")
-        self.values.extend(((even << 2) | (low >> 14), (odd << 2) | ((low >> 10) & 3)))
+        self.values.extend(self.decode(low, even, odd))
         cpu.mem_write(self.port + 6, pack("<H", command & 0x7FFF))

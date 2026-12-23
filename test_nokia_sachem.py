@@ -5,7 +5,7 @@ from pathlib import Path
 from struct import pack_into
 import unittest
 
-from tools.nokia.host_upload import trace_first_batch
+from tools.nokia.host_upload import trace_first_batch, trace_upload
 from tools.nokia.sachem import CONTROL, SELECTOR, FIRST_VECTOR, SECOND_VECTOR, STARTUP_WRITES, modem_images, trace_arm
 from tools.nokia.wrapper import run_wrapper
 from tools.nokia.zimg import unpack_zimg
@@ -46,6 +46,12 @@ class RuntimeRamTests(unittest.TestCase):
         self.assertEqual(path.framing, framing)
         self.assertEqual(path.frames, 68)
         self.assertEqual(path.sync_bins([Entry()] * 6 + [Entry(8, 512)], 0.5), {7: 0.5 - 0.5j})
+        boot = {0xa08: 12, 0xa04: 0, 0xa00: 0x0411, 0xa20: 0x8030, 0xf00: 0x11}
+        dsp = SimpleNamespace(word=boot.__getitem__)
+        self.assertEqual(RuntimePath(supervisor, "tx", framing, True, dsp).framing, framing)
+        boot[0xa00] ^= 1
+        with self.assertRaisesRegex(RuntimeError, "framing disagrees"):
+            RuntimePath(supervisor, "tx", framing, True, dsp)
         regs[0xF00] = 0
         with self.assertRaisesRegex(RuntimeError, "trellis enable"):
             RuntimePath(supervisor, "tx", framing, True)
@@ -56,7 +62,7 @@ class TrainingClockTests(unittest.TestCase):
         from unittest.mock import Mock
         from tools.nokia.training_sachem import TrainingSachem
 
-        self.pilot = Mock(elapsed=0, deadline=None)
+        self.pilot = Mock(elapsed=0, deadline=None, boot_receiver=None)
         self.device = TrainingSachem(self.pilot)
         self.device.irq.rd.return_value = 4
 
@@ -88,9 +94,6 @@ class TrainingClockTests(unittest.TestCase):
         supervisor.tx_done.assert_called_once_with()
 
     def test_serial_fifo_refills_on_sixteenth_symbol_and_blocks_early_compare(self):
-        from struct import pack
-
-        self.pilot.native.cpu.mem_read.return_value = pack("<3H", 26, 0, 1)
         refills = []
 
         def words():
@@ -99,7 +102,7 @@ class TrainingClockTests(unittest.TestCase):
                 yield i
 
         # Declare one word, then have the guest supply a second.
-        self.device.queue(0x2DDB4, words(), 0, 1)
+        self.device.queue(0x2DDB4, words(), (26, 0, 1), 1)
         for _ in range(10):
             self.device.tick(True)
         for _ in range(15):
@@ -183,6 +186,24 @@ class SachemTests(unittest.TestCase):
         raw = (Path(ROM_DIR) / "Gx1x2230.R04").read_bytes()
         for strap, variant in ((0, 0), (0, 1), (0x100, 0), (0x100, 1)):
             selected = (strap, variant) == (0x100, 0)
+            upload = trace_upload(raw, strap=strap, variant=variant)
+            self.assertEqual(upload.slot, 1 if selected else 2)
+            self.assertEqual(upload.batches, (3, 541) if selected else (2, 354))
+            self.assertEqual(upload.settings, (2, 2 if strap else 10))
+            if selected:
+                from tools.nokia.modem import Modem, IDLE
+                d = upload.diagnostic
+                self.assertEqual((d.status, d.handoff), (0x82, 0x02000017))
+                self.assertEqual((d.signature, d.expected), (0x4c2f90ad, 0x3ff563ef))
+                self.assertEqual(d.mailbox[0x4a:0x4d], bytes([2, 28, 29]))
+                self.assertEqual(d.mailbox[0xbc:0xc0], b"BCLA")
+                rom = bytearray(0x1ac)
+                rom[0x1c] = 0x7a
+                with self.assertRaisesRegex(ValueError, "status 0x82"):
+                    trace_upload(raw, strap=strap, variant=variant, selector=0x7a, boot_rom=bytes(rom))
+                guest = Modem(upload.modem, mailbox=upload.mailbox)
+                guest.advance(20)
+                self.assertEqual((guest.pc, guest.ticks), (IDLE, 20))
             boot = trace_first_batch(raw, stage=1, strap=strap, variant=variant)
             modem = trace_first_batch(raw, stage=2, strap=strap, variant=variant)
             self.assertEqual((boot.source, modem.source),

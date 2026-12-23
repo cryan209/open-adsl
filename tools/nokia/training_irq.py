@@ -14,6 +14,14 @@ class Interrupt:
         # Include the runtime program ports and the statistics bank at 0x5400.
         self.bank = self.n._alloc(0x5500)
         self.events = []
+        self.main_mask_installed = False
+
+    def init_main_mask(self, itf):
+        # Dispatcher constructor 0x117c4 and reset call at 0x17762.
+        # The training checkpoint already has live subscriptions.
+        self.n._call(0x17100, self.irq + 0x9C8, itf, 0x102)
+        self.n._call(0x11BE0, self.irq, 0xC7C)
+        self.main_mask_installed = True
 
     def wr(self, offset, word):
         self.n.cpu.mem_write(self.bank + offset, pack("<H", word))
@@ -49,9 +57,16 @@ class Interrupt:
         if self.rd(0x12A) != 128:
             raise RuntimeError("Nokia completion IRQ did not arm")
 
+    def _raise_group(self, status, name):
+        group = (status - 0x108) // 8
+        source = 1 << {10: 12, 12: 10}.get(group, group)
+        if self.main_mask_installed and not self.rd(0x102) & source:
+            raise RuntimeError(f"masked Nokia {name} interrupt group")
+        self.wr(0x104, source)
+
     def poll(self, ready=False):
         if ready:
-            self.wr(0x104, 16)
+            self._raise_group(0x128, "completion")
             self.wr(0x128, 128)
         self.n._call(0x11A28, self.irq)
         self.wr(0x128, 0)
@@ -60,8 +75,7 @@ class Interrupt:
         mask = 1 << bit
         if not self.rd(status + 2) & mask or self.pilot.message is not None:
             raise RuntimeError(f"unarmed Nokia {name}")
-        group = (status - 0x108) // 8
-        self.wr(0x104, 1 << {10: 12, 12: 10}.get(group, group))
+        self._raise_group(status, name)
         self.wr(status, mask)
         self.n._call(0x11A28, self.irq)
         self.wr(status, 0)
