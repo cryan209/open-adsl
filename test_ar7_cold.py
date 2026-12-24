@@ -48,12 +48,13 @@ class ColdStart(unittest.TestCase):
 
     def test_four_kilometres_of_cable(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3072, 1056))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3264, 1056))
 
     def test_crosstalk_from_other_adsl_pairs(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE),
-                           Noise(*noise_snr(-140), crosstalk=(("adsl", 24),)), parse_loop("2000"))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (6048, 544))
+                           Noise(*noise_snr(-140), crosstalk=(("adsl", 24),)), parse_loop("1000"))
+        # 1376 down without the analog equaliser.
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5472, 832))
 
     def test_a_dropout_loses_and_regains_cell_sync(self):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
@@ -72,19 +73,19 @@ class ColdStart(unittest.TestCase):
                          [0x13, 0x12, 0x13, 0x12])
 
     def test_redial_after_the_link_drops(self):
-        """The second try loses the signal while it measures the line, and fails."""
+        """The second try loses the signal while it trains its equalisers, and fails."""
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
         first, second, third = connections(
             cpu, waveform("c-tones", 2208000, 12000), 65000, 2, rate=2208000, handshake="duplex",
             fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
             showtime_superframes=5, frame_cycles=round(DSP_MHZ * 1e6 / FRAME_RATE),
-            noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(700, 4000), Fault(42000, 3000)))
+            noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(700, 4000), Fault(34000, 3000)))
         self.assertEqual((first.reason, first.left_showtime), ("502T dropped the link", 2140))
         self.assertFalse(first.connected)
-        self.assertEqual(second.reason, "502T gave up in state 97 (C-REVERB-RA timed out before R-SEGUE-RA)")
+        self.assertEqual(second.reason, "502T gave up in state 87 (C-REVERB-RA timed out before R-SEGUE-RA)")
         self.assertEqual(third.reason, "sustained Showtime")
         self.assertTrue(third.connected)
-        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (3072, 1056))
+        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (3232, 1056))
 
 
 if __name__ == "__main__":

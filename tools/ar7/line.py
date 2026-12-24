@@ -14,7 +14,7 @@ from pathlib import Path
 from random import Random
 from struct import pack, unpack_from
 
-from dmt import gauss_add, python_fft
+from dmt import float_fft, gauss_add
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
 from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
@@ -36,6 +36,7 @@ FRAME_RATE = 4000 * 69 / 68  # Interrupts a second, sync symbols included.
 DSP_MHZ = 200  # Assumed. The longest frame handler needs at least 160.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
+SECOND = 0x880       # From the first receive path's bank to the second's.
 RX_FFT = 0x02010478  # 1: the receive bank holds FFT bins. 0: raw samples, while the firmware sets its receive gain.
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
 PULSE_READS = frozenset((0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414))
@@ -93,6 +94,15 @@ def phase_block(values, frame, case, after, rate):
     return octet_phase(values, (frame - after) * len(values), rate, GALF)
 
 
+def fill(cpu, address, values):
+    """Store signed halfwords, as the receive DMA does."""
+    data = pack(f"<{len(values)}h", *values)
+    if hasattr(cpu.ram_bytes, "write"):
+        cpu.ram_bytes.write(address, data)
+    else:
+        cpu.ram_bytes.update((address + i, v) for i, v in enumerate(data))
+
+
 def fft_bank(values, scale=128, dither=None):
     """Candidate receive adapter: one 512-sample period to signed I/Q pairs.
 
@@ -105,7 +115,7 @@ def fft_bank(values, scale=128, dither=None):
     """
     if len(values) != 512:
         raise ValueError("expected one full 512-sample FFT period")
-    transformed = python_fft(values)
+    transformed = float_fft(values)
     if dither:
         fraction = dither.random
         return tuple(max(-32768, min(32767, round(y / scale + fraction() - 0.5)))
@@ -853,7 +863,15 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             values += values[:samples - len(values)]
         elif len(values) < samples:             # Training symbols, one period long.
             values = values + values[:samples - len(values)]
-        cpu.ram_bytes.update((base + i, v) for i, v in enumerate(pack(f"<{samples}h", *values)))
+        fill(cpu, base, values)
+        if pair:
+            other = pair.receiver.other
+            if cpu.last_mmio_write(RX_FFT + 0x400) == 0:
+                other = tuple(max(-32768, min(32767, round(v))) for v in other)
+                other += other[:samples - len(other)]
+            else:
+                other = fft_bank(other[-512:], FFT_SCALE, Random(f"{noise.seed}/fft/second/{frame}"))
+            fill(cpu, base + SECOND, other)
 
         def decoded():  # Return from the guest's phase decoder.
             octet = cpu.reg[0][4]

@@ -62,6 +62,12 @@ class GuestRam(MutableMapping):
             self.data[i] = value
             self.tag[i] = 1
 
+    def write(self, addr, data):
+        """Store consecutive known bytes."""
+        i, end = self.index(addr), self.index(addr + len(data) - 1) + 1
+        self.data[i:end] = data
+        self.tag[i:end] = b"\1" * len(data)
+
     def __delitem__(self, addr):
         self[addr]
         self.tag[addr - RAM] = 0

@@ -10,19 +10,19 @@ symbol boundary by writing one odd frame length. The bench obeys both.
 
 from dataclasses import dataclass
 from functools import lru_cache
-from math import cos, pi, sqrt
+from cmath import exp
+from math import cos, log, pi, sqrt
 from random import Random
 
 import copper
 import g9961
-from dmt import fir, gauss_add
+from dmt import fir, float_fft, gauss_add
 
 FS = 2208000
 TAPS = 1024
 LEAD = 64                       # Samples kept ahead of the wavefront for precursors.
 FRAME = 0x02010424              # Receive frame length, bytes.
 TEQ = 0x02030100                # 32 words, each two Q14 taps, low half first.
-TEQ_END = TEQ + 128
 UNITY = 1 << 14
 # Assumed. On the flat bench signals arrive at up to full scale and need 1/128.
 # Here the firmware's gain control brings them down to peaks near 4600. At
@@ -39,6 +39,10 @@ PGA = (tuple(3 * min(n, 13) for n in range(16)), tuple(3 * min(n, 4) for n in ra
        tuple(range(16)))
 OFFSET = -16.5
 PGA_12, PGA_3 = 0x02040004, 0x02040005  # Gain stages: 1 and 2 (low, high nibble), 3 (low).
+# The high nibble of PGA_3 sets the analog equaliser, 0 to 5.
+AEQ_STEP = 6.4                  # dB/MHz a step.
+AEQ_ZERO = 300e3                # Assumed: where it neither amplifies nor attenuates.
+AEQ_TAPS = 256
 
 
 def parse_loop(text):
@@ -230,56 +234,106 @@ class Upstream:
         return out
 
 
-class Receiver:
-    """The 502T's converter, equaliser and frame clock."""
+@lru_cache(maxsize=8)
+def analog_equalizer(setting):
+    """Causal, minimum-phase filter whose gain in dB rises straight with frequency."""
+    size, half = 8 * AEQ_TAPS, 4 * AEQ_TAPS
+    slope = AEQ_STEP * setting / 1e6 * log(10) / 20
+    # The real cepstrum, folded onto positive time, gives the minimum phase.
+    cepstrum = copper._real_ifft([complex(slope * (min(i, size - i) * FS / size - AEQ_ZERO)) for i in range(size)])
+    folded = [c * (1 if i in (0, half) else 2 if i < half else 0) for i, c in enumerate(cepstrum)]
+    return tuple(copper._real_ifft([exp(z) for z in float_fft(folded)])[:AEQ_TAPS])
 
-    def __init__(self):
-        self.stages = [0, 0, 0]
+
+class Channel:
+    """One of the AR7's two receive paths behind the converter: an equaliser and a frame clock."""
+
+    def __init__(self, frame, teq):
+        self.frame, self.teq = frame, teq
         self.taps = None        # Until the first write: straight through.
         # A length written in one frame applies two frames later. With one, the
         # first prefixed window would end 29 samples into the next symbol.
         self.length = self.latched = 512
-        self.history = [0] * 1024
 
-    def program(self, writes):
-        """Follow the register writes of one DSP frame."""
-        for _, address, value in writes:
-            if address == FRAME:
-                if not 0 < value // 2 <= 1024:
-                    raise ValueError(f"receive frame length {value:#x} is not modelled")
-                self.length = value // 2
-            elif address == PGA_12:
-                self.stages[:2] = value & 15, value >> 4 & 7
-            elif address == PGA_3:
-                self.stages[2] = value & 15
-            elif TEQ <= address < TEQ_END:
-                if self.taps is None:
-                    self.taps = [0] * 64
-                at = (address - TEQ) // 2
-                self.taps[at] = signed(value)
-                self.taps[at + 1] = signed(value >> 16)
+    def program(self, address, value):
+        if address == self.frame:
+            if not 0 < value // 2 <= 1024:
+                raise ValueError(f"receive frame length {value:#x} is not modelled")
+            self.length = value // 2
+        elif self.teq <= address < self.teq + 128:
+            if self.taps is None:
+                self.taps = [0] * 64
+            at = (address - self.teq) // 2
+            self.taps[at] = signed(value)
+            self.taps[at + 1] = signed(value >> 16)
 
     def next_length(self):
         length, self.latched = self.latched, self.length
         return length
 
+    def period(self, samples, late=0):
+        """The 512 samples that end `late` before the last one, equalised."""
+        end = len(samples) - late
+        if self.taps is None:
+            return tuple(samples[end - 512:end])
+        return tuple(fir(samples[end - 512 - len(self.taps) + 1:end - 512], samples[end - 512:end],
+                         [t / UNITY for t in self.taps]))
+
+
+class Receiver:
+    """The 502T's analog equaliser, converter and two receive paths."""
+
+    def __init__(self):
+        self.stages = [0, 0, 0]
+        self.setting = 0        # Of the analog equaliser.
+        self.line = [0.0] * (AEQ_TAPS - 1)
+        self.main, self.second = Channel(FRAME, TEQ), Channel(FRAME + 0x400, TEQ + 0x1000)
+        self.history = [0] * 2048
+        self.lag = 0            # Samples that the second path's frames end behind the first's.
+        self.other = ()         # The second path's samples in this frame.
+
+    @property
+    def length(self):
+        return self.main.length
+
+    def program(self, writes):
+        """Follow the register writes of one DSP frame."""
+        for _, address, value in writes:
+            if address == PGA_12:
+                self.stages[:2] = value & 15, value >> 4 & 7
+            elif address == PGA_3:
+                self.stages[2], self.setting = value & 15, min(value >> 4 & 15, 5)
+            else:
+                self.main.program(address, value)
+                self.second.program(address, value)
+
+    def next_length(self):
+        length = self.main.next_length()
+        self.lag += length - self.second.next_length()
+        return length
+
     def convert(self, values, training):
-        """Amplify, sample to 16 bits, and in training equalise one period."""
+        """Equalise, amplify and sample to 16 bits. In training return one period."""
         scale = self.gain()
-        out = [max(-32768, min(32767, round(v * scale))) for v in values]
-        return self.period(out) if training else tuple(out)
+        if self.setting:
+            shaped = fir(self.line, values, analog_equalizer(self.setting))
+        else:
+            shaped = values
+        self.line = [*self.line, *values][1 - AEQ_TAPS:]
+        return self.split([max(-32768, min(32767, round(v * scale))) for v in shaped], training)
 
     def gain(self):
         return 10 ** ((OFFSET + sum(table[n] for table, n in zip(PGA, self.stages))) / 20)
 
-    def period(self, values):
-        """Take one frame of converter samples; return its last 512, equalised."""
-        joined = self.history + list(values)
-        self.history = joined[-1024:]
-        if self.taps is None:
-            return tuple(joined[-512:])
-        return tuple(fir(joined[-512 - len(self.taps) + 1:-512], joined[-512:],
-                         [t / UNITY for t in self.taps]))
+    def split(self, values, training=True):
+        """Hand one frame of converter samples to both paths; return the first one's."""
+        if not training:
+            self.lag, self.other = 0, tuple(values)
+            return self.other
+        self.history = [*self.history, *values][-2048:]
+        # A frame that would end in the future is taken a symbol earlier.
+        self.other = self.second.period(self.history, self.lag % (544 if self.second.length == 544 else 512))
+        return self.main.period(self.history)
 
 
 def signed(value):

@@ -61,10 +61,10 @@ class ReceiverTests(unittest.TestCase):
     def test_equalizer_taps(self):
         r = loop.Receiver()
         x = list(range(512))
-        self.assertEqual(r.period(x), tuple(x))
+        self.assertEqual(r.split(x), tuple(x))
         # Taps 0 and 1 share the first word, low half first.
         r.program([(0, loop.TEQ, 0xC000 << 16 | 0x4000)])
-        self.assertEqual(r.period(x), (-511.0,) + (1.0,) * 511)
+        self.assertEqual(r.split(x), (-511.0,) + (1.0,) * 511)
 
     def test_gain_steps(self):
         r = loop.Receiver()
@@ -72,6 +72,46 @@ class ReceiverTests(unittest.TestCase):
                                (0x7F, 0x52, 53)):
             r.program([(0, loop.PGA_12, low), (0, loop.PGA_3, third)])
             self.assertAlmostEqual(r.gain(), 10 ** ((db + loop.OFFSET) / 20))
+
+    def test_analog_equaliser(self):
+        """A straight slope in dB, 0 dB at its reference, set by the high nibble of the third gain."""
+        size = 4096
+        for setting in range(6):
+            r = loop.Receiver()
+            r.program([(0, loop.PGA_3, setting << 4 | 2)])
+            self.assertEqual((r.stages[2], r.setting), (2, setting))
+            shaped = dmt.float_fft(list(loop.analog_equalizer(setting)) + [0.0] * (size - loop.AEQ_TAPS))
+            for f in (138e3, 300e3, 600e3, 1100e3):
+                k = round(f * size / loop.FS)
+                self.assertAlmostEqual(20 * math.log10(abs(shaped[k])),
+                                       loop.AEQ_STEP * setting * (k * loop.FS / size - loop.AEQ_ZERO) / 1e6, delta=0.1)
+        rng = random.Random(4)
+        x = [rng.gauss(0, 3000) for _ in range(1024)]
+        whole, parts = loop.Receiver(), loop.Receiver()
+        for r in (whole, parts):
+            r.program([(0, loop.PGA_3, 0x30), (0, loop.PGA_12, 6)])
+        self.assertEqual(whole.convert(x, False), parts.convert(x[:300], False) + parts.convert(x[300:], False))
+
+    def test_second_path(self):
+        """Its own frame clock and equaliser, on the same samples."""
+        r, x = loop.Receiver(), list(range(4096))
+        at = [0]
+
+        def frame(*writes):
+            length = r.next_length()
+            main = r.split(x[at[0]:at[0] + length])
+            at[0] += length
+            r.program([(0, *w) for w in writes])
+            return main, r.other
+        frame()
+        self.assertEqual(*frame((loop.FRAME, 72 * 2), (loop.FRAME + 0x400, 56 * 2)))
+        frame((loop.FRAME, 1024), (loop.FRAME + 0x400, 1024))
+        frame()                 # The short one.
+        main, other = frame()
+        self.assertEqual(main[-1] - other[-1], 16)
+        r.program([(0, loop.TEQ + 0x1000, 0x2000)])
+        main, other = frame()
+        self.assertEqual((main[-1] - 16) / 2, other[-1])
 
 
 class FaultTests(unittest.TestCase):
