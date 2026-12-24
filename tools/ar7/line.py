@@ -22,7 +22,7 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .corrector import Corrector
-from .loop import FFT_SCALE, Cable, Fault, Pair, Upstream, noise_snr, parse_loop, up_gain
+from .loop import FFT_SCALE, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, up_gain
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -127,10 +127,22 @@ class Noise:
     under nominal: the peer cuts back its power (nPCB=6) on so short a loop.
     Every frame has its own
     seed: a resumed run hears what an uninterrupted one did.
+
+    `crosstalk` lists (service, pairs) that share the cable, for a copper pair.
     """
     down_db: float | None = None
     up_db: float | None = None
     seed: int = 1
+    crosstalk: tuple = ()
+
+    def coupled(self, network, way, seed, rate=2 * FS):
+        """This way's crosstalk, in the units of `sigma_down`, `sigma_up` or the G.hs tap."""
+        if not self.crosstalk:
+            return None
+        unit = Noise(*noise_snr(0))
+        sigma = (unit.sigma_down() if way == "down" else unit.sigma_up() if rate == 2 * FS
+                 else unit.sigma_up() * 8192 / 2)
+        return Crosstalk(self.crosstalk, network, way, sigma, seed, rate)
 
     def sigma_down(self):
         """In counts, each 2.208-MS/s sample at the 502T."""
@@ -301,7 +313,8 @@ class TrainingPeer:
         self.request = next(self.rx)
         self.written = 0
         self.observed = bytearray()  # Packed native TX, enough to rebuild this peer.
-        self.cables = (Cable(network), Upstream(network, noise.sigma_up(), seed)) if network else None
+        self.cables = (Cable(network), Upstream(network, noise.sigma_up(), seed, noise.coupled(network, "up", seed))
+                       ) if network else None
         if network:
             self.up.agc = 1 / up_gain(network)
         self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
@@ -438,6 +451,9 @@ class CapabilityPeer(PostSilencePeer):
         super().__init__("duplex", flag_delay_blocks)
         self.noise = noise
         self.pair = Pair(network) if network else None
+        # Pickled with the peer, so a resumed run hears the same.
+        self.crosstalk = [noise.coupled(network, way, noise.seed, rate)
+                          for way, rate in (("down", 2 * FS), ("up", FS // 2))]
         self.negotiation = Negotiation("c", DEFAULT_CAPABILITIES)
         self.wire = bytearray()
         self.phase_signs = []
@@ -727,6 +743,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("data verification needs negotiation and at least three superframes")
     if network and (not negotiate or not showtime_superframes):
         raise ValueError("a copper pair needs negotiation and data verification")
+    if noise.crosstalk and not network:
+        raise ValueError("crosstalk needs a copper pair")
     if faults and not network:
         raise ValueError("faults need a copper pair")
     if checkpoint and not negotiate:
@@ -803,7 +821,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 if elapsed is not None:
                     values = disturb(faults, elapsed + frame, values, "down")
             line_samples = values
-            values = pair.receiver.convert(noise.line(values, frame), bool(training))
+            values = noise.line(values, frame)
+            if peer.crosstalk[0]:
+                values = peer.crosstalk[0].add(values)
+            values = pair.receiver.convert(values, bool(training))
         if training and showtime_superframes:
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
@@ -874,6 +895,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if elapsed is not None and heard:
                 heard = disturb(faults, elapsed + frame, heard, "up", 8192 / 2)
             heard = noise.handshake_up(heard, frame)
+            if pair and heard and peer.crosstalk[1]:
+                heard = peer.crosstalk[1].add(heard)
             observed = upstream.observe(frame + 1, pair.level(heard) if pair else heard)
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
@@ -1110,6 +1133,9 @@ def main():
                         "or a G.996.1 test loop such as T#7")
     p.add_argument("--noise-floor", type=float, default=-140, metavar="DBM/HZ",
                    help="with --loop, the noise at both ends (default %(default)s)")
+    p.add_argument("--crosstalk", action="append", default=[], metavar="KIND:N",
+                   help="with --loop, add crosstalk from N other pairs in the cable (1 to 49), by G.996.1; "
+                        "KIND is adsl, dsl (ISDN), hdsl or t1; repeatable")
     p.add_argument("--drop", action="append", default=[], metavar="START:LENGTH[:WAY]",
                    help="with --loop, lose the signal for LENGTH symbols (4059 a second), START symbols into "
                         "SHOWTIME; WAY is down (default), up or both; repeatable")
@@ -1122,6 +1148,12 @@ def main():
         faults = tuple([Fault.parse(t, False) for t in args.drop] + [Fault.parse(t, True) for t in args.burst])
     except ValueError as exc:
         p.error(f"--drop/--burst: {exc}")
+    try:
+        crosstalk = tuple(map(parse_crosstalk, args.crosstalk))
+    except ValueError as exc:
+        p.error(f"--crosstalk: {exc}")
+    if crosstalk and not args.loop:
+        p.error("--crosstalk needs --loop")
     if faults and not args.loop:
         p.error("--drop and --burst need --loop")
     if args.redials < 0 or args.redials and not args.loop:
@@ -1138,7 +1170,7 @@ def main():
             network = parse_loop(args.loop)
         except ValueError as exc:
             p.error(f"--loop: {exc}")
-        noise = Noise(*noise_snr(args.noise_floor), args.noise_seed)
+        noise = Noise(*noise_snr(args.noise_floor), args.noise_seed, crosstalk)
     for snr in (args.down_snr, args.up_snr):
         if snr is not None and not (args.negotiate and 0 <= snr <= 100):
             p.error("--down-snr and --up-snr need --negotiate and 0 to 100 dB")

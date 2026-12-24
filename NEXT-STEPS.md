@@ -64,12 +64,13 @@ or each other. None is a physical-hardware test.
 - **D-Link DSL-502T (TI AR7)** ([DLINK-DSL-502T.md](docs/DLINK-DSL-502T.md)):
   the firmware runs from cold reset to link-up with error-free ATM cells
   ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to
-  white noise and to copper pairs up to 5.5 km. It repairs a
+  white noise, to copper pairs up to 5.5 km and to crosstalk. It repairs a
   lost symbol, rides out dropouts of up to 0.35 s, drops the link after that, and connects again when the
   driver asks, also after a failed start. The whole modem
   runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
   and the web interface, with traffic over the line. Next are
-  crosstalk and echo.
+  echo and the analog equaliser, which may explain the low rates under
+  crosstalk near 1 km.
 
 ### 3. Roadmap
 

@@ -50,6 +50,11 @@ class ColdStart(unittest.TestCase):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
         self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3072, 1056))
 
+    def test_crosstalk_from_other_adsl_pairs(self):
+        result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE),
+                           Noise(*noise_snr(-140), crosstalk=(("adsl", 24),)), parse_loop("2000"))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (6048, 544))
+
     def test_a_dropout_loses_and_regains_cell_sync(self):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
         result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",

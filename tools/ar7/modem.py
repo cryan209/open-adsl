@@ -18,7 +18,7 @@ import threading
 
 from . import exchange, line
 from .dspport import SELECT, WINDOW, DspPort, Select
-from .loop import noise_snr, parse_loop
+from .loop import noise_snr, parse_crosstalk, parse_loop
 from .mailbox import HOST_ACTREQ, inspect
 from .router import IRQ_DSP, RESET, Router
 from .tidsl import parse
@@ -148,7 +148,7 @@ class LiveDriver:
         self.router.sar.receive(cell)
 
 
-def connect(driver, loop="1000", snr=-140, **options):
+def connect(driver, loop="1000", snr=-140, crosstalk=(), **options):
     """Start the DSP when the driver does, and run the line until the driver stops it.
 
     Returns the bench's results, one for each connection."""
@@ -159,7 +159,7 @@ def connect(driver, loop="1000", snr=-140, **options):
     return line.connections(
         cpu, line.waveform("c-tones", rate, 12000), 10**9, 10**9, rate=rate, handshake="duplex", fft_input=True,
         flag_delay_blocks=8, respond_to_tx=True, negotiate=True, showtime_superframes=10**7,
-        frame_cycles=round(line.DSP_MHZ * 1e6 / line.FRAME_RATE), noise=line.Noise(*noise_snr(snr)),
+        frame_cycles=round(line.DSP_MHZ * 1e6 / line.FRAME_RATE), noise=line.Noise(*noise_snr(snr), crosstalk=crosstalk),
         network=parse_loop(loop), driver=driver, **options)
 
 
@@ -233,6 +233,8 @@ def main():
     parser.add_argument("image", type=Path, help="the AU V1 firmware image of the router")
     parser.add_argument("dsp", type=Path, help="its ar0700xx.bin")
     parser.add_argument("--loop", default="1000", help="the copper pair, as in tools.ar7.line")
+    parser.add_argument("--crosstalk", action="append", default=[], metavar="KIND:N",
+                        help="crosstalk from N other pairs, as in tools.ar7.line")
     parser.add_argument("--port", type=int, default=8502, help="of the router's web interface")
     parser.add_argument("--far-port", type=int, help="also open the web page at the far end, through the router")
     parser.add_argument("--flash", type=Path, metavar="FILE", help="keep the router's settings in FILE")
@@ -242,6 +244,10 @@ def main():
         parse_loop(options.loop)
     except ValueError as error:
         parser.error(f"--loop: {error}")
+    try:
+        crosstalk = tuple(map(parse_crosstalk, options.crosstalk))
+    except ValueError as error:
+        parser.error(f"--crosstalk: {error}")
     kept = options.flash and options.flash.exists() and bytearray(options.flash.read_bytes())
     router = Router(options.image.read_bytes(), flash=kept or None)
 
@@ -271,7 +277,7 @@ def main():
         router.lan.listen(options.far_port, exchange.WEB)
         say(f"http://127.0.0.1:{options.far_port}/ is the page at the far end of the line")
     while True:
-        results = connect(driver, options.loop, progress=progress)
+        results = connect(driver, options.loop, crosstalk=crosstalk, progress=progress)
         if not driver.stopped:
             say(f"the DSP stopped: {results[-1].reason}")
             driver.wait(lambda: driver.stopped)

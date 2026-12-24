@@ -7,6 +7,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 import dmt
+import g9961
 from gdmt_init import AnnexA
 from tools.ar7 import line, loop
 from tools.ar7.line import Noise, TrainingPeer, rebuild
@@ -93,6 +94,52 @@ class FaultTests(unittest.TestCase):
         self.assertNotEqual(burst.apply([1.0] * 4, 3, 1), burst.apply([1.0] * 4, 3, 2))
 
 
+class CrosstalkTests(unittest.TestCase):
+    NETWORK = loop.parse_loop("2000")
+
+    def measured(self, way, rate, disturbers, tones):
+        """Mean noise power on some tones, in dBm/Hz, against `Noise`'s own white noise."""
+        size = rate * 512 // line.FS // 2
+        talk = Noise(crosstalk=disturbers).coupled(self.NETWORK, way, 1, rate)
+        blocks = 300
+        # A Hann window, as the spectra fall steeply.
+        window = [.5 - .5 * math.cos(math.tau * i / size) for i in range(size)]
+        power = [0.0] * size
+        for _ in range(blocks):
+            values = talk.add([0.0] * size)
+            for k, z in enumerate(dmt.float_fft([v * w for v, w in zip(values, window)])):
+                power[k] += abs(z) ** 2
+        unit = talk.sigma ** 2 * sum(w * w for w in window) * blocks
+        return [10 * math.log10(sum(power[k - 1:k + 2]) / 3 / unit) for k in tones]
+
+    def expected(self, way, disturbers, tones):
+        psd = loop.crosstalk_psd(disturbers, self.NETWORK, way)
+        return [g9961.w_to_dbm(sum(psd(j * 4312.5) for j in (k - 1, k, k + 1)) / 3) for k in tones]
+
+    def test_spectrum_follows_g996_1(self):
+        for way, rate, tones in (("down", 2 * line.FS, (12, 40, 100, 200)), ("up", 2 * line.FS, (10, 20, 40, 200)),
+                                 ("up", line.FS // 2, (10, 20, 30))):
+            for disturbers in ((("adsl", 24),), (("hdsl", 10), ("t1", 4))):
+                with self.subTest(way=way, rate=rate, disturbers=disturbers):
+                    for got, want in zip(self.measured(way, rate, disturbers, tones),
+                                         self.expected(way, disturbers, tones)):
+                        self.assertAlmostEqual(got, want, delta=1)
+
+    def test_blocks_of_any_size_join_up(self):
+        a, b = (Noise(crosstalk=(("dsl", 24),)).coupled(self.NETWORK, "down", 1) for _ in range(2))
+        whole = a.add([0.0] * 1200)
+        self.assertEqual(whole, b.add([0.0] * 507) + b.add([0.0] * 5) + b.add([0.0] * 688))
+
+    def test_parse(self):
+        self.assertEqual(loop.parse_crosstalk("hdsl:10"), ("hdsl", 10))
+        for text in ("hdsl", "vdsl:3", "dsl:0", "dsl:50", "dsl:-1", "dsl:x"):
+            with self.assertRaises(ValueError):
+                loop.parse_crosstalk(text)
+
+    def test_none_by_default(self):
+        self.assertIsNone(Noise().coupled(self.NETWORK, "down", 1))
+
+
 class DitherTests(unittest.TestCase):
     def test_a_weak_repeating_tone_shows_its_rounding_error(self):
         """Undithered, a repeated symbol rounds alike each time and seems noise-free."""
@@ -161,7 +208,7 @@ class RedialTests(unittest.TestCase):
 class RebuildTests(unittest.TestCase):
     def test_a_rebuilt_peer_continues_identically(self):
         selection = AnnexA.R_ACK1 | AnnexA.ATM
-        network, noise = loop.parse_loop("2000"), Noise(*loop.noise_snr(-140))
+        network, noise = loop.parse_loop("2000"), Noise(*loop.noise_snr(-140), crosstalk=(("adsl", 24),))
         rng = random.Random(3)
 
         def step(peer, length, samples):

@@ -1037,14 +1037,77 @@ Assumptions and limits:
   training began. The weakest tone's SNR, over 2^bits - 1, rose from -5 to 29 dB.
 * The central end is given an ideal equaliser for its upstream band and a gain
   set from the cable. Without the equaliser its SNR stopped near 33 dB at 2 km.
-* Noise is white: no crosstalk, so these are better rates than a real binder
-  would give. Echo, the analog equaliser (always at its top setting during
+* Noise here is white. [Crosstalk](#crosstalk) lowers these rates. Echo, the analog equaliser (always at its top setting during
   training), the transmit gain and the transmit frame length are not modelled.
 * The firmware's own shift of its transmit frame, 28 samples more than the
   receive one, is ignored.
 * On a long line a few strong low tones dominate, and now and then they line up
   beyond the converter's 16 bits. At 4 km 4 symbols in 13800 did in one run.
   The firmware repairs the damage. The analog equaliser would make it rarer.
+
+### Crosstalk
+
+With `--loop`, `--crosstalk KIND:N` adds the noise that N other pairs in the
+cable couple into this one, on top of `--noise-floor`. Repeat it to mix
+services. `modem.py` takes it too. The spectra and coupling are those of G.996.1
+clause 7, from [`g9961.py`](../../g9961.py):
+
+| Kind | Neighbours | At the 502T | At the central end |
+| --- | --- | --- | --- |
+| `adsl` | G.992.1 ADSL | upstream NEXT, downstream FEXT | downstream NEXT, upstream FEXT |
+| `dsl` | ISDN basic access | NEXT | NEXT |
+| `hdsl` | HDSL | NEXT | NEXT |
+| `t1` | T1 in an adjacent binder | NEXT | NEXT |
+
+NEXT is coupled from transmitters at the same end, FEXT from those at the far
+end, through the cable. White noise is filtered to the spectrum, and a test checks
+the result to within 1 dB at both ends. It is present from the first frame, G.hs included.
+
+Downstream/upstream in kbit/s, at -140 dBm/Hz. Every link held four superframes
+with no CRC or byte error:
+
+| Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 1000 m | 7616/1120 | 7616/1088 | 7616/896 | **1376**/832 | **1536**/1120 |
+| 2000 m | 7616/1120 | 7616/832 | 7616/640 | 6048/544 | 2944/1120 |
+| 3000 m | 7264/1120 | 6432/544 | 5088/352 | 5824/320 | **no link** |
+| 4000 m | 3072/1056 | 2208/320 | 1088/128 | 2688/96 | no link |
+
+The bold cells are far below what the noise allows. Counting bits from the SNR on
+each tone, before framing overhead, gives about 5800, 7600 and 2100 kbit/s. In the
+`t1` failures the firmware reports Bmax = 0 and training ends there.
+
+At 1000 m with `adsl` the loss comes from the firmware's equaliser and symbol
+boundary, not from the noise itself:
+
+| 1000 m | Boundary shift | Downstream, kbit/s |
+| --- | ---: | ---: |
+| No crosstalk | 72 | 7616 |
+| 24 `adsl` | 63 | 1376 |
+| 24 `adsl`, the boundary forced to 72 | 72 | 3808 |
+| the same, with the equaliser taps of the clean run too | 72 | 5664 |
+| No crosstalk, the boundary forced to 63 | 63 | 6528 |
+
+* The amount of noise hardly matters: 1, 10 and 24 `adsl` pairs give 1408,
+  1408 and 1376. Another noise seed gives 1376. Downstream FEXT alone does it (1504);
+  upstream NEXT alone does not (7616).
+* It depends on the length: 600 m 5120, 800 m 4000, 900 m 1760, 1000 m 1376,
+  1100 m 1312, 1200 m 5120, 1500 m 4960.
+* White noise at -101 dBm/Hz moves the boundary too, to 62, but gives 4416. At
+  -115 it stays at 72.
+
+FEXT and T1 noise both grow with frequency. Whether a real 502T does this is not
+known: its analog equaliser, not modelled here, would change what the firmware
+trains on.
+
+Limits:
+
+* The ADSL neighbours transmit at full power on every tone from 7 up, as in G.996.1,
+  also downstream. Neighbours that keep to separate bands, as this bench's central
+  end does, would disturb upstream less.
+* Our own downstream is cut back on short loops, by 12 dB at 1000 m and 6 dB at
+  2000 m. The neighbours' is not.
+* The neighbours are there from start to end. None switches on during SHOWTIME.
 
 ### Error correction
 

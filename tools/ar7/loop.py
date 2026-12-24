@@ -10,10 +10,11 @@ symbol boundary by writing one odd frame length. The bench obeys both.
 
 from dataclasses import dataclass
 from functools import lru_cache
-from math import cos, pi
+from math import cos, pi, sqrt
 from random import Random
 
 import copper
+import g9961
 from dmt import fir, gauss_add
 
 FS = 2208000
@@ -42,7 +43,6 @@ PGA_12, PGA_3 = 0x02040004, 0x02040005  # Gain stages: 1 and 2 (low, high nibble
 
 def parse_loop(text):
     """A cable as METRES or METRES/GAUGE (26 AWG if not given), or a test loop by name."""
-    import g9961
     if text in g9961.LOOPS:
         return copper.Network.from_loop(g9961.LOOPS[text])
     metres, _, gauge = text.partition("/")
@@ -60,6 +60,64 @@ def noise_snr(floor):
     12 dB cutback, R-MEDLEY at -38 dBm/Hz.
     """
     return -52.0 - floor, -38.0 - floor
+
+
+def parse_crosstalk(text):
+    """KIND:N as a (kind, count) disturber."""
+    kind, _, count = text.partition(":")
+    if kind not in DISTURBERS or not count.isdecimal() or not 1 <= int(count) <= 49:
+        raise ValueError(f"{text!r} is not KIND:N with a kind of {', '.join(DISTURBERS)} and N from 1 to 49")
+    return kind, int(count)
+
+
+# What N pairs of each service leave at the 502T and at the central end: G.996.1
+# clause 7. The ADSL disturber downstream fills all subcarriers, 7 to 32 too.
+DISTURBERS = {
+    "adsl": (("adsl-up-next", "adsl-down-fext"), ("adsl-down-next", "adsl-up-fext")),
+    "dsl": (("dsl-next",),) * 2,
+    "hdsl": (("hdsl-next",),) * 2,
+    "t1": (("t1-next",),) * 2,
+}
+
+
+def crosstalk_psd(disturbers, network, way):
+    """Crosstalk in W/Hz, a function of Hz, at the end that receives `way`."""
+    sources = [(source, n) for kind, n in disturbers for source in DISTURBERS[kind][way == "up"]]
+    return g9961.Noise(sources, network, awgn_dbm=None).psd
+
+
+@lru_cache(maxsize=8)
+def shaping(disturbers, network, way, rate=FS):
+    """Filter that turns white noise of 0 dBm/Hz into the crosstalk's spectrum.
+
+    Below the full rate, for G.hs, it ends with the central receiver's band.
+    """
+    psd, size = crosstalk_psd(disturbers, network, way), 4 * TAPS
+    bins = [sqrt(psd(i * rate / size) / 1e-3) * (up_band(i * rate / size) if rate < FS else 1) + 0j
+            for i in range(size // 2 + 1)]
+    h = copper._real_ifft(bins + bins[-2:0:-1])
+    # Zero phase, so centred. The taper keeps a cut from filling the spectrum's gaps.
+    return tuple(h[i] * (.5 + .5 * cos(pi * i / (TAPS // 2))) for i in range(-TAPS // 2, TAPS // 2))
+
+
+class Crosstalk:
+    """Coloured noise from neighbouring pairs. State carries over from block to block."""
+
+    def __init__(self, disturbers, network, way, sigma, seed, rate=FS):
+        """`sigma` is that of white noise of 0 dBm/Hz in the receiver's units, at `rate`."""
+        self.taps = shaping(disturbers, network, way, rate)
+        self.sigma, self.rng = sigma, Random(f"{seed}/crosstalk/{way}/{rate}")
+        self.history = self.white(TAPS - 1)
+
+    def white(self, count):
+        out = gauss_add(self.rng, [0.0] * count, 1.0, self.sigma)
+        return [self.rng.gauss(0, self.sigma) for _ in range(count)] if out is None else list(out)
+
+    def add(self, values):
+        white = self.white(len(values))
+        noise = fir(self.history, white, self.taps)
+        self.history = [*self.history, *white][1 - TAPS:]
+        return [v + n for v, n in zip(values, noise)]
 
 
 @dataclass(frozen=True)
@@ -124,6 +182,11 @@ def up_gain(network):
     return sum(abs(network.gain(k * 4312.5)) for k in range(6, 32)) / 26
 
 
+def up_band(f):
+    """Edge of the central end's receive filter: open to 150 kHz, closed from 300 kHz."""
+    return .5 - .5 * cos(pi * min(1, max(0, (300e3 - f) / 150e3)))
+
+
 @lru_cache(maxsize=4)
 def up_equalizer(network):
     """Inverse of the cable's shape over the upstream band, of mean gain one.
@@ -137,7 +200,7 @@ def up_equalizer(network):
     bins = []
     for i in range(size // 2 + 1):
         f = i * FS / size
-        weight = .5 - .5 * cos(pi * min(1, max(0, (300e3 - f) / 150e3)))
+        weight = up_band(f)
         bins.append(weight * mean / network.gain(f) if weight else 0j)
     bins[-1] = 0j
     h = copper._real_ifft(bins + [z.conjugate() for z in bins[-2:0:-1]])
@@ -147,8 +210,8 @@ def up_equalizer(network):
 class Upstream:
     """The pair towards the central end, its noise, and its equaliser."""
 
-    def __init__(self, network, sigma, seed):
-        self.cable = Cable(network)
+    def __init__(self, network, sigma, seed, crosstalk=None):
+        self.cable, self.crosstalk = Cable(network), crosstalk
         self.taps = up_equalizer(network)
         self.history = [0.0] * (TAPS - 1)
         self.sigma, self.rng = sigma, Random(seed)
@@ -160,6 +223,8 @@ class Upstream:
         if self.sigma:
             noisy = gauss_add(self.rng, heard, 1.0, self.sigma)
             heard = [v + self.rng.gauss(0, self.sigma) for v in heard] if noisy is None else noisy
+        if self.crosstalk:
+            heard = self.crosstalk.add(heard)
         out = fir(self.history, heard, self.taps)
         self.history = [*self.history, *heard][1 - TAPS:]
         return out
