@@ -1113,3 +1113,62 @@ enough, and faults keep counting from the first SHOWTIME:
   480/608, 352/576 and 192/480 kbit/s. The receive gains are the same both times,
   so the difference lies in what the firmware remembers; which variable is not
   traced. At 6500 m it hears no answer at all.
+
+### Web interface
+
+`webui.py` runs the 502T's own management programs (NZ V3.00B02), so its web
+interface can be used without the hardware:
+
+```sh
+python3 -m tools.ar7.webui \
+  DLinkNZ_DSL-502T_singleimage_kernel_fs_V3.00B02.NZ.20060710 \
+  qemu-user-static_7.2+dfsg-7+deb12u18+b3_arm64.deb \
+  --bench ar0700xx.bin --loop 4000
+```
+
+Then open <http://127.0.0.1:8502/>. It needs Docker on an arm64 host with the
+`debian:bookworm-slim` and `python:3.13-slim` images. The modem's container has
+no network; the script passes requests in through `docker exec`, listens only on
+127.0.0.1 and supplies the factory login. Nothing is kept: stopping the script
+removes the containers. Changing the modem's LAN address makes its page send the
+browser to that address on the real network.
+
+The firmware's process manager (`cm_pc`), configuration manager (`cm_logic`),
+`thttpd` and `webcm` run from the image. Three things differ from the router:
+
+- QEMU user mode raises SIGBUS for unaligned MIPS accesses, which the router's
+  kernel fixes up. `cm_logic` makes one at `0x4222d4` while reading
+  `strings.xml`. The script changes the instruction in QEMU that picks this.
+- `/proc/avalanche`, `/proc/ticfg` and `/proc/led_mod` are read from `/var`.
+  The script writes the DSL driver's files there in the layout of the image's
+  own `tiatm.o`. Without `--bench` they show an idle line.
+- There is no ATM, bridge or PPP support, so the WAN never gets an address.
+  `pppd` waits 30 s before each attempt; it would otherwise restart continuously.
+
+When the line comes up the manager searches for a VPI/VCI and then reads
+`avsar_pvc_table`. It crashes if that file is missing, so an empty one is supplied.
+
+**With `--bench`**, the AU V1 DSP firmware runs on the line bench beside it. It
+starts cold, trains over the `--loop` pair and stays connected until the script
+stops, redialling when it goes idle. `driver.py` reads the status from the DSP's
+memory at the addresses the matched driver uses, and the modem's own ADSL page
+shows it. Nothing comes from the central end's copy of the figures.
+
+- **Shown:** line state, modulation, rates, margins and attenuation. The
+  driver's file also has the superframe, CRC, FEC and cell counts.
+- **Not modelled:** transmit power (0), AAL5 packets (0) and the firmware
+  version (blank).
+- **Speed:** the bench runs about ten times slower than the real line. Training
+  takes about 110 s and the page follows within about 10 s, its own polling interval.
+- **Losing the line:** `--drop 12000:3000` cuts the signal 12000 symbols into
+  SHOWTIME. The rates go to 0, the page shows Disconnected once the firmware goes
+  idle, and Connected again after it retrains.
+
+A 200-superframe run at 4000 m, longer than any test, had one burst of 14 wrong
+downstream bytes in superframe 147 (2.5 s) and none before or after. The firmware
+counted one CRC error for it. Whether line noise or the firmware caused it is not
+known.
+
+The two images differ: the web interface is NZ V3.00B02, the DSP firmware AU V1.
+Only status passes between them. ADSL settings changed on the pages do not
+reach the DSP, and no network traffic crosses the line.

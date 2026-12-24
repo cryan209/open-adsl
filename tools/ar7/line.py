@@ -40,6 +40,7 @@ TX_LIMIT = (0x8000CC34, 0x8000CE54)
 PULSE_READS = frozenset((0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414))
 CASES = {"quiet": (), "c-tones": CARRIERS["c"], "offset": (39, 55, 63),
          "pilot": (64,)}
+MMIO_LOG = 1 << 19                       # Register writes kept before the log is trimmed.
 
 
 def waveform(case, rate, level):
@@ -695,14 +696,16 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
            on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
-           faults=(), receiver=None, elapsed=None, ended=None, await_idle=False):
+           faults=(), receiver=None, elapsed=None, ended=None, await_idle=False,
+           watch=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     A redial starts from an idle CPU, with the converter's registers in
     `receiver` and `elapsed` symbols after the first connection's SHOWTIME, the
     clock that `faults` keep. `ended(cpu, pair, bench)` gets what the replay leaves.
     With `await_idle`, the central end falls silent after a failed start
-    and the replay goes on until the firmware gives up too.
+    and the replay goes on until the firmware gives up too. `watch(cpu, messages)`
+    is called after each frame with the firmware's new mailbox messages.
 
     With `frame_cycles`, the foreground program runs between frames for the
     cycles that the interrupt handler left over. Without, it stays parked.
@@ -933,8 +936,17 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 cpu.run_foreground(left, IDLE_LOOP)
             except ValueError as exc:
                 reason = f"foreground: {exc}"
+        if len(cpu.mmio) > MMIO_LOG:
+            if bench:
+                bench.tc.settle(cpu.mmio)
+            cpu.trim_mmio()
+            if bench:
+                bench.tc.seen = len(cpu.mmio)
         if host:
-            for message in host.poll(cpu):
+            arrived = host.poll(cpu)
+            if watch:
+                watch(cpu, arrived)
+            for message in arrived:
                 messages.append((frame + 1, message))
                 if progress:
                     progress("mailbox", frame + 1, message.hex(), "connected" if host.connected else "down")

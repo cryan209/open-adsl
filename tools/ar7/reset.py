@@ -78,6 +78,12 @@ class CPU:
         self.mmio_last[0] = len(history)
         return last.get(addr)
 
+    def trim_mmio(self):
+        """Shorten the write log to the latest value of each address, between frames."""
+        self.last_mmio_write(0)
+        self.mmio[:] = [(0, a, v) for a, v in self.mmio_last[1].items()]
+        self.mmio_last[0] = len(self.mmio)
+
     def data_operand(self, bank, index):
         if index >= 16:
             raise ValueError("register outside C62x register set")
