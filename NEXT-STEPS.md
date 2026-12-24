@@ -69,7 +69,8 @@ or each other. None is a physical-hardware test.
   driver asks, also after a failed start. The whole modem
   runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
   and the web interface, with traffic over the line. Its analog
-  equaliser and second receive path are modelled too. Next is echo.
+  equaliser, second receive path, echo and hybrid choice are modelled too. Next is
+  the transmit gain, and why T1 crosstalk costs more than its noise explains.
 
 ### 3. Roadmap
 

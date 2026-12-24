@@ -1,5 +1,6 @@
 """The 502T bench's copper pair and programmed receive path. No firmware needed."""
 
+import cmath
 import math
 import random
 import unittest
@@ -91,6 +92,54 @@ class ReceiverTests(unittest.TestCase):
         for r in (whole, parts):
             r.program([(0, loop.PGA_3, 0x30), (0, loop.PGA_12, 6)])
         self.assertEqual(whole.convert(x, False), parts.convert(x[:300], False) + parts.convert(x[300:], False))
+
+    def test_echo_follows_the_hybrid(self):
+        network = loop.parse_loop("1000")
+        echo = loop.Echo(network, 0.5)
+        f = 24 * 552000 / 128                           # 103.5 kHz: whole periods in a frame.
+        tone = [1000 * math.cos(2 * math.pi * f * i / 552000) for i in range(128)]
+        heard = {}
+        for hybrid in (0, 1):
+            echo.hybrid = hybrid
+            for _ in range(8):
+                echo.push(tone)
+            echo.queue = echo.queue[-512:]
+            out = echo.add([0.0] * 512)
+            heard[hybrid] = max(map(abs, out)) / 500
+            self.assertAlmostEqual(heard[hybrid], abs(loop.echo_gain(network, hybrid, f)) * loop.echo_filter(f), delta=0.01)
+        self.assertLess(heard[1], heard[0] / 3)
+
+    def test_echo_clock(self):
+        """It pads with silence, whatever the receiver's frame length."""
+        echo = loop.Echo(loop.parse_loop("1000"), 1.0)
+        self.assertEqual(len(echo.add([0.0] * 512)), 512)
+        self.assertEqual(echo.add([5.0] * 71), [5.0] * 71)
+        echo.push(())
+        self.assertEqual(len(echo.queue), 512)
+        echo.push([1] * 136)
+        self.assertEqual(len(echo.queue), 512 + 544)
+
+    def test_hybrid_switch(self):
+        receiver = loop.Receiver(loop.Echo(loop.parse_loop("1000"), 1.0))
+        for value, hybrid in ((0x80, 0), (0x81, 1), (0x82, 2), (0x84, 3), (0x88, 4)):
+            receiver.program([(0, loop.HYBRID, value)])
+            self.assertEqual(receiver.echo.hybrid, hybrid)
+        with self.assertRaises(ValueError):
+            receiver.program([(0, loop.HYBRID, 0x83)])
+
+    def test_receive_filter(self):
+        """The firmware's training setting: a high-pass at 120 kHz."""
+        receiver = loop.Receiver()
+        self.assertEqual(loop.digital_filter(tuple(receiver.filter)), (1.0,) + (0.0,) * (loop.FILTER_TAPS - 1))
+        values = 14, 0xA417, 0x219E, 0x28BF, 0xAE83, 0x28BF, 14, 0x953F, 0x3162, 0x4000, 0x8000, 0x4000
+        receiver.program([(0, loop.FILTER + 2 * i, v) for i, v in enumerate(values)])
+        taps = loop.digital_filter(tuple(receiver.filter))
+
+        def gain(f):
+            return abs(sum(h * cmath.exp(-2j * math.pi * f * i / loop.FS) for i, h in enumerate(taps)))
+        self.assertLess(gain(60e3), 0.07)
+        self.assertGreater(gain(160e3), 0.93)
+        self.assertAlmostEqual(gain(800e3), 1, delta=0.01)
 
     def test_second_path(self):
         """Its own frame clock and equaliser, on the same samples."""

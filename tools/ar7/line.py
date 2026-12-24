@@ -22,7 +22,7 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .corrector import Corrector
-from .loop import FFT_SCALE, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, up_gain
+from .loop import FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, up_gain
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -460,7 +460,9 @@ class CapabilityPeer(PostSilencePeer):
     def __init__(self, flag_delay_blocks, noise=Noise(), network=None):
         super().__init__("duplex", flag_delay_blocks)
         self.noise = noise
-        self.pair = Pair(network) if network else None
+        # Equal densities give the ratio between the two directions' units.
+        unit = Noise(*noise_snr(0))
+        self.pair = Pair(network, unit.sigma_down() / unit.sigma_up() / 8192) if network else None
         # Pickled with the peer, so a resumed run hears the same.
         self.crosstalk = [noise.coupled(network, way, noise.seed, rate)
                           for way, rate in (("down", 2 * FS), ("up", FS // 2))]
@@ -782,7 +784,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ()) + ((network,) if network else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network, "echo") if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
@@ -795,6 +797,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     pair = peer.pair if negotiate else None
     if receiver:
         pair.receiver = receiver
+    elif pair and not start:    # Set during the boot.
+        pair.receiver.program([w for w in cpu.mmio if w[1] == HYBRID or FILTER <= w[1] < FILTER + 24])
     for frame in range(start, frames):
         if progress and frame % 64 == 0:
             progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
@@ -905,6 +909,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if pair:
             pair.receiver.program(cpu.mmio[mmio_start:])
         emitted = tx_copy_samples(cpu.trace)
+        if pair:
+            pair.receiver.echo.push(emitted)
         if on_pcm:
             on_pcm(frame + 1, emitted, line_samples)
         observed = None

@@ -11,7 +11,7 @@ symbol boundary by writing one odd frame length. The bench obeys both.
 from dataclasses import dataclass
 from functools import lru_cache
 from cmath import exp
-from math import cos, log, pi, sqrt
+from math import cos, log, log2, pi, sqrt
 from random import Random
 
 import copper
@@ -43,6 +43,14 @@ PGA_12, PGA_3 = 0x02040004, 0x02040005  # Gain stages: 1 and 2 (low, high nibble
 AEQ_STEP = 6.4                  # dB/MHz a step.
 AEQ_ZERO = 300e3                # Assumed: where it neither amplifies nor attenuates.
 AEQ_TAPS = 256
+# The switch for the hybrid's balance network: one bit each for 1 to 4, none for 0.
+HYBRID = 0x02040010
+# Assumed: ohms, then ohms in parallel with nF. 0 is a plain resistor. The rest
+# are standard values near the best fit to the input impedance over tones 6 to 32
+# of 4 km of 26 AWG, 5 km of 24 AWG, 600 m of 26 AWG, and a pair with a tap.
+BALANCE = (100, 0, 0), (120, 270, 47), (110, 240, 68), (100, 200, 33), (91, 560, 110)
+FILTER = 0x02040024             # Receive high-pass: two sections of exponent, a1, a2, b0, b1, b2.
+FILTER_TAPS = 256
 
 
 def parse_loop(text):
@@ -245,6 +253,88 @@ def analog_equalizer(setting):
     return tuple(copper._real_ifft([exp(z) for z in float_fft(folded)])[:AEQ_TAPS])
 
 
+def transmit_filter(f):
+    """Assumed: the 502T's transmit filter just meets G.992.1's upstream mask.
+
+    That falls by 48 dB an octave from 138 kHz. Past 276 kHz the firmware's own
+    interpolation filter closes too, and is shut from 414 kHz.
+    """
+    if f >= 414e3:
+        return 0.0
+    edge = 1.0 if f <= 276e3 else .5 + .5 * cos(pi * (f - 276e3) / 138e3)
+    return edge * (1.0 if f <= 138e3 else 10 ** (-48 * log2(f / 138e3) / 20))
+
+
+def echo_gain(network, hybrid, f):
+    """The echo over the transmitted wave: how far the line's input is from its balance.
+
+    Behind 100 ohms the hybrid is a bridge. Balanced by 100 ohms it would pass
+    just the line's reflection.
+    """
+    series, shunt, farads = BALANCE[hybrid]
+    balance = series + shunt / (1 + 2j * pi * f * shunt * farads * 1e-9)
+    return network.ports(f).s22 + (copper.Z - balance) / (copper.Z + balance)
+
+
+def echo_filter(f):
+    """Assumed: a second-order analog high-pass at 138 kHz ahead of the converter.
+
+    Without it the test loops T#9 and T#13 do not connect. A fourth-order one
+    gives nearly the same rates. It is applied to the echo alone, as it would
+    take 3 dB or less off the lowest downstream tones.
+    """
+    return 1 / sqrt(1 + (138e3 / f) ** 4)
+
+
+@lru_cache(maxsize=12)
+def echo_response(network, hybrid):
+    """The 502T's transmitter as its receiver hears it. The delay of TAPS / 2 is arbitrary."""
+    size = 4 * TAPS
+    bins = [complex(echo_gain(network, hybrid, f)) * transmit_filter(f) * echo_filter(f) if f < 414e3 else 0j
+            for f in (max(i * FS / size, 100.0) for i in range(size // 2 + 1))]
+    bins[0] = complex(bins[0].real)
+    h = copper._real_ifft(bins + [z.conjugate() for z in bins[-2:0:-1]])
+    return tuple(h[i] * (.5 + .5 * cos(pi * i / (TAPS // 2))) for i in range(-TAPS // 2, TAPS // 2))
+
+
+class Echo:
+    """The 502T's transmitter as its own receiver hears it, in receive counts."""
+
+    def __init__(self, network, scale):
+        """`scale` takes the transmitter's units to receive counts."""
+        self.network, self.hybrid = network, 0
+        self.scale = 4 * scale          # Four, for the zeros put between its samples.
+        self.history = [0.0] * (TAPS - 1)
+        # A frame is heard in the next one. The receiver's one odd frame leaves
+        # the two clocks apart for good.
+        self.queue = [0.0] * 512
+
+    def push(self, samples):
+        """One frame of the transmitter's 552-kS/s samples."""
+        fine = [0.0] * (4 * len(samples) or 512)
+        fine[:4 * len(samples):4] = [v * self.scale for v in samples]
+        self.queue += fir(self.history, fine, echo_response(self.network, self.hybrid))
+        self.history = [*self.history, *fine][1 - TAPS:]
+
+    def add(self, values):
+        heard, self.queue = self.queue[:len(values)], self.queue[len(values):]
+        return [v + e for v, e in zip(values, heard)] + list(values[len(heard):])
+
+
+@lru_cache(maxsize=8)
+def digital_filter(registers):
+    """Impulse response of the receive filter, from its twelve registers."""
+    h = [1.0] + [0.0] * (FILTER_TAPS - 1)
+    for section in (registers[:6], registers[6:]):
+        unit = 1 << section[0]
+        a1, a2, b0, b1, b2 = (signed(v) / unit for v in section[1:])
+        x1 = x2 = y1 = y2 = 0.0
+        for i, x in enumerate(h):
+            y = b0 * x + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+            x1, x2, y1, y2, h[i] = x, x1, y, y1, y
+    return tuple(h)
+
+
 class Channel:
     """One of the AR7's two receive paths behind the converter: an equaliser and a frame clock."""
 
@@ -281,9 +371,12 @@ class Channel:
 
 
 class Receiver:
-    """The 502T's analog equaliser, converter and two receive paths."""
+    """The 502T's analog equaliser, converter, high-pass and two receive paths."""
 
-    def __init__(self):
+    def __init__(self, echo=None):
+        self.echo = echo
+        self.filter = [14, 0, 0, UNITY, 0, 0] * 2
+        self.sampled = [0] * (FILTER_TAPS - 1)
         self.stages = [0, 0, 0]
         self.setting = 0        # Of the analog equaliser.
         self.line = [0.0] * (AEQ_TAPS - 1)
@@ -303,6 +396,13 @@ class Receiver:
                 self.stages[:2] = value & 15, value >> 4 & 7
             elif address == PGA_3:
                 self.stages[2], self.setting = value & 15, min(value >> 4 & 15, 5)
+            elif address == HYBRID:
+                if value & 15 not in (0, 1, 2, 4, 8):
+                    raise ValueError(f"hybrid switch {value:#x} is not modelled")
+                if self.echo:
+                    self.echo.hybrid = (value & 15).bit_length()
+            elif FILTER <= address < FILTER + 24:
+                self.filter[(address - FILTER) // 2] = value
             else:
                 self.main.program(address, value)
                 self.second.program(address, value)
@@ -313,14 +413,23 @@ class Receiver:
         return length
 
     def convert(self, values, training):
-        """Equalise, amplify and sample to 16 bits. In training return one period."""
+        """Add the echo, equalise, amplify, sample to 16 bits and filter.
+
+        In training return one period.
+        """
         scale = self.gain()
+        if self.echo:
+            values = self.echo.add(values)
         if self.setting:
             shaped = fir(self.line, values, analog_equalizer(self.setting))
         else:
             shaped = values
         self.line = [*self.line, *values][1 - AEQ_TAPS:]
-        return self.split([max(-32768, min(32767, round(v * scale))) for v in shaped], training)
+        counts = [max(-32768, min(32767, round(v * scale))) for v in shaped]
+        taps = digital_filter(tuple(self.filter))
+        out = fir(self.sampled, counts, taps) if any(taps[1:]) else counts
+        self.sampled = [*self.sampled, *counts][1 - FILTER_TAPS:]
+        return self.split(out, training)
 
     def gain(self):
         return 10 ** ((OFFSET + sum(table[n] for table, n in zip(PGA, self.stages))) / 20)
@@ -344,10 +453,11 @@ class Pair:
     """Both cable directions and the receive path during G.hs, and the
     receive path alone in training, where `TrainingPeer` owns the cables."""
 
-    def __init__(self, network):
+    def __init__(self, network, scale):
+        """`scale`: see Echo."""
         self.network = network
         self.down, self.up = Cable(network), Cable(network)
-        self.receiver = Receiver()
+        self.receiver = Receiver(Echo(network, scale))
         self.last = 0
 
     def handshake_up(self, samples):

@@ -987,6 +987,8 @@ has to sort that out with hardware the flat bench ignored:
 | `0x02010424` | Receive frame length in bytes, applied two frames later. The firmware moves its symbol boundary by writing one odd length, at frame 17171 or soon after, and sets 544 samples when the prefix starts. |
 | `0x02030100` to `0x0203017c` | Time-domain equaliser: Q14 taps, two a word, low half first. Loaded in C-REVERB2, cleared in C-QUIET5, then loaded again. |
 | `0x02010824`, `0x02031100` | The same two for the second receive path. |
+| `0x02040010` | [Hybrid](#echo-and-hybrid): one bit each for balance networks 1 to 4, or none. |
+| `0x02040024` to `0x0204003a` | Receive filter, two second-order sections of six registers each: exponent, a1, a2, b0, b1, b2. |
 
 Results at -140 dBm/Hz, each held for four superframes with no cell, CRC or
 byte error, and with link-up reported by the firmware:
@@ -995,18 +997,18 @@ byte error, and with link-up reported by the firmware:
 | --- | ---: | ---: | ---: | ---: |
 | 300 m, 26 AWG | 7616 | 1120 | 6.0 dB | 5.7 dB |
 | 1000 m | 7616 | 1120 | 18.0 | 17.7 |
-| 2000 m | 7616 | 1120 | 32.5 | 32.5 |
-| 3000 m | 7392 | 1120 | 46.0 | 46.0 |
-| 3500 m | 5056 | 1120 | 52.5 | 52.6 |
-| 4000 m | 3264 | 1056 | 59.0 | 59.1 |
-| 4500 m | 1952 | 960 | 63.5 (field limit) | |
-| 5000 m | 1120 | 800 | 63.5 | |
-| 5500 m | 672 | 672 | 63.5 | |
-| 6000 m | no link on the first try: see [redialling](#redialling) | | | |
-| T#7 | 2816 | 1056 | 60.5 | 60.5 |
-| T#9, three bridged taps | 4000 | 960 | 57.0 | 56.6 |
-| T#13, two bridged taps | 3648 | 1024 | 57.5 | 57.1 |
-| C#4, two bridged taps | 7616 | 1120 | 46.0 | 45.9 |
+| 2000 m | 7616 | 1120 | 33.0 | 32.5 |
+| 3000 m | 6912 | 1120 | 46.5 | 46.0 |
+| 3500 m | 4256 | 1120 | 53.0 | 52.6 |
+| 4000 m | 2368 | 1056 | 59.5 | 59.1 |
+| 4500 m | 1248 | 960 | 63.5 (field limit) | |
+| 5000 m | 544 | 800 | 63.5 | |
+| 5500 m | 192 | 672 | 63.5 | |
+| 6000 m | no link: see [redialling](#redialling) | | | |
+| T#7 | 2048 | 1056 | 61.0 | 60.5 |
+| T#9, three bridged taps | 2016 | 960 | 57.0 | 56.6 |
+| T#13, two bridged taps | 1856 | 1024 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7456 | 1120 | 46.0 | 45.9 |
 
 The cable column is the mean power loss over tones 33 to 255. The one level
 constant in the model was fitted on a lossless line, so the agreement is a
@@ -1018,8 +1020,8 @@ How the register meanings were found:
   given step, then restored, the attenuation it reported moved by its own
   value for that step. All 25 steps were measured. The search raises the gain
   until the peak passes 4600, then goes back one step.
-* **Frame length.** The boundary shift follows the cable: 65 samples at 300 m,
-  71 at 1000 m, 93 at 3000 m, of which 64 are the model's own lead. With one
+* **Frame length.** The boundary shift follows the cable: 66 samples at 300 m,
+  75 at 1000 m, 96 at 3000 m, of which 64 are the model's own lead. With one
   frame of latency instead of two, the first prefixed window would end 29
   samples into the next symbol, and training fails there.
 * **Equaliser.** Before the analog equaliser and the dither below were modelled,
@@ -1038,9 +1040,7 @@ Assumptions and limits:
   training began. The weakest tone's SNR, over 2^bits - 1, rose from -5 to 29 dB.
 * The central end is given an ideal equaliser for its upstream band and a gain
   set from the cable. Without the equaliser its SNR stopped near 33 dB at 2 km.
-* Noise here is white. [Crosstalk](#crosstalk) lowers these rates. Echo, the transmit gain and the transmit frame length are not modelled.
-* The firmware's own shift of its transmit frame, 28 samples more than the
-  receive one, is ignored.
+* Noise here is white. [Crosstalk](#crosstalk) lowers these rates. The transmit gain is not modelled.
 * On a long line a few strong low tones dominate, and now and then they line up
   beyond the converter's 16 bits. At 4 km 4 symbols in 13800 did in one run.
   The firmware repairs the damage. That was before the analog equaliser was modelled.
@@ -1079,6 +1079,58 @@ interpolation. Left to itself, the firmware now chooses 1 at 300 m, 2 at 800 m, 
   there is not known.
 * The second path is fed only with `--loop`, not on the flat bench.
 
+### Echo and hybrid
+
+A modem hears its own transmitter. With `--loop` the 502T now does too. The hybrid
+subtracts a copy of the transmitted signal, made with a balance network that imitates
+the line. What the network gets wrong comes back as echo.
+
+**Choosing a hybrid.** The firmware does this itself when it starts to send
+R-REVERB1, at frame 11031 or soon after. It sets `0x02040010` to `0x80`, `0x81`, `0x82`,
+`0x84` and `0x88` for 18 frames each, and keeps the cheapest. These are TI's
+"none" and hybrids 1 to 4: the driver's `DEV_HOST_phyPerf_t`, here at `0x800106d0`,
+holds the five costs and the choice. Until echo was modelled there was nothing to
+measure, and the choice meant nothing. Now the cost follows the echo's power (measured before
+the analog high-pass below was added):
+
+| Loop | Echo with none, then 1 to 4, dB | Cost, thousands | Choice |
+| --- | --- | --- | --- |
+| 300 m | -11, -18, -16, -17, -11 | 4657, 568, 1537, 803, 4435 | 1 |
+| 600 m | -11, -22, -18, -29, -12 | 2057, 268, 279, 111, 1469 | 3 |
+| 4000 m | -12, -31, -22, -27, -14 | 2374, 83, 341, 155, 2014 | 1 |
+| C#4 | -14, -14, -17, -12, -15 | 2745, 3982, 3617, 6751, 5145 | none |
+
+The dB are means over the upstream tones, against the transmitted signal.
+
+**Receive filter.** The firmware loads a high-pass at 120 kHz for training, a band-pass
+for G.hs, and nothing while it searches for its receive gain. So it sets the gain with
+the echo included, as the converter has to carry both.
+
+**Symbols do not line up.** The firmware moves its receive boundary, but never writes an
+odd length to the transmit frame registers `0x0201041c` and `0x02030068`. So the edges of
+upstream symbols fall inside downstream ones, and spill into the lowest downstream tones.
+An earlier note here of a transmit shift was wrong: that was the second receive path's.
+
+What echo costs, at -140 dBm/Hz, with the receive filter in both cases:
+
+| Loop | Without echo | With echo |
+| --- | ---: | ---: |
+| 1000 m | 7616 | 7616 |
+| 3000 m | 7616 | 6912 |
+| 4000 m | 3232 | 2368 |
+
+Assumed, as neither firmware nor driver says:
+
+* **Balance networks.** Each is a resistor in series with a resistor and a capacitor in
+  parallel, in standard values near the best fit to four typical lines.
+* **Transmit filter.** It just meets G.992.1's upstream mask, 48 dB an octave from
+  138 kHz. This sets how much echo reaches the downstream tones, and so the rates above.
+* **Analog high-pass.** Second order at 138 kHz, ahead of the converter. Without it
+  the standard test loops T#9 and T#13 do not connect. A fourth-order one changes
+  the rates by 10% at most.
+
+The central end hears no echo of its own.
+
 ### Crosstalk
 
 With `--loop`, `--crosstalk KIND:N` adds the noise that N other pairs in the
@@ -1102,14 +1154,13 @@ with no CRC or byte error:
 
 | Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 m | 7616/1120 | 7616/1088 | 7616/896 | 5472/832 | 6304/1120 |
-| 2000 m | 7616/1120 | 7616/832 | 7616/640 | 6336/544 | 2368/1120 |
-| 3000 m | 7392/1120 | 6720/544 | 5504/352 | 6080/320 | 608/1088 |
-| 4000 m | 3264/1056 | 2272/320 | 1120/128 | 2688/96 | 352/896 |
+| 1000 m | 7616/1120 | 7616/1088 | 7616/896 | 5632/832 | 7072/1120 |
+| 2000 m | 7616/1120 | 7616/832 | 7616/640 | 6208/544 | 3232/1120 |
+| 3000 m | 6912/1120 | 6336/544 | 5504/352 | 5824/320 | 1504/1088 |
+| 4000 m | 2368/1056 | 1856/320 | 1120/128 | 2304/96 | 384/896 |
 
-Counting bits from the SNR on each tone, before framing overhead, allows about 5800
-kbit/s down at 1000 m with `adsl`. With `t1` it allows about 7600, 3800, 2100 and 800
-from 1000 to 4000 m, so there the firmware loses more, most at 3000 m. Why is not traced.
+With `t1` the rates stay below what the noise alone allows, as counted from the SNR
+on each tone, most of all at 3000 m. Why is not traced.
 
 The [analog equaliser](#analog-equaliser-and-second-receive-path) matters here.
 Without it the firmware trained on a signal it had not asked for, and noise that
@@ -1121,8 +1172,7 @@ grows with frequency upset its time-domain equaliser and symbol boundary:
 | Second receive path only | 63 | 1632 |
 | Both | 70 | 5472 |
 
-With `t1` 1000 m gave 1536, and 3000 and 4000 m did not connect. Other lengths with
-24 `adsl` now fit in: 600 m 5824, 800 m 5408, 900 m 5376, 1100 m 4992, 1200 m 5184.
+These were measured before [echo](#echo-and-hybrid) was modelled.
 
 Limits:
 
@@ -1171,11 +1221,11 @@ these start at symbol 700, downstream:
 | Line | Fault | Bytes in error | What the firmware does |
 | --- | --- | ---: | --- |
 | 4000 m | 1 symbol lost | 0 | Repairs it: see [error correction](#error-correction) |
-| 4000 m | 10 lost | 1101 | Nothing |
-| 4000 m | 10 at -110 dBm/Hz | 1095 | Nothing |
-| 4000 m | 100 lost | 10182 | `0x13` 30 symbols in, `0x12` 35 symbols after the end |
-| 4000 m | 200 at -125 dBm/Hz | 17611 | `0x13`, then `0x12` 32 symbols after the end |
-| 4000 m | 1400 lost | 140306 | `0x13`, then `0x12` 31 symbols after the end |
+| 4000 m | 10 lost | 821 | Nothing |
+| 4000 m | 10 at -110 dBm/Hz | 798 | Nothing |
+| 4000 m | 100 lost | 7397 | `0x13` 29 symbols in, `0x12` 32 symbols after the end |
+| 4000 m | 200 at -125 dBm/Hz | 12472 | `0x13`, then `0x12` 29 symbols after the end |
+| 4000 m | 1400 lost | 101831 | `0x13`, then `0x12` |
 | 4000 m | 1450 lost | | Leaves SHOWTIME at symbol 2140 |
 | 1000 m | 1 symbol lost | 0 | Repairs it |
 | 1000 m | 200 at -125 dBm/Hz | 0 | Nothing: the line has margin to spare |
@@ -1209,7 +1259,7 @@ enough, and faults keep counting from the first SHOWTIME:
 
 * **Recovery.** The firmware runs through states 0 to 116 again, fetching its
   overlays again on the way. It returns to about the first connection's rates, 7616/1120
-  at 1000 m and 3232/1056 (3264 at first) at 4000 m, without errors. Cells flow 40368 symbols
+  at 1000 m and 2304/1056 (2368 at first) at 4000 m, without errors. Cells flow 40368 symbols
   (9.9 s) after the request. Its cell counters start again from zero.
 * **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
   107 symbols) until it hears an answer, then connects as usual. The driver does
@@ -1222,15 +1272,14 @@ enough, and faults keep counting from the first SHOWTIME:
 * **Dropouts in a start.** At 4000 m, 3000 symbols lost while the firmware trains its
   equalisers (Bmax 0, then state 87) or right at the start of C-MEDLEY (state 60) fail
   that attempt, and the next one returns to the full rates. Lost 4000 symbols into C-MEDLEY they
-  cost only speed, 672 kbit/s down: the firmware measures the line on its first receive
+  cost only speed, 672 kbit/s down (before echo was modelled): the firmware measures the line on its first receive
   path there and on the second later. 12000 symbols cover both and fail. Later in
   C-MEDLEY 3000 do no harm. Before the second path was modelled 3000 symbols lost in
   G.hs also failed an attempt, and 300 to 2000 elsewhere in training did no harm.
 * **Very long lines.** At 5750, 6000 and 6250 m the first attempt fails in
-  state 17, waiting for the pilot, and the second connects without errors, at
-  480/608, 352/576 and 192/480 kbit/s. The receive gains are the same both times,
-  so the difference lies in what the firmware remembers; which variable is not
-  traced. At 6500 m it hears no answer at all.
+  state 17, waiting for the pilot, and the second in state 87, unable to carry
+  the lowest rate. Before echo was modelled the second connected, at
+  480/608, 352/576 and 192/480 kbit/s.
 
 ### Whole modem
 
@@ -1266,7 +1315,7 @@ driver's first connect request is dropped, because the bench's start-up already 
 Its overlay pointers stay hidden from the DSP, since the bench has its own copy of the pages.
 
 - **Status:** the pages show what the DSP reports. On the default pair that is
-  Connected, 7616/1120 kbit/s, with margins of 23 and 14 dB.
+  Connected, 7616/1120 kbit/s, with margins of 29 and 14 dB.
 - **Traffic:** `pppd` logs in with the image's default account (`username`) on VPI/VCI
   8/35 and gets 203.0.113.10. `--far-port` opens a web page at the far end,
   through the router's NAT and over the line.
