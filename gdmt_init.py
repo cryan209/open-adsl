@@ -741,6 +741,7 @@ def flipped(bits, name, faults, at=0):
 
 class Endpoint:
     side = ""
+    exchange = None     # Live traffic: an iterator of cells to send, with `up` for those received.
 
     def __init__(self, profile, link_in, link_out, trace):
         self.profile = profile
@@ -909,7 +910,8 @@ class Endpoint:
         for n, (name, _, count) in enumerate(() if mux else streams(config)):
             user = packets if n == 0 else None
             channel = self.profile.aal5_vci if user is not None else None
-            cells = traffic(vci + 2 * n if channel is None else channel, user)
+            cells = (self.exchange if self.exchange and n == 0 else
+                     traffic(vci + 2 * n if channel is None else channel, user))
             sources.append((name, count, atm.CellSource(lead_in=8, bit_offset=offset), cells))
         fast_waveform = (coded and sampler is None and monitor.clip_db is None
                          and dmt.native_float_fft(N) is not None)
@@ -918,6 +920,8 @@ class Endpoint:
             if self.showtime_exit:
                 yield QUIET_CP, None
                 continue
+            if self.exchange:
+                self.tx_frame_times.clear()
             table = m.tx_superframe_start()
             # Initial hardware coefficients no longer apply after a bit swap.
             factors = runtime.corrections if runtime and table == initial_table else None
@@ -1015,7 +1019,9 @@ class Endpoint:
                     packets.append(packet)
 
         for n, (name, i, _) in enumerate(streams(config) if not self.stm else ()):
-            if n == 0 and packet_mode:
+            if n == 0 and self.exchange:
+                cells[name, i].on_cell = self.exchange.up
+            elif n == 0 and packet_mode:
                 cells[name, i].on_cell = receive_packet_cell
             else:
                 sink = NumberedCells()
@@ -1046,6 +1052,8 @@ class Endpoint:
                 if d == direction and at == n:
                     self.link_in.add_outage(self.link_in.taken, length * 69 * SYMBOL)
                     self.log(self.rx_pos, f"bench: {length}-superframe signal outage")
+            if self.exchange:
+                self.rx_frame_times.clear()
             table = m.rx_superframe_start()
             loaded = [k for k, e in enumerate(table, 1) if e.bits]
             bins = loaded + ([pilot] if pilot else [])

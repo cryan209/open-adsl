@@ -19,9 +19,11 @@ use std::slice;
 
 mod adsl;
 mod c62x;
+mod mips;
 mod transport;
 pub use adsl::*;
 pub use c62x::*;
+pub use mips::*;
 pub use transport::*;
 
 #[derive(Clone, Copy)]
@@ -368,5 +370,5 @@ pub unsafe extern "C" fn oa_read_medley(ntones: usize, z: *const f64, tones: *co
 /// Library version, so dmt.py can refuse a stale build.
 #[no_mangle]
 pub extern "C" fn oa_version() -> u32 {
-    16
+    17
 }

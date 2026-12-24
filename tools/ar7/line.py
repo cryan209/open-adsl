@@ -522,6 +522,7 @@ class Showtime:
         # interleaver's fill.
         self.tc = AtmTc(self.source)
         self.corrector = Corrector()
+        self.live = False       # Set when a driver supplies and takes the cells.
         self.pair = False       # Set behind a copper pair.
         self.faults = False     # Set when errors, or losing the link, are expected.
         self.left = None        # The symbol in which the firmware left SHOWTIME.
@@ -540,7 +541,10 @@ class Showtime:
     def take(source, cells, size):
         import atm
         while len(source.queue) < size // atm.CELL + 2:
-            source.submit(*next(cells))
+            cell = next(cells, None)
+            if cell is None:
+                break               # A live driver has nothing more to send now.
+            source.submit(*cell)
         return source.take(size)
 
     def input(self, cpu, values, heard=None):
@@ -622,7 +626,7 @@ class Showtime:
 
     def receive(self, data):
         # The interleaved receive pipeline (D=32 at S=1) needs two passes before all lanes are valid.
-        if self.rx_frames <= self.depth:
+        if self.rx_frames <= self.depth or self.live:
             return
         expected = self.take(self.reference, self.expected, self.down_bytes)
         if self.rx_frames > 2 * self.depth:
@@ -701,7 +705,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
            on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
            faults=(), receiver=None, elapsed=None, ended=None, await_idle=False,
-           watch=None):
+           watch=None, driver=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     A redial starts from an idle CPU, with the converter's registers in
@@ -710,6 +714,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     With `await_idle`, the central end falls silent after a failed start
     and the replay goes on until the firmware gives up too. `watch(cpu, messages)`
     is called after each frame with the firmware's new mailbox messages.
+    `driver`, a modem.LiveDriver, takes the place of the modelled host and test traffic.
 
     With `frame_cycles`, the foreground program runs between frames for the
     cycles that the interrupt handler left over. Without, it stays parked.
@@ -742,7 +747,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("transaction peer requires duplex FFT input")
     peer = (CapabilityPeer(flag_delay_blocks, noise, network) if negotiate else
             PostSilencePeer(handshake, flag_delay_blocks) if handshake else None)
-    host, messages = (Host(inspect(cpu.image)) if negotiate else None), []
+    host, messages = (driver or Host(inspect(cpu.image)) if negotiate else None), []
     seen = {}
     start = 0
     if checkpoint:
@@ -803,8 +808,13 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
                 bench.previous, bench.pair = held, pair is not None
+                if driver:
+                    bench.live, bench.cells = True, driver.upstream
+                    bench.tc.delineator.on_cell = driver.downstream
+                    training.central.exchange = driver.exchange
                 # A redial after the last fault has to be free of errors.
-                bench.faults = any(elapsed is None or f.start + f.length > elapsed + frame for f in faults)
+                bench.faults = bool(driver) or any(elapsed is None or f.start + f.length > elapsed + frame
+                                                   for f in faults)
             try:
                 values = bench.input(cpu, values, training.showtime_heard if pair else None)
             except ValueError as exc:
@@ -940,6 +950,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 cpu.run_foreground(left, IDLE_LOOP)
             except ValueError as exc:
                 reason = f"foreground: {exc}"
+        if driver:
+            driver.service(cpu.mmio[mmio_start:])
         if len(cpu.mmio) > MMIO_LOG:
             if bench:
                 bench.tc.settle(cpu.mmio)
@@ -957,6 +969,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 if message[0] == DSP_IDLE and (receiver or failed or bench and bench.left is not None):
                     reason = ("502T dropped the link" if bench and bench.left is not None else
                               f"502T gave up in state {message[2]}" + (f" ({failed})" if failed else ""))
+            if driver and driver.stopped:
+                reason = "the driver stopped the DSP"
         else:
             wire = mailbox_replies(cpu)
             if wire != last_replies:
@@ -1007,7 +1021,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   dict(central.rates) if central else None)
 
 
-def connections(initial_cpu, wave, frames, redials, *, showtime_superframes, faults=(), checkpoint=None, **setup):
+def connections(initial_cpu, wave, frames, redials, *, showtime_superframes, faults=(), checkpoint=None,
+                driver=None, **setup):
     """Replay, then redial each time the firmware goes idle, like the AU driver.
 
     The driver answers every DSP_IDLE with HOST_ACTREQ. It also reloads the
@@ -1018,7 +1033,8 @@ def connections(initial_cpu, wave, frames, redials, *, showtime_superframes, fau
     # The central end must outlast the 21 missed syncs and the 16000 symbols of state 117.
     longest = max([showtime_superframes] + [f.start // 69 + 260 for f in faults if f.length > 20 * 69])
     results = [replay(initial_cpu, wave, frames, faults=faults, showtime_superframes=longest,
-                      checkpoint=checkpoint, ended=lambda *state: left.append(state), await_idle=True, **setup)]
+                      checkpoint=checkpoint, ended=lambda *state: left.append(state), await_idle=True,
+                      driver=driver, **setup)]
     elapsed = None              # Until a connection reaches SHOWTIME.
     while len(results) <= redials and results[-1].reason.startswith(("502T dropped", "502T gave up")):
         cpu, pair, bench = left.pop()
@@ -1026,10 +1042,13 @@ def connections(initial_cpu, wave, frames, redials, *, showtime_superframes, fau
             elapsed += results[-1].frames
         elif bench and bench.symbols:
             elapsed = bench.symbols
-        cpu.queue_activation(inspect(cpu.image))
+        if not driver:
+            cpu.queue_activation(inspect(cpu.image))
+        elif not driver.redial(cpu):
+            break
         results.append(replay(cpu, wave, frames, faults=faults, receiver=pair.receiver, elapsed=elapsed,
                               showtime_superframes=longest if elapsed is None else showtime_superframes,
-                              await_idle=True,
+                              await_idle=True, driver=driver,
                               ended=lambda *state: left.append(state), **setup))
     return results
 

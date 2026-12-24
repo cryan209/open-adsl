@@ -1142,10 +1142,59 @@ enough, and faults keep counting from the first SHOWTIME:
   so the difference lies in what the firmware remembers; which variable is not
   traced. At 6500 m it hears no answer at all.
 
-### Web interface
+### Whole modem
 
-`webui.py` runs the 502T's own management programs (NZ V3.00B02), so its web
-interface can be used without the hardware:
+`modem.py` runs the 502T's own firmware on both of its processors, joined as on
+the board. The router side boots the AU V1 image's Linux 2.4 on an emulated
+MIPS32 core. Its `tiatm` driver loads the DSP and talks to it, and `pppd`,
+the firewall and the web server run on top:
+
+```sh
+(cd native && cargo build --release)
+python3 -m tools.ar7.modem DSL-502T_V1.00B05.AU.bin ar0700xx.bin --far-port 8503
+```
+
+Then open <http://127.0.0.1:8502/>. The pages work after about 20 s and the line
+connects after about two minutes. `--flash FILE` keeps the settings between runs,
+and `--loop` sets the copper pair. The script listens only on 127.0.0.1 and
+supplies the factory login. Nothing reaches a real network.
+
+| Module | Models |
+|---|---|
+| `mips.py`, `native/src/mips.rs` | MIPS32 processor with TLB, exceptions and timer; native only |
+| `router.py` | flash, serial port, interrupt controller, clocks and restarts |
+| `ethernet.py` | the Ethernet port, and a computer at 10.1.1.2 that relays local connections |
+| `sar.py` | the ATM unit: AAL5 packets to cells and back |
+| `dspport.py` | the router's window onto DSP memory, and the DSP's interrupt |
+| `exchange.py` | the far end: PPPoE or PPPoA login, then ping, DNS and one web page |
+
+The driver runs unmodified. It writes the DSP firmware through the window, sets
+two of its options (`0x80010328` = 2, `0x800107e8` = 1) and releases it with bit 23
+of the reset register `0x08611600`. The bench then starts the same firmware with
+those options, and from there the driver and the DSP share the mailbox. The
+driver's first connect request is dropped, because the bench's start-up already made it.
+Its overlay pointers stay hidden from the DSP, since the bench has its own copy of the pages.
+
+- **Status:** the pages show what the DSP reports. On the default pair that is
+  Connected, 7616/1120 kbit/s, with margins of 30 and 14 dB.
+- **Traffic:** `pppd` logs in with the image's default account (`username`) on VPI/VCI
+  8/35 and gets 203.0.113.10. `--far-port` opens a web page at the far end,
+  through the router's NAT and over the line.
+- **Settings:** changing the modulation makes the driver send `HOST_QUIET`. The
+  firmware drops the link and waits 16,000 symbols, and the driver redials.
+- **Speed:** once connected, the bench is about thirty times slower than the real line.
+  The router's clock therefore runs 4 times faster than the DSP's in training and
+  40 times faster afterwards, close to real time.
+- **Not modelled:** USB, line rates in the ATM unit, and the boot loader. The
+  reset button always reads as released.
+- **Firewall:** once connected, the router accepts one new connection a second
+  after a burst of five. The script keeps images and scripts, so only the first
+  visit to a page is slow.
+
+### Web interface without the driver
+
+This earlier version runs only the management programs, of another image (NZ
+V3.00B02), under QEMU user mode:
 
 ```sh
 python3 -m tools.ar7.webui \

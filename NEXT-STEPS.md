@@ -66,8 +66,9 @@ or each other. None is a physical-hardware test.
   ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to
   white noise and to copper pairs up to 5.5 km. It repairs a
   lost symbol, rides out dropouts of up to 0.35 s, drops the link after that, and connects again when the
-  driver asks, also after a failed start. The modem's own web
-  interface shows the bench's line status (`tools/ar7/webui.py`). Next are
+  driver asks, also after a failed start. The whole modem
+  runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
+  and the web interface, with traffic over the line. Next are
   crosstalk and echo.
 
 ### 3. Roadmap
