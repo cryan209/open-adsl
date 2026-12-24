@@ -111,7 +111,7 @@ class DitherTests(unittest.TestCase):
 class RedialTests(unittest.TestCase):
     """The driver's part, with replay itself replaced."""
 
-    def dial(self, reasons, redials, faults=(loop.Fault(700, 4000),), count=11):
+    def dial(self, reasons, redials, faults=(loop.Fault(700, 4000),), count=11, symbols=(18141,) * 9):
         calls, cpus = [], []
 
         class CPU:
@@ -127,7 +127,7 @@ class RedialTests(unittest.TestCase):
             calls.append(setup)
             after = CPU()
             cpus.append(cpu)
-            ended(after, SimpleNamespace(receiver=f"registers {len(calls)}"), SimpleNamespace(symbols=18141))
+            ended(after, SimpleNamespace(receiver=f"registers {len(calls)}"), SimpleNamespace(symbols=symbols[len(calls) - 1]))
             return SimpleNamespace(reason=reasons[len(calls) - 1], frames=1000 * len(calls))
 
         with patch.object(line, "replay", replay), patch.object(line, "inspect", lambda image: None):
@@ -143,6 +143,14 @@ class RedialTests(unittest.TestCase):
         self.assertEqual([c["showtime_superframes"] for c in calls], [270, 11, 11])
         self.assertEqual([c.get("elapsed") for c in calls], [None, 18141, 18141 + 2000])
         self.assertEqual([c.get("receiver") for c in calls], [None, "registers 1", "registers 2"])
+
+    def test_the_faults_clock_starts_with_showtime(self):
+        """A first training that fails leaves the faults still to come."""
+        _, calls, _ = self.dial(["502T gave up in state 97 (C-REVERB-RA timed out)", "502T dropped the link",
+                                 "sustained Showtime"], 5, symbols=(0, 18141, 0))
+        self.assertEqual([c.get("elapsed") for c in calls], [None, None, 18141])
+        self.assertEqual([c["showtime_superframes"] for c in calls], [270, 270, 11])
+        self.assertTrue(all(c["await_idle"] for c in calls))
 
     def test_limits(self):
         self.assertEqual(len(self.dial(["502T dropped the link"] * 3, 1)[0]), 2)

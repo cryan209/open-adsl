@@ -65,18 +65,19 @@ class ColdStart(unittest.TestCase):
                          [0x13, 0x12, 0x13, 0x12])
 
     def test_redial_after_the_link_drops(self):
-        """The line is still dead when the driver redials, for another 2559 symbols."""
+        """The second try loses the signal while it measures the line, and fails."""
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
-        first, second = connections(
-            cpu, waveform("c-tones", 2208000, 12000), 60000, 1, rate=2208000, handshake="duplex",
+        first, second, third = connections(
+            cpu, waveform("c-tones", 2208000, 12000), 65000, 2, rate=2208000, handshake="duplex",
             fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
             showtime_superframes=5, frame_cycles=round(DSP_MHZ * 1e6 / FRAME_RATE),
-            noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(700, 20000),))
+            noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(700, 4000), Fault(42000, 3000)))
         self.assertEqual((first.reason, first.left_showtime), ("502T dropped the link", 2140))
         self.assertFalse(first.connected)
-        self.assertEqual(second.reason, "sustained Showtime")
-        self.assertTrue(second.connected)
-        self.assertEqual((second.downstream_kbps, second.upstream_kbps), (3072, 1056))
+        self.assertEqual(second.reason, "502T gave up in state 97 (C-REVERB-RA timed out before R-SEGUE-RA)")
+        self.assertEqual(third.reason, "sustained Showtime")
+        self.assertTrue(third.connected)
+        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (3072, 1056))
 
 
 if __name__ == "__main__":

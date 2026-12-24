@@ -1002,7 +1002,7 @@ byte error, and with link-up reported by the firmware:
 | 4500 m | 1856 | 960 | 63.5 (field limit) | |
 | 5000 m | 1152 | 800 | 63.5 | |
 | 5500 m | 672 | 672 | 63.5 | |
-| 6000 m | no link | | | |
+| 6000 m | no link on the first try: see [redialling](#redialling) | | | |
 | T#7 | 2720 | 1056 | 60.5 | 60.5 |
 | T#9, three bridged taps | 3936 | 960 | 56.5 | 56.6 |
 | T#13, two bridged taps | 3520 | 1024 | 57.5 | 57.1 |
@@ -1099,7 +1099,17 @@ enough, and faults keep counting from the first SHOWTIME:
 * **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
   107 symbols) until it hears an answer, then connects as usual. The driver does
   not have to ask again.
-* **Dropouts in training.** 2000 symbols lost late in C-MEDLEY did no harm: the
-  firmware had already measured the line. 3000 lost during the measurement
-  left it no usable tone (Bmax 0), and the central end gave up. The bench stops
-  there: it does not yet restart the central end after a failed training.
+* **Failed starts.** When the central end or the firmware gives up during
+  G.hs or training, the central end falls silent. The firmware waits 16000
+  symbols in state 117, as after a dropped link, then posts `DSP_IDLE` with the
+  state that failed, and the next redial meets a new central end. The result
+  reads, for example, `502T gave up in state 97`, with the central end's reason.
+* **Dropouts in a start.** 3000 symbols lost in G.hs (state 10) or during the
+  C-MEDLEY measurement (Bmax 0, then state 97) fail that attempt. The next one
+  returned to the full rates each time. 300 to 2000 symbols lost elsewhere in
+  training, three cases, did no harm.
+* **Very long lines.** At 5750, 6000 and 6250 m the first attempt fails in
+  state 17, waiting for the pilot, and the second connects without errors, at
+  480/608, 352/576 and 192/480 kbit/s. The receive gains are the same both times,
+  so the difference lies in what the firmware remembers; which variable is not
+  traced. At 6500 m it hears no answer at all.

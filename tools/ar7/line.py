@@ -561,6 +561,9 @@ class Showtime:
                                # One byte past the upstream block, whatever its size.
                                (0xeba9 + self.up_bytes, 0xebaa + self.up_bytes),
                                (0xf0e8, 0xf0ea), (0xf584, 0xf58c),
+                               # Past the block in the two receive buffers: at
+                               # 352 kbit/s it is read, and 0 or 255 changes nothing.
+                               (0xeca8, 0xed00), (0xeea8, 0xef00),
                                # Padding of the EOC receiver's flags: 0x1db5c masks it off.
                                (0x11862, 0x11864),
                                # "Previous message": the first EOC message is compared with it.
@@ -692,12 +695,14 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
            on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
-           faults=(), receiver=None, elapsed=None, ended=None):
+           faults=(), receiver=None, elapsed=None, ended=None, await_idle=False):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     A redial starts from an idle CPU, with the converter's registers in
     `receiver` and `elapsed` symbols after the first connection's SHOWTIME, the
     clock that `faults` keep. `ended(cpu, pair, bench)` gets what the replay leaves.
+    With `await_idle`, the central end falls silent after a failed start
+    and the replay goes on until the firmware gives up too.
 
     With `frame_cycles`, the foreground program runs between frames for the
     cycles that the interrupt handler left over. Without, it stays parked.
@@ -714,7 +719,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("faults need a copper pair")
     if checkpoint and not negotiate:
         raise ValueError("checkpoints need the negotiating peer")
-    bench = held = None
+    bench = held = failed = None
     cpu = accelerate(deepcopy(initial_cpu))
     transitions, replies = [], []
     last_state = cpu.guest_byte(STATE)
@@ -769,16 +774,21 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if peer is not None:
             try:
                 # Verification needs the crest headroom the training clamp removes.
-                values = (training.pull(pair.receiver.next_length()) if training and pair
+                values = ((0.0,) * (pair.receiver.next_length() if training else width) if failed
+                          else training.pull(pair.receiver.next_length()) if training and pair
                           else training.emit(wide_showtime_pcm=True) if training and showtime_superframes
                           else peer.emit(values, frame, rate))
             except StopIteration:
-                reason = "central transmitter finished"
-                break
+                if not (await_idle and pair and training.central.final == "C-SILENT1"):
+                    reason = "central transmitter finished"
+                    break
+                failed = training.central.reason
+                # The interrupted frame's length is already taken.
+                values = (0.0,) * pair.receiver.length
         if pair:
             if not training:
                 values = pair.down.push(values)
-                if receiver:
+                if elapsed is not None:
                     values = disturb(faults, elapsed + frame, values, "down")
             line_samples = values
             values = pair.receiver.convert(noise.line(values, frame), bool(training))
@@ -844,14 +854,16 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         observed = None
         if training is None:
             heard = pair.handshake_up(emitted) if pair else emitted
-            if receiver and heard:
+            if elapsed is not None and heard:
                 heard = disturb(faults, elapsed + frame, heard, "up", 8192 / 2)
             heard = noise.handshake_up(heard, frame)
             observed = upstream.observe(frame + 1, pair.level(heard) if pair else heard)
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
                 break
-            if training is not None:
+            if failed:
+                pass
+            elif training is not None:
                 try:
                     if bench:
                         bench.service(cpu, cpu.mmio[mmio_start:], state)
@@ -868,6 +880,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                             if reason == "sustained Showtime" and any(
                                     counts[k] != bench.tc.collected[k] for k in counts):
                                 reason = "502T cell counts disagree with the hardware"
+                    elif await_idle and pair and training.central.final == "C-SILENT1":
+                        failed = training.central.reason
                     else:
                         reason = training.central.reason or training.central.final
             elif negotiate:
@@ -883,7 +897,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                             cpu.sparse_ram.setdefault(addr, None)
             else:
                 peer.observe(frame + 1, observed)
-            if negotiate and peer.training is None and upstream.receiver.segment is not None:
+            if negotiate and not failed and peer.training is None and upstream.receiver.segment is not None:
                 peer.receive_segment(frame + 1, upstream.receiver.segment, upstream.receiver.heard)
         if any(emitted):
             if first_silence and not first_restart:
@@ -908,7 +922,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if progress:
                 progress("state", frame + 1, last_state, state)
             if negotiate and peer.training is None and peer.wire and last_state in (9, 10, 11) and state not in (9, 10, 11):
-                reason = "guest left the G.hs FFT states"
+                if await_idle and state == 117:
+                    failed = failed or "G.hs abandoned"
+                else:
+                    reason = "guest left the G.hs FFT states"
             last_state = state
         left = frame_cycles - (cpu.cycles - frame_start)
         if frame_cycles and left > 0 and cpu.active_irq is None and reason == "frame count reached":
@@ -921,9 +938,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 messages.append((frame + 1, message))
                 if progress:
                     progress("mailbox", frame + 1, message.hex(), "connected" if host.connected else "down")
-                if message[0] == DSP_IDLE and (receiver or bench and bench.left is not None):
+                if message[0] == DSP_IDLE and (receiver or failed or bench and bench.left is not None):
                     reason = ("502T dropped the link" if bench and bench.left is not None else
-                              f"502T gave up in state {message[2]}")
+                              f"502T gave up in state {message[2]}" + (f" ({failed})" if failed else ""))
         else:
             wire = mailbox_replies(cpu)
             if wire != last_replies:
@@ -974,7 +991,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   dict(central.rates) if central else None)
 
 
-def connections(initial_cpu, wave, frames, redials, *, faults, showtime_superframes, checkpoint=None, **setup):
+def connections(initial_cpu, wave, frames, redials, *, showtime_superframes, faults=(), checkpoint=None, **setup):
     """Replay, then redial each time the firmware goes idle, like the AU driver.
 
     The driver answers every DSP_IDLE with HOST_ACTREQ. It also reloads the
@@ -985,14 +1002,18 @@ def connections(initial_cpu, wave, frames, redials, *, faults, showtime_superfra
     # The central end must outlast the 21 missed syncs and the 16000 symbols of state 117.
     longest = max([showtime_superframes] + [f.start // 69 + 260 for f in faults if f.length > 20 * 69])
     results = [replay(initial_cpu, wave, frames, faults=faults, showtime_superframes=longest,
-                      checkpoint=checkpoint, ended=lambda *state: left.append(state), **setup)]
-    elapsed = 0
+                      checkpoint=checkpoint, ended=lambda *state: left.append(state), await_idle=True, **setup)]
+    elapsed = None              # Until a connection reaches SHOWTIME.
     while len(results) <= redials and results[-1].reason.startswith(("502T dropped", "502T gave up")):
         cpu, pair, bench = left.pop()
-        elapsed += bench.symbols if len(results) == 1 else results[-1].frames
+        if elapsed is not None:
+            elapsed += results[-1].frames
+        elif bench and bench.symbols:
+            elapsed = bench.symbols
         cpu.queue_activation(inspect(cpu.image))
-        results.append(replay(cpu, wave, frames, faults=faults, showtime_superframes=showtime_superframes,
-                              receiver=pair.receiver, elapsed=elapsed,
+        results.append(replay(cpu, wave, frames, faults=faults, receiver=pair.receiver, elapsed=elapsed,
+                              showtime_superframes=longest if elapsed is None else showtime_superframes,
+                              await_idle=True,
                               ended=lambda *state: left.append(state), **setup))
     return results
 
@@ -1060,7 +1081,7 @@ def main():
     p.add_argument("--burst", action="append", default=[], metavar="START:LENGTH:DBM/HZ[:WAY]",
                    help="the same with a burst of white noise in place of the dropout")
     p.add_argument("--redials", type=int, default=0, metavar="N",
-                   help="after a dropped link, ask the firmware to connect again, up to N times")
+                   help="after a dropped link or a failed training, ask the firmware to connect again, up to N times")
     args = p.parse_args()
     try:
         faults = tuple([Fault.parse(t, False) for t in args.drop] + [Fault.parse(t, True) for t in args.burst])
@@ -1068,8 +1089,8 @@ def main():
         p.error(f"--drop/--burst: {exc}")
     if faults and not args.loop:
         p.error("--drop and --burst need --loop")
-    if args.redials < 0 or args.redials and not faults:
-        p.error("--redials needs --drop or --burst, and a count of at least 0")
+    if args.redials < 0 or args.redials and not args.loop:
+        p.error("--redials needs --loop and a count of at least 0")
     network, noise = None, Noise(args.down_snr, args.up_snr, args.noise_seed)
     if args.loop:
         if not args.showtime_superframes:
