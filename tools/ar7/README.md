@@ -571,9 +571,8 @@ of two corrupt native symbols.
 For DMA buffers 37713–37725 that armed, simply descrambling the affected
 codewords without correction reproduced every byte written by the
 guest. The native code also points register 0x02010040 at each 0x1120
-codeword buffer and writes 0x21ff to 0x02010000. These are candidates
-for a missing accelerator operation; the trace alone does not prove
-their hardware meaning.
+codeword buffer and writes 0x21ff to 0x02010000. That is the hardware
+decoder, now modelled: see [error correction](#error-correction).
 
 Moving the software peer's sync waveform one IRQ later (swapping it
 with the immediately following data waveform) removed the first burst
@@ -1044,8 +1043,36 @@ Assumptions and limits:
 * The firmware's own shift of its transmit frame, 28 samples more than the
   receive one, is ignored.
 * On a long line a few strong low tones dominate, and now and then they line up
-  beyond the converter's 16 bits. At 4 km one symbol in about 1700 did in one
-  run, and cost 43 bytes. The analog equaliser would make that rarer.
+  beyond the converter's 16 bits. At 4 km 4 symbols in 13800 did in one run.
+  The firmware repairs the damage. The analog equaliser would make it rarer.
+
+### Error correction
+
+The firmware does not decode Reed-Solomon codewords itself. A hardware unit
+does, and the bench models it in [`corrector.py`](corrector.py):
+
+| Register | Meaning |
+| --- | --- |
+| `0x02010040`, `0x02010044` | Address of the deinterleaved codeword, and its length in words |
+| `0x02010000` | Bit 0 starts it, bits 1-8 are the codeword's bytes with the sync byte, bits 9-13 its check bytes |
+| `0x02010008` | Bits 0 and 1: not repaired. Bits 16-19: number of wrong bytes |
+| `0x02010010`, `0x02010028` | Their positions, and the values to XOR, a byte each |
+
+The firmware reads the result a symbol later, at `0x1c440`, and makes the
+corrections in its buffer itself. The meanings come from that routine. As a
+check, the codewords at the start command are valid ones for the code of
+G.992.1. Which of the two failure bits means what is not known.
+
+Until this was modelled `0x02010008` read as 0, "no errors", so nothing was ever
+repaired. It showed as one burst of 14 wrong bytes, 2.5 s into a 4000 m run.
+One symbol had peaked at 39545, over the converter's 32767, and damaged one byte
+in each of 5 codewords; descrambling made 14 of them. Without the converter's
+limit, or with two other noise seeds, that run had no errors. Now the
+firmware's own FEC counter rises by 5 there and all 200 superframes are free of
+errors.
+
+A few codewords fail at the start of each connection, while the interleaver
+fills. That costs one CRC error.
 
 ### Dropouts and noise bursts
 
@@ -1056,13 +1083,14 @@ these start at symbol 700, downstream:
 
 | Line | Fault | Bytes in error | What the firmware does |
 | --- | --- | ---: | --- |
-| 4000 m | 1 symbol lost | 177 | Nothing |
-| 4000 m | 10 lost | 1058 | Nothing |
-| 4000 m | 10 at -110 dBm/Hz | 1048 | Nothing |
-| 4000 m | 100 lost | 9595 | `0x13` 33 symbols in, `0x12` 35 symbols after the end |
-| 4000 m | 200 at -125 dBm/Hz | 15889 | `0x13`, then `0x12` 32 symbols after the end |
-| 4000 m | 1400 lost | 132092 | `0x13`, then `0x12` 31 symbols after the end |
+| 4000 m | 1 symbol lost | 0 | Repairs it: see [error correction](#error-correction) |
+| 4000 m | 10 lost | 1042 | Nothing |
+| 4000 m | 10 at -110 dBm/Hz | 1032 | Nothing |
+| 4000 m | 100 lost | 9579 | `0x13` 33 symbols in, `0x12` 35 symbols after the end |
+| 4000 m | 200 at -125 dBm/Hz | 15848 | `0x13`, then `0x12` 32 symbols after the end |
+| 4000 m | 1400 lost | 132076 | `0x13`, then `0x12` 31 symbols after the end |
 | 4000 m | 1450 lost | | Leaves SHOWTIME at symbol 2140 |
+| 1000 m | 1 symbol lost | 0 | Repairs it |
 | 1000 m | 200 at -125 dBm/Hz | 0 | Nothing: the line has margin to spare |
 | 1000 m | 200 at -110 dBm/Hz | 0 | Nothing |
 
@@ -1163,11 +1191,6 @@ shows it. Nothing comes from the central end's copy of the figures.
 - **Losing the line:** `--drop 12000:3000` cuts the signal 12000 symbols into
   SHOWTIME. The rates go to 0, the page shows Disconnected once the firmware goes
   idle, and Connected again after it retrains.
-
-A 200-superframe run at 4000 m, longer than any test, had one burst of 14 wrong
-downstream bytes in superframe 147 (2.5 s) and none before or after. The firmware
-counted one CRC error for it. Whether line noise or the firmware caused it is not
-known.
 
 The two images differ: the web interface is NZ V3.00B02, the DSP firmware AU V1.
 Only status passes between them. ADSL settings changed on the pages do not

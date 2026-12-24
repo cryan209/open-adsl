@@ -64,8 +64,8 @@ or each other. None is a physical-hardware test.
 - **D-Link DSL-502T (TI AR7)** ([DLINK-DSL-502T.md](docs/DLINK-DSL-502T.md)):
   the firmware runs from cold reset to link-up with error-free ATM cells
   ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to
-  white noise and to copper pairs up to 5.5 km. It rides out dropouts of
-  up to 0.35 s, drops the link after that, and connects again when the
+  white noise and to copper pairs up to 5.5 km. It repairs a
+  lost symbol, rides out dropouts of up to 0.35 s, drops the link after that, and connects again when the
   driver asks, also after a failed start. The modem's own web
   interface shows the bench's line status (`tools/ar7/webui.py`). Next are
   crosstalk and echo.

@@ -21,6 +21,7 @@ from ghs_pcm import Receiver
 
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
+from .corrector import Corrector
 from .loop import FFT_SCALE, Cable, Fault, Pair, Upstream, noise_snr, parse_loop, up_gain
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
@@ -520,6 +521,7 @@ class Showtime:
         # The ATM hardware hears every byte delivered, including the
         # interleaver's fill.
         self.tc = AtmTc(self.source)
+        self.corrector = Corrector()
         self.pair = False       # Set behind a copper pair.
         self.faults = False     # Set when errors, or losing the link, are expected.
         self.left = None        # The symbol in which the firmware left SHOWTIME.
@@ -552,10 +554,10 @@ class Showtime:
             self.down_bytes, self.up_bytes = rates["down_kbps"] // 32, rates["up_kbps"] // 32
             latency = self.central.c_rates_ra[rates["down_option"] - 1].down
             self.depth = latency.depth * latency.s  # Symbols the interleaver spans.
-            # Status inputs and uninitialized scratch observed on this image.
-            for addr in (0x02000308, 0x02010008):
-                cpu.irq_status.setdefault(addr, 0)
+            # A status input and uninitialized scratch observed on this image.
+            cpu.irq_status.setdefault(0x02000308, 0)
             self.tc.attach(cpu)
+            self.corrector.attach(cpu)
             for start, end in ((0x3530, 0x3534), (0x3538, 0x3540), (0x3598, 0x3599),
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
                                (0xe468, 0xe470), (0xe8fe, 0xe900),
@@ -583,6 +585,7 @@ class Showtime:
     def service(self, cpu, writes, state):
         if not self.symbols:
             return
+        self.corrector.service(cpu, writes)
         if self.symbols % 69 == 0:
             self.history.append(self.errors)
         if self.left is not None:
@@ -630,6 +633,7 @@ class Showtime:
         return dict(rx_frames=self.rx_frames, tx_frames=self.tx_frames,
                     cells=self.receiver.user_cells, hec_errors=self.receiver.hec_errors,
                     damaged_cells=self.damaged, byte_errors=self.errors,
+                    corrected=self.corrector.corrected, uncorrectable=self.corrector.failed,
                     cell_state=self.receiver.state)
 
     def outcome(self):

@@ -55,11 +55,13 @@ class ColdStart(unittest.TestCase):
         result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",
                         fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
                         showtime_superframes=11, frame_cycles=round(DSP_MHZ * 1e6 / FRAME_RATE),
-                        noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(300, 100),))
+                        noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(200, 1), Fault(300, 100)))
         self.assertEqual(result.reason, "recovered")
         self.assertTrue(result.connected)
         self.assertIsNone(result.left_showtime)
+        # The firmware repairs the single lost symbol, in superframe 3.
         self.assertEqual([n for n, bad in enumerate(result.superframe_errors, 1) if bad], [5, 6, 7])
+        self.assertGreater(result.downstream_data["corrected"], 20)
         # Not yet synchronised, synchronised, lost in the dropout, regained.
         self.assertEqual([m[0] for _, m in result.host_messages if m[0] in (0x12, 0x13)],
                          [0x13, 0x12, 0x13, 0x12])
