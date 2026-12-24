@@ -48,13 +48,13 @@ class ColdStart(unittest.TestCase):
 
     def test_four_kilometres_of_cable(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (2368, 1056))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (2368, 768))
 
     def test_crosstalk_from_other_adsl_pairs(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE),
                            Noise(*noise_snr(-140), crosstalk=(("adsl", 24),)), parse_loop("1000"))
         # 1376 down before the analog equaliser was modelled.
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5632, 832))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5664, 800))
 
     def test_a_dropout_loses_and_regains_cell_sync(self):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
@@ -85,7 +85,7 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(second.reason, "502T gave up in state 87 (C-REVERB-RA timed out before R-SEGUE-RA)")
         self.assertEqual(third.reason, "sustained Showtime")
         self.assertTrue(third.connected)
-        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (2304, 1056))
+        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (2304, 768))
 
 
 if __name__ == "__main__":

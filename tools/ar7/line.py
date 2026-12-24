@@ -22,7 +22,7 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .corrector import Corrector
-from .loop import FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, up_gain
+from .loop import FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, train_equalizer, up_gain
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -306,7 +306,7 @@ class TrainingPeer:
     """Clock the G.dmt central endpoint from native 502T symbols."""
 
     def __init__(self, selection, noise=Noise(), network=None):
-        from gdmt_init import Central, Link, Profile
+        from gdmt_init import C_SCHEDULE, Central, Link, Profile
         # The AU firmware starts its upstream scrambler from history 1.
         seed = 15 if noise.seed == 1 else f"{noise.seed}/up"
         self.up = Link(0, 1, 0 if network else noise.sigma_up(), seed)
@@ -327,6 +327,9 @@ class TrainingPeer:
                        ) if network else None
         if network:
             self.up.agc = 1 / up_gain(network)
+            self.central.reverb_mean = self.reverb_mean
+        starts = {name: at for at, name, _ in C_SCHEDULE}
+        self.reverb2 = starts["C-REVERB2"], starts["C-PILOT3"]
         self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
         self.showtime_at = None
         self.faults = ()                    # Set by replay.
@@ -364,6 +367,7 @@ class TrainingPeer:
                 self.showtime_at = c.tx_time
             c.tx_time += self.down.write(samples)
             sent = self.down.read(c.tx_time - self.down.taken)
+            self.cables[1].transmit(sent)
             self.stream += self.cables[0].push([x * 16000 for x in sent])
         out, self.stream = self.stream[:length], self.stream[length:]
         self.pulled += length
@@ -384,10 +388,34 @@ class TrainingPeer:
         """Whether the last window clocked in is C-SEGUE3's last, or later."""
         return self.showtime_at is not None and self.pulled - 512 >= self.showtime_at - 544
 
+    def reverb_mean(self, count, bins, observe=None):
+        """Train the central end's equaliser on the first half of R-REVERB1, measure on the rest."""
+        c, blocks = self.central, []
+        for _ in range(count // 2):
+            blocks.append((yield ("read", 512)))
+        self.cables[1].taps = train_equalizer(blocks)
+        c.log(self.up.taken, "trained the upstream equaliser")
+        yield ("skip", 2 * 512)     # Heard before it, or as it filled.
+        return (yield from type(c).reverb_mean(c, count - count // 2 - 2, bins, observe))
+
+    def cancel_echo(self):
+        """Train the central end's canceller in C-REVERB2, while the 502T is silent."""
+        c = self.central
+        if c.sync is None or self.cables[1].canceller:
+            return
+        block = self.written // 512 - c.sync
+        if self.cables[1].quiet is None and block >= self.reverb2[0] + 8:
+            self.cables[1].listen()
+        elif self.cables[1].quiet and block >= self.reverb2[1] - 8:
+            self.cables[1].learn()
+            c.log(self.written, "trained the echo canceller")
+
     def observe(self, samples):
         if len(samples) not in (128, 136):
             raise ValueError("missing native training TX block")
         self.observed += pack(f"<H{len(samples)}h", len(samples), *samples)
+        if self.cables:
+            self.cancel_echo()
         # Same periodic interpolation and gain as the G.hs tap, now at 2.208 MHz.
         # Preserve the prefix on the receive clock, wrapping to the first
         # payload sample for interpolation at the end of the period.
@@ -784,7 +812,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ()) + ((network, "echo") if network else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network, "both echoes") if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,

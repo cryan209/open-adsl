@@ -998,17 +998,20 @@ byte error, and with link-up reported by the firmware:
 | 300 m, 26 AWG | 7616 | 1120 | 6.0 dB | 5.7 dB |
 | 1000 m | 7616 | 1120 | 18.0 | 17.7 |
 | 2000 m | 7616 | 1120 | 33.0 | 32.5 |
-| 3000 m | 6912 | 1120 | 46.5 | 46.0 |
-| 3500 m | 4256 | 1120 | 53.0 | 52.6 |
-| 4000 m | 2368 | 1056 | 59.5 | 59.1 |
-| 4500 m | 1248 | 960 | 63.5 (field limit) | |
-| 5000 m | 544 | 800 | 63.5 | |
-| 5500 m | 192 | 672 | 63.5 | |
+| 3000 m | 6944 | 1024 | 46.5 | 46.0 |
+| 3500 m | 4256 | 864 | 53.0 | 52.6 |
+| 4000 m | 2368 | 768 | 59.5 | 59.1 |
+| 4500 m | 1280 | 704 | 63.5 (field limit) | |
+| 5000 m | 544 | 544 | 63.5 | |
+| 5500 m, 3 of 4 tries | 192 | 448 | 63.5 | |
 | 6000 m | no link: see [redialling](#redialling) | | | |
-| T#7 | 2048 | 1056 | 61.0 | 60.5 |
-| T#9, three bridged taps | 2016 | 960 | 57.0 | 56.6 |
-| T#13, two bridged taps | 1856 | 1024 | 57.5 | 57.1 |
-| C#4, two bridged taps | 7456 | 1120 | 46.0 | 45.9 |
+| T#7 | 2048 | 736 | 61.0 | 60.5 |
+| T#9, three bridged taps | 2016 | 352 | 57.0 | 56.6 |
+| T#13, two bridged taps | 1824 | 512 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7456 | 800 | 46.0 | 45.9 |
+
+At 5500 m one of four noise seeds failed in training: the 502T went silent after
+C-RATES-RA, although another seed connected with the very same offer.
 
 The cable column is the mean power loss over tones 33 to 255. The one level
 constant in the model was fitted on a lossless line, so the agreement is a
@@ -1038,8 +1041,8 @@ Assumptions and limits:
   behave as noise. Without it, the top tones of a 1 km line, some 50 counts
   high, still drew up to 15 bits. Whether that caused errors depended on when
   training began. The weakest tone's SNR, over 2^bits - 1, rose from -5 to 29 dB.
-* The central end is given an ideal equaliser for its upstream band and a gain
-  set from the cable. Without the equaliser its SNR stopped near 33 dB at 2 km.
+* The central end's gain is set from the cable. Its equaliser and echo canceller are
+  [trained](#the-central-end).
 * Noise here is white. [Crosstalk](#crosstalk) lowers these rates. The transmit gain is not modelled.
 * On a long line a few strong low tones dominate, and now and then they line up
   beyond the converter's 16 bits. At 4 km 4 symbols in 13800 did in one run.
@@ -1129,7 +1132,49 @@ Assumed, as neither firmware nor driver says:
   the standard test loops T#9 and T#13 do not connect. A fourth-order one changes
   the rates by 10% at most.
 
-The central end hears no echo of its own.
+### The central end
+
+The other end of the line is the bench's own: `Central` in
+[`gdmt_init.py`](../../gdmt_init.py). With `--loop` it hears its own transmitter too,
+and has to train its receiver on what arrives. It used to be handed the exact inverse
+of the cable, and heard no echo.
+
+| Part | Trained in | How |
+| --- | --- | --- |
+| Equaliser, 8 taps at 552 kS/s | first half of R-REVERB1 | Shortens the line's response to the length of the cyclic prefix, at the delay that promises most bits. The rest of R-REVERB1 measures the result. |
+| Echo canceller, 128 taps at 2.208 MS/s | C-REVERB2, while the 502T is silent | Least squares from what the central end sends to what it hears |
+
+What a trained receiver costs, in kbit/s upstream at -140 dBm/Hz:
+
+| Loop | Exact inverse, no echo | Trained, with echo |
+| --- | ---: | ---: |
+| 2000 m | 1120 | 1120 |
+| 3000 m | 1120 | 1024 |
+| 4000 m | 1056 | 768 |
+| 5000 m | 800 | 544 |
+| T#9 | 960 | 352 |
+| C#4 | 1120 | 800 |
+
+Neither part changes what goes out on the line. Both log a line in the central end's trace.
+
+* **The canceller is needed.** The two directions' symbols do not line up, so
+  downstream tones spill into the upstream ones. In an offline model of 4000 m,
+  with random upstream data, echo alone took upstream capacity from some 1050 kbit/s to
+  between 100 and 200.
+* **What it cannot learn.** The central end sends nothing below tone 33, so the
+  echo there is a guess. What is left falls mainly on the highest upstream tones.
+* **The equaliser needs more than its own tones.** Fitted to tones 7 to 31 alone, it
+  rang for longer than the prefix, and 2000 m gave 768 kbit/s. So the estimate of
+  the line is carried on to tones 1 and 60, along the curve of a plain cable.
+* **More taps are worse**, at 16 as at 32. They follow the estimate's errors.
+
+Assumed for this end:
+
+* **Transmit high-pass.** A seventh-order Butterworth at 145 kHz, which just meets
+  G.992.1's reduced-NEXT mask (Figure A.2). As at the 502T, it is applied to the echo alone.
+* **Hybrid.** One fixed balance network, the same as the 502T's hybrid 1.
+* **Converter.** None. In the offline model 14 bits made no difference.
+* G.hs is not affected: this echo starts with training.
 
 ### Crosstalk
 
@@ -1154,10 +1199,10 @@ with no CRC or byte error:
 
 | Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 m | 7616/1120 | 7616/1088 | 7616/896 | 5632/832 | 7072/1120 |
-| 2000 m | 7616/1120 | 7616/832 | 7616/640 | 6208/544 | 3232/1120 |
-| 3000 m | 6912/1120 | 6336/544 | 5504/352 | 5824/320 | 1504/1088 |
-| 4000 m | 2368/1056 | 1856/320 | 1120/128 | 2304/96 | 384/896 |
+| 1000 m | 7616/1120 | 7616/1056 | 7616/832 | 5664/800 | 7072/1120 |
+| 2000 m | 7616/1120 | 7616/800 | 7616/608 | 5728/576 | 3648/1120 |
+| 3000 m | 6944/1024 | 6304/544 | 5472/384 | 5824/320 | 1504/1024 |
+| 4000 m | 2368/768 | 1856/320 | 1152/160 | 2304/96 | 384/736 |
 
 With `t1` the rates stay below what the noise alone allows, as counted from the SNR
 on each tone, most of all at 3000 m. Why is not traced.
@@ -1259,7 +1304,7 @@ enough, and faults keep counting from the first SHOWTIME:
 
 * **Recovery.** The firmware runs through states 0 to 116 again, fetching its
   overlays again on the way. It returns to about the first connection's rates, 7616/1120
-  at 1000 m and 2304/1056 (2368 at first) at 4000 m, without errors. Cells flow 40368 symbols
+  at 1000 m and 2304/768 (2368 at first) at 4000 m, without errors. Cells flow 40368 symbols
   (9.9 s) after the request. Its cell counters start again from zero.
 * **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
   107 symbols) until it hears an answer, then connects as usual. The driver does

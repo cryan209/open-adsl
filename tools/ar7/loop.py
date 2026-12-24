@@ -10,13 +10,16 @@ symbol boundary by writing one odd frame length. The bench obeys both.
 
 from dataclasses import dataclass
 from functools import lru_cache
-from cmath import exp
-from math import cos, log, log2, pi, sqrt
+from cmath import exp, phase
+from math import cos, log, log2, pi, sin, sqrt
+from operator import mul
 from random import Random
 
 import copper
 import g9961
-from dmt import fir, float_fft, gauss_add
+from dmt import fir, float_fft, gauss_add, spectrum
+from echo_cancel import _solve
+from gdmt_training import DOWN_PSD, DOWN_TONE_POWER, UP_PSD, UP_TONE_POWER, r_reverb_bins
 
 FS = 2208000
 TAPS = 1024
@@ -51,6 +54,15 @@ HYBRID = 0x02040010
 BALANCE = (100, 0, 0), (120, 270, 47), (110, 240, 68), (100, 200, 33), (91, 560, 110)
 FILTER = 0x02040024             # Receive high-pass: two sections of exponent, a1, a2, b0, b1, b2.
 FILTER_TAPS = 256
+# The central end is the bench's own, and so are these. The equaliser runs at
+# 552 kS/s. The canceller's taps start a little ahead of the echo; the lowest
+# tone sent leaves the echo below 138 kHz unknown, which the ridge keeps small.
+UP_LAG = 128
+UP_TAPS, UP_STEP = 8, 4
+UP_LAST = 60                    # The estimate of the line reaches to this tone.
+EQUALIZER_RIDGE, TARGET_RIDGE = 1e-4, 1e-6
+CANCEL_TAPS, CANCEL_LAG, CANCEL_RIDGE = 128, LEAD + UP_LAG - 56, 1e-5
+CENTRAL_SCALE = sqrt(UP_TONE_POWER / DOWN_TONE_POWER * 10 ** ((DOWN_PSD - UP_PSD) / 10))
 
 
 def parse_loop(text):
@@ -199,36 +211,168 @@ def up_band(f):
     return .5 - .5 * cos(pi * min(1, max(0, (300e3 - f) / 150e3)))
 
 
-@lru_cache(maxsize=4)
-def up_equalizer(network):
-    """Inverse of the cable's shape over the upstream band, of mean gain one.
+@lru_cache(maxsize=1)
+def up_filter():
+    """The central end's receive filter: `up_band` in linear phase, UP_LAG samples late."""
+    size = 4 * TAPS
+    bins = [complex(up_band(i * FS / size)) for i in range(size // 2 + 1)]
+    h = copper._real_ifft(bins + bins[-2:0:-1])
+    return tuple(h[i] * (.5 + .5 * cos(pi * i / UP_LAG)) for i in range(-UP_LAG, UP_LAG))
 
-    It stands for the central end's own time-domain equaliser. A filter leaves
-    each tone's SNR alone and takes away the smearing between symbols that
-    would otherwise cap it. It reaches down to DC, as a sharp edge below tone 7
-    would ring for longer than the prefix, and tapers off from 150 to 300 kHz.
+
+def central_filter(f):
+    """Assumed: the central end's transmit high-pass, a seventh-order Butterworth at 145 kHz.
+
+    It just meets G.992.1's mask for reduced NEXT (Figure A.2): 5 dB down at
+    138 kHz and 36 dB at 80 kHz.
     """
-    size, mean = 4 * TAPS, up_gain(network)
+    x = -145e3j / f
+    out = 1 + 0j
+    for i in range(7):
+        out /= 1 - x * exp(-1j * pi * (2 * i + 8) / 14)
+    return out
+
+
+@lru_cache(maxsize=4)
+def central_echo(network):
+    """The central end's transmitter as its receiver hears it, LEAD samples late.
+
+    It has one balance network, the 502T's hybrid 1, which suits long lines.
+    """
+    size = 4 * TAPS
     bins = []
     for i in range(size // 2 + 1):
-        f = i * FS / size
-        weight = up_band(f)
-        bins.append(weight * mean / network.gain(f) if weight else 0j)
-    bins[-1] = 0j
+        f = max(i * FS / size, 100.0)
+        edge = 1 if f < 1e6 else .5 + .5 * cos(pi * (f - 1e6) / (FS / 2 - 1e6))
+        bins.append(mismatch(network.ports(f).s11, 1, f) * central_filter(f) * edge
+                    * exp(-2j * pi * i * LEAD / size))
+    bins[0], bins[-1] = complex(bins[0].real), complex(bins[-1].real)
+    return tuple(copper._real_ifft(bins + [z.conjugate() for z in bins[-2:0:-1]])[:TAPS])
+
+
+def toeplitz_fit(diagonals, target):
+    """Solve a symmetric Toeplitz system, given by its first row."""
+    n = len(target)
+    return _solve([[diagonals[abs(i - j)] for j in range(n)] for i in range(n)], target)
+
+
+def extend(heard, last):
+    """Carry a channel estimate past its tones: from 1 up to `last`.
+
+    Outside them the logarithm of its gain and its phase follow a + b sqrt(f) + c f, as on a plain cable, from the nearest tone measured.
+    """
+    tones, log_gain, angle = sorted(heard), [], []
+    for k in tones:
+        log_gain.append(log(abs(heard[k])))
+        turn = phase(heard[k])
+        angle.append(turn + 2 * pi * round((angle[-1] - turn) / (2 * pi)) if angle else turn)
+    basis = [(1.0, sqrt(k / 32), k / 32) for k in tones]
+    gram = [[sum(row[i] * row[j] for row in basis) for j in range(3)] for i in range(3)]
+    gain, turn = (_solve(gram, [sum(row[i] * v for row, v in zip(basis, values)) for i in range(3)])
+                  for values in (log_gain, angle))
+
+    def model(k):
+        row = 1.0, sqrt(k / 32), k / 32
+        return exp(complex(sum(map(mul, gain, row)), sum(map(mul, turn, row))))
+    out = dict(heard)
+    for k in range(1, last + 1):
+        if k not in out:
+            edge = tones[0] if k < tones[0] else tones[-1]
+            out[k] = model(k) * heard[edge] / model(edge)
+    return out
+
+
+def predicted(response, taps, noise):
+    """Upstream capacity in bits with these taps, for an estimated channel.
+
+    What the combined impulse response leaves outside the prefix disturbs the
+    symbols, the more the further away it is.
+    """
+    size, spread = 512 // UP_STEP, 32 // UP_STEP + 1
+    filtered = [sum(w * exp(-2j * pi * k * i / size) for i, w in enumerate(taps)) for k in range(size // 2)]
+    bins = [response.get(k, 0j) * z for k, z in enumerate(filtered)] + [0j]
     h = copper._real_ifft(bins + [z.conjugate() for z in bins[-2:0:-1]])
-    return tuple(h[-TAPS // 2:] + h[:TAPS // 2])
+    at = max(range(size), key=lambda d: sum(h[(d + i) % size] ** 2 for i in range(spread)))
+    tail = [0.0] * size
+    for i in range(spread, size):
+        tail[(at + i) % size] = h[(at + i) % size] * sqrt(2 * min(i - spread + 1, size - i) / size)
+    lost = float_fft(tail)
+    return sum(log2(1 + abs(bins[k]) ** 2 / (abs(lost[k]) ** 2 + noise[k] * abs(filtered[k]) ** 2) / 10)
+               for k in r_reverb_bins())
+
+
+def train_equalizer(blocks):
+    """Time-domain equaliser from blocks of R-REVERB1: UP_TAPS taps, UP_STEP samples apart.
+
+    It shortens the line's response to the length of the cyclic prefix. For
+    each delay, the taps and the short response they aim for are the pair with
+    the least squared error. The delay is the one that promises most bits.
+    """
+    spectra = [spectrum(block) for block in blocks]
+    sent, heard, noise = r_reverb_bins(), {}, {}
+    for k in range(1, 256 // UP_STEP):
+        mean = sum(s[k] for s in spectra) / len(spectra)
+        noise[k] = sum(abs(s[k] - mean) ** 2 for s in spectra) / (len(spectra) - 1) / 2
+        if k in sent:
+            heard[k] = mean / sent[k]
+    heard = extend(heard, UP_LAST)
+    gain = sum(abs(heard[k]) for k in sent) / len(sent)
+    size, spread = 512 // UP_STEP, 32 // UP_STEP + 1
+    turns = [exp(2j * pi * i / size) for i in range(size)]
+    power = {k: noise[k] + abs(heard.get(k, 0)) ** 2 + EQUALIZER_RIDGE * gain ** 2 for k in noise}
+    row = [sum(p * turns[k * i % size].real for k, p in power.items()) for i in range(UP_TAPS)]
+    inverse = [toeplitz_fit(row, [float(i == j) for j in range(UP_TAPS)]) for i in range(UP_TAPS)]
+    # Correlation of what is heard with what was sent, by delay.
+    cross = [sum((z * turns[k * i % size]).real for k, z in heard.items()) for i in range(size)]
+    flat = [sum(turns[k * i % size].real for k in heard) for i in range(spread)]
+    best = None
+    start = max(range(size), key=lambda i: abs(cross[i]))
+    for delay in range(start - spread, start + UP_TAPS):
+        links = [[cross[(delay + j - i) % size] for i in range(UP_TAPS)] for j in range(spread)]
+        fits = [[sum(map(mul, line, link)) for line in inverse] for link in links]
+        error = [[flat[abs(i - j)] - sum(map(mul, links[i], fits[j])) for j in range(spread)] for i in range(spread)]
+        for i in range(spread):
+            error[i][i] += TARGET_RIDGE * flat[0]
+        goal = [1.0] * spread                   # The least eigenvector, by inverse iteration.
+        for _ in range(8):
+            goal = _solve(error, goal)
+            goal = [v / max(map(abs, goal)) for v in goal]
+        taps = [sum(g * fit[i] for g, fit in zip(goal, fits)) for i in range(UP_TAPS)]
+        bits = predicted(heard, taps, noise)
+        if best is None or bits > best[0]:
+            best = bits, taps
+    taps = best[1]
+    level = sum(abs(heard[k] * sum(w * turns[-k * i % size] for i, w in enumerate(taps))) for k in sent) / len(sent)
+    out = [0.0] * (UP_TAPS * UP_STEP)
+    out[::UP_STEP] = [w * gain / level for w in taps]
+    return tuple(out)
 
 
 class Upstream:
-    """The pair towards the central end, its noise, and its equaliser."""
+    """The pair towards the central end, and that end's receive path.
+
+    The central end hears its own transmitter too. It filters what arrives,
+    takes away its own estimate of the echo, and equalises. Both the estimate
+    and the equaliser have to be trained; until then they do nothing.
+    """
 
     def __init__(self, network, sigma, seed, crosstalk=None):
         self.cable, self.crosstalk = Cable(network), crosstalk
-        self.taps = up_equalizer(network)
-        self.history = [0.0] * (TAPS - 1)
         self.sigma, self.rng = sigma, Random(seed)
+        self.echo, self.filter = central_echo(network), up_filter()
+        self.canceller = self.taps = None
+        # What it sends, in upstream units. The delay of one block is arbitrary:
+        # the 502T's one odd frame leaves the two ways apart for good.
+        self.queue = [0.0] * 512
+        self.sent, self.noisy, self.raw = ([0.0] * (TAPS - 1) for _ in range(3))
+        self.quiet = None       # Sums over blocks with only echo: sent, heard.
+
+    def transmit(self, samples):
+        """The central end's own samples, in the downstream peer's units."""
+        self.queue += [v * CENTRAL_SCALE for v in samples]
 
     def push(self, values, disturb=None):
+        count = len(values)
         heard = self.cable.push(values)
         if disturb:
             heard = disturb(heard)
@@ -237,9 +381,41 @@ class Upstream:
             heard = [v + self.rng.gauss(0, self.sigma) for v in heard] if noisy is None else noisy
         if self.crosstalk:
             heard = self.crosstalk.add(heard)
-        out = fir(self.history, heard, self.taps)
-        self.history = [*self.history, *heard][1 - TAPS:]
-        return out
+        sent, self.queue = self.queue[:count], self.queue[count:]
+        sent += [0.0] * (count - len(sent))
+        heard = [v + e for v, e in zip(heard, fir(self.sent, sent, self.echo))]
+        out = fir(self.noisy[1 - len(self.filter):], heard, self.filter)
+        self.noisy = [*self.noisy, *heard][1 - TAPS:]
+        before = [*self.sent, *sent]
+        self.sent = before[1 - TAPS:]
+        late = before[:-CANCEL_LAG]      # As late as the start of the echo.
+        if self.quiet and count == 512:
+            for total, block in zip(self.quiet, (late[-512:], out)):
+                total[:] = [a + b for a, b in zip(total, block)]
+        if self.canceller:
+            estimate = fir(late[1 - count - CANCEL_TAPS:-count], late[-count:], self.canceller)
+            out = [v - e for v, e in zip(out, estimate)]
+        raw = [*self.raw, *out]
+        self.raw = raw[1 - TAPS:]
+        return fir(raw[1 - count - len(self.taps):-count], out, self.taps) if self.taps else out
+
+    def listen(self):
+        """Start to learn the echo: the 502T is silent, and this end sends REVERB."""
+        self.quiet = [0.0] * 512, [0.0] * 512
+
+    def learn(self):
+        """Fit the canceller to what was heard since."""
+        sent, heard = map(spectrum, self.quiet)
+        self.quiet = None
+        row, target = [0.0] * CANCEL_TAPS, [0.0] * CANCEL_TAPS
+        for k in range(1, 256):
+            power, cross = abs(sent[k]) ** 2, heard[k] * sent[k].conjugate()
+            for i in range(CANCEL_TAPS):
+                turn = 2 * pi * k * i / 512
+                row[i] += power * cos(turn)
+                target[i] += cross.real * cos(turn) - cross.imag * sin(turn)
+        row[0] *= 1 + CANCEL_RIDGE
+        self.canceller = tuple(toeplitz_fit(row, target))
 
 
 @lru_cache(maxsize=8)
@@ -271,9 +447,13 @@ def echo_gain(network, hybrid, f):
     Behind 100 ohms the hybrid is a bridge. Balanced by 100 ohms it would pass
     just the line's reflection.
     """
+    return mismatch(network.ports(f).s22, hybrid, f)
+
+
+def mismatch(reflection, hybrid, f):
     series, shunt, farads = BALANCE[hybrid]
     balance = series + shunt / (1 + 2j * pi * f * shunt * farads * 1e-9)
-    return network.ports(f).s22 + (copper.Z - balance) / (copper.Z + balance)
+    return reflection + (copper.Z - balance) / (copper.Z + balance)
 
 
 def echo_filter(f):

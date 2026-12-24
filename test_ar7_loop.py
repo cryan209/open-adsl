@@ -9,6 +9,8 @@ from unittest.mock import patch
 
 import dmt
 import g9961
+import gdmt_training
+import psd
 from gdmt_init import AnnexA
 from tools.ar7 import line, loop
 from tools.ar7.line import Noise, TrainingPeer, rebuild
@@ -34,20 +36,89 @@ class CableTests(unittest.TestCase):
             out += parts.push(x[a:b])
         self.assertEqual(out, list(whole.push(x)))
 
-    def test_upstream_equalizer_flattens_the_band(self):
-        network = loop.parse_loop("3000")
-        up = loop.Upstream(network, 0, 1)
-        n, size = 8192, 512
-        out = list(up.push([1.0] + [0.0] * (n - 1)))
-        gains = [abs(z) for z in dmt.float_fft(out)[7 * n // size:32 * n // size:n // size]]
-        self.assertAlmostEqual(min(gains) / loop.up_gain(network), 1, 2)
-        self.assertAlmostEqual(max(gains) / loop.up_gain(network), 1, 2)
-
     def test_named_and_measured_loops(self):
         self.assertAlmostEqual(loop.parse_loop("T#7").loss_db(3e5), loop.parse_loop("4116/26").loss_db(3e5))
         for bad in ("T#99", "1000/99", "-5"):
             with self.assertRaises(ValueError):
                 loop.parse_loop(bad)
+
+
+class CentralReceiverTests(unittest.TestCase):
+    """The central end's echo, canceller and equaliser."""
+    REVERB = gdmt_training.r_reverb()
+    OWN = gdmt_training.c_reverb(0)
+
+    def test_transmit_filter_meets_the_mask(self):
+        """The nominal -40 dBm/Hz, filtered, against Figure A.2."""
+        for f in range(5000, 1104000, 1000):
+            level = -40 + 20 * math.log10(abs(loop.central_filter(f)))
+            self.assertLessEqual(level, psd.mask("C", f, True), f)
+        self.assertGreater(-40 + 20 * math.log10(abs(loop.central_filter(138e3))), -45)
+
+    def test_trained_equalizer_keeps_symbols_apart(self):
+        """The worst tone's SNR over random symbols, on a line without noise to speak of."""
+        rng = random.Random(6)
+        sent = [{k: complex(rng.choice((-1, 1)), rng.choice((-1, 1))) for k in range(7, 32)} for _ in range(40)]
+        symbols = [gdmt_training.synthesize(bins, 1 / 64) for bins in sent]
+        for name in ("2000", "4000", "T#13"):
+            up = loop.Upstream(loop.parse_loop(name), 1e-9, 1)
+            blocks = [up.push(self.REVERB) for _ in range(12)][4:]
+            worst = {}
+            for taps in (None, loop.train_equalizer(blocks)):
+                up.taps = taps
+                up.push([0.0] * 2048)
+                heard = [v for x in symbols for v in up.push([*x[-32:], *x])] + list(up.push([0.0] * 512))
+                # The best window. The filters' own delay is LEAD + UP_LAG samples.
+                worst[taps is not None] = max(self.snr(sent, heard, at) for at in range(232, 289, 8))
+            with self.subTest(loop=name):
+                self.assertGreater(worst[True], 40)
+                self.assertGreater(worst[True], worst[False] + 15)
+
+    def snr(self, sent, heard, at):
+        spectra = [dmt.spectrum(heard[at + 544 * i:at + 544 * i + 512]) for i in range(4, 38)]
+        out = []
+        for k in range(7, 32):
+            ratios = [s[k] / bins[k] for s, bins in zip(spectra, sent[4:])]
+            mean = sum(ratios) / len(ratios)
+            out.append(abs(mean) ** 2 * len(ratios) / sum(abs(r - mean) ** 2 for r in ratios))
+        return 10 * math.log10(min(out))
+
+    def test_echo_is_cancelled(self):
+        """Trained on C-REVERB, it takes the echo off other signals too."""
+        up = loop.Upstream(loop.parse_loop("4000"), 0, 1)
+        silence = [0.0] * 512
+
+        def power(samples, blocks=6):
+            total = 0
+            for i in range(blocks):
+                up.transmit(samples(i))
+                heard = up.push(silence)
+                total += sum(v * v for v in heard) if i > 2 else 0
+            return total
+        medley = [gdmt_training.synthesize(bins, 0.18) for bins in
+                  ({k: complex((-1) ** (k * k * i // 7), (-1) ** (k * i // 5)) for k in range(33, 256)}
+                   for i in range(6))]
+        before = power(medley.__getitem__)
+        power(lambda i: self.OWN)
+        up.listen()
+        power(lambda i: self.OWN)
+        up.learn()
+        self.assertIsNone(up.quiet)
+        self.assertLess(10 * math.log10(power(medley.__getitem__) / before), -35)
+
+    def test_blocks_of_any_size_join_up(self):
+        rng = random.Random(5)
+        x, own = ([rng.gauss(0, 1) for _ in range(2176)] for _ in range(2))
+        whole, parts = (loop.Upstream(loop.parse_loop("1000"), 0, 1) for _ in range(2))
+        for up in (whole, parts):
+            up.canceller = tuple(rng.gauss(0, 1) for _ in range(loop.CANCEL_TAPS)) if up is whole else whole.canceller
+            up.taps = tuple(range(loop.UP_TAPS * loop.UP_STEP))
+            up.transmit(own)
+        out = []
+        for i in range(0, 2176, 544):
+            out += parts.push(x[i:i + 544])
+        for a, b in zip(out, whole.push(x)):
+            self.assertAlmostEqual(a, b, places=6)
 
 
 class ReceiverTests(unittest.TestCase):
