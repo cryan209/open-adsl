@@ -996,8 +996,8 @@ byte error, and with link-up reported by the firmware:
 | 300 m, 26 AWG | 7616 | 1120 | 6.0 dB | 5.7 dB |
 | 1000 m | 7616 | 1120 | 18.0 | 17.7 |
 | 2000 m | 7616 | 1120 | 32.5 | 32.5 |
-| 3000 m | 7296 | 1120 | 46.0 | 46.0 |
-| 3500 m | 4928 | 1120 | 52.5 | 52.6 |
+| 3000 m | 7264 | 1120 | 46.0 | 46.0 |
+| 3500 m | 4896 | 1120 | 52.5 | 52.6 |
 | 4000 m | 3072 | 1056 | 59.0 | 59.1 |
 | 4500 m | 1856 | 960 | 63.5 (field limit) | |
 | 5000 m | 1152 | 800 | 63.5 | |
@@ -1022,8 +1022,8 @@ How the register meanings were found:
   72 at 1000 m, 94 at 3000 m, of which 64 are the model's own lead. With one
   frame of latency instead of two, the first prefixed window would end 29
   samples into the next symbol, and training fails there.
-* **Equaliser.** On 3000 m the firmware's taps give 7296 kbit/s downstream.
-  Ignoring them gives 2592.
+* **Equaliser.** On 3000 m the firmware's taps give 7264 kbit/s downstream.
+  Ignoring them gave 2592 (measured before the dither below).
 
 Assumptions and limits:
 
@@ -1032,6 +1032,10 @@ Assumptions and limits:
   looked noise-free in MEDLEY and drew bits the tone could not carry, which
   gave errors from 1 to 3 km. The scale and the level constant are fixed
   only as a product.
+* That FFT is also dithered: a random fraction before rounding makes the error
+  behave as noise. Without it, the top tones of a 1 km line, some 50 counts
+  high, still drew up to 15 bits. Whether that caused errors depended on when
+  training began. The weakest tone's SNR, over 2^bits - 1, rose from -5 to 29 dB.
 * The central end is given an ideal equaliser for its upstream band and a gain
   set from the cable. Without the equaliser its SNR stopped near 33 dB at 2 km.
 * Noise is white: no crosstalk, so these are better rates than a real binder
@@ -1055,12 +1059,12 @@ these start at symbol 700, downstream:
 | 4000 m | 1 symbol lost | 177 | Nothing |
 | 4000 m | 10 lost | 1058 | Nothing |
 | 4000 m | 10 at -110 dBm/Hz | 1048 | Nothing |
-| 4000 m | 100 lost | 9603 | `0x13` 33 symbols in, `0x12` 35 symbols after the end |
-| 4000 m | 200 at -125 dBm/Hz | 15913 | `0x13`, then `0x12` 32 symbols after the end |
-| 4000 m | 1400 lost | 132080 | `0x13`, then `0x12` 31 symbols after the end |
+| 4000 m | 100 lost | 9595 | `0x13` 33 symbols in, `0x12` 35 symbols after the end |
+| 4000 m | 200 at -125 dBm/Hz | 15889 | `0x13`, then `0x12` 32 symbols after the end |
+| 4000 m | 1400 lost | 132092 | `0x13`, then `0x12` 31 symbols after the end |
 | 4000 m | 1450 lost | | Leaves SHOWTIME at symbol 2140 |
 | 1000 m | 200 at -125 dBm/Hz | 0 | Nothing: the line has margin to spare |
-| 1000 m | 200 at -110 dBm/Hz | 109 | Nothing |
+| 1000 m | 200 at -110 dBm/Hz | 0 | Nothing |
 
 `0x13` and `0x12` are `DSP_ATM_NO_TC_SYNC` and `DSP_ATM_TC_SYNC`. In short:
 
@@ -1071,9 +1075,31 @@ these start at symbol 700, downstream:
   21 and it does not, at 1000 or 4000 m, or from symbol 735.
 * **After that.** It waits in state 117 for 16000 symbols (3.9 s) even if the
   signal is back, returns to state 0 and posts `DSP_IDLE` with `0x74`, the
-  state that failed. The run ends there as `502T dropped the link`. Training
-  again is up to the router's driver, which the bench does not yet play.
+  state that failed. The run ends there as `502T dropped the link`, unless
+  `--redials` is given.
 * **Upstream.** 100 lost symbols cost the central end 3 CRC errors and 3 cells.
   The firmware does not notice, and 2000 lost symbols do not drop the link.
 * During long dropouts it also posts `0x21`, `DSP_EOC`, for noise it takes for
   EOC messages.
+
+### Redialling
+
+`--redials N` plays the router's driver after the link drops, up to N times.
+The driver answers `DSP_IDLE` with `HOST_ACTREQ`; the bench adds nothing else.
+The DSP keeps its memory and registers, and a new central end answers it. Each
+connection prints its own result. `--frames` applies to each of them, 60000 is
+enough, and faults keep counting from the first SHOWTIME:
+
+    --loop 4000 --drop 700:20000 --redials 2 --showtime-superframes 11
+
+* **Recovery.** The firmware runs through states 0 to 116 again, fetching its
+  overlays again on the way. It returns to the first connection's rates, 7616/1120
+  at 1000 m and 3072/1056 at 4000 m, without errors. Cells flow 40368 symbols
+  (9.9 s) after the request. Its cell counters start again from zero.
+* **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
+  107 symbols) until it hears an answer, then connects as usual. The driver does
+  not have to ask again.
+* **Dropouts in training.** 2000 symbols lost late in C-MEDLEY did no harm: the
+  firmware had already measured the line. 3000 lost during the measurement
+  left it no usable tone (Bmax 0), and the central end gave up. The bench stops
+  there: it does not yet restart the central end after a failed training.

@@ -1,11 +1,14 @@
 """The 502T bench's copper pair and programmed receive path. No firmware needed."""
 
+import math
 import random
 import unittest
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import dmt
 from gdmt_init import AnnexA
-from tools.ar7 import loop
+from tools.ar7 import line, loop
 from tools.ar7.line import Noise, TrainingPeer, rebuild
 
 
@@ -88,6 +91,63 @@ class FaultTests(unittest.TestCase):
         burst = loop.Fault(5, 2, -100)
         self.assertEqual(burst.apply([1.0] * 4, 3, 1), burst.apply([1.0] * 4, 3, 1))
         self.assertNotEqual(burst.apply([1.0] * 4, 3, 1), burst.apply([1.0] * 4, 3, 2))
+
+
+class DitherTests(unittest.TestCase):
+    def test_a_weak_repeating_tone_shows_its_rounding_error(self):
+        """Undithered, a repeated symbol rounds alike each time and seems noise-free."""
+        values = [100 * math.cos(2 * math.pi * 200 * n / 512) for n in range(512)]
+        exact = 100 * 256 / loop.FFT_SCALE
+        plain = {line.fft_bank(values, loop.FFT_SCALE)[400] for _ in range(50)}
+        self.assertEqual(plain, {round(exact)})
+        weak = [v / 97 for v in values]
+        rng = random.Random(1)
+        heard = [line.fft_bank(weak, loop.FFT_SCALE, rng)[400] for _ in range(2000)]
+        self.assertGreater(len(set(heard)), 1)
+        self.assertAlmostEqual(sum(heard) / len(heard), exact / 97, delta=0.05)
+        self.assertEqual(set(line.fft_bank([0.0] * 512, loop.FFT_SCALE, rng)), {0})
+
+
+class RedialTests(unittest.TestCase):
+    """The driver's part, with replay itself replaced."""
+
+    def dial(self, reasons, redials, faults=(loop.Fault(700, 4000),), count=11):
+        calls, cpus = [], []
+
+        class CPU:
+            image = None
+
+            def __init__(self):
+                self.queued = 0
+
+            def queue_activation(self, mailbox):
+                self.queued += 1
+
+        def replay(cpu, wave, frames, *, ended, **setup):
+            calls.append(setup)
+            after = CPU()
+            cpus.append(cpu)
+            ended(after, SimpleNamespace(receiver=f"registers {len(calls)}"), SimpleNamespace(symbols=18141))
+            return SimpleNamespace(reason=reasons[len(calls) - 1], frames=1000 * len(calls))
+
+        with patch.object(line, "replay", replay), patch.object(line, "inspect", lambda image: None):
+            results = line.connections(CPU(), (), 60000, redials, faults=faults, showtime_superframes=count)
+        return results, calls, cpus
+
+    def test_redials_until_connected(self):
+        results, calls, cpus = self.dial(
+            ["502T dropped the link", "502T gave up in state 7", "sustained Showtime", "unused"], 5)
+        self.assertEqual(len(results), 3)
+        self.assertEqual([c.queued for c in cpus], [0, 1, 1])
+        # Outlasts the outage first; faults then keep one clock.
+        self.assertEqual([c["showtime_superframes"] for c in calls], [270, 11, 11])
+        self.assertEqual([c.get("elapsed") for c in calls], [None, 18141, 18141 + 2000])
+        self.assertEqual([c.get("receiver") for c in calls], [None, "registers 1", "registers 2"])
+
+    def test_limits(self):
+        self.assertEqual(len(self.dial(["502T dropped the link"] * 3, 1)[0]), 2)
+        results, calls, _ = self.dial(["recovered"], 3, (loop.Fault(700, 10),))
+        self.assertEqual((len(results), calls[0]["showtime_superframes"]), (1, 11))
 
 
 class RebuildTests(unittest.TestCase):

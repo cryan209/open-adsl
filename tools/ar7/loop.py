@@ -27,6 +27,7 @@ UNITY = 1 << 14
 # Here the firmware's gain control brings them down to peaks near 4600. At
 # 1/128 the weakest tones would then be one count high, where rounding a fixed
 # 4-point MEDLEY tone looks noise-free and draws more bits than it can carry.
+# `fft_bank` also dithers, for the top tones of a 1 km line.
 FFT_SCALE = 32
 # dB, as the firmware counts them: holding its gain search at each step in turn
 # on a lossless line moved the attenuation in R-MSG-RA by these amounts. The

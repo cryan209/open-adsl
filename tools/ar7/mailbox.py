@@ -40,7 +40,7 @@ class Host:
 
     The DSP drops messages once seven are unread. As in the matched
     tiatm.o interrupt handler, only DSP_ATM_TC_SYNC marks the line connected.
-    It does not answer DSP_IDLE: the bench queues HOST_ACTREQ itself.
+    `line.connections` answers DSP_IDLE with HOST_ACTREQ, as the driver does.
     """
 
     def __init__(self, layout: Mailbox):

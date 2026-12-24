@@ -7,7 +7,7 @@ import unittest
 from pathlib import Path
 
 from tools.ar7 import native
-from tools.ar7.line import DSP_MHZ, FRAME_RATE, Noise, boot, replay, waveform
+from tools.ar7.line import DSP_MHZ, FRAME_RATE, Noise, boot, connections, replay, waveform
 from tools.ar7.loop import Fault, noise_snr, parse_loop
 from tools.ar7.tidsl import parse
 
@@ -63,6 +63,20 @@ class ColdStart(unittest.TestCase):
         # Not yet synchronised, synchronised, lost in the dropout, regained.
         self.assertEqual([m[0] for _, m in result.host_messages if m[0] in (0x12, 0x13)],
                          [0x13, 0x12, 0x13, 0x12])
+
+    def test_redial_after_the_link_drops(self):
+        """The line is still dead when the driver redials, for another 2559 symbols."""
+        cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
+        first, second = connections(
+            cpu, waveform("c-tones", 2208000, 12000), 60000, 1, rate=2208000, handshake="duplex",
+            fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
+            showtime_superframes=5, frame_cycles=round(DSP_MHZ * 1e6 / FRAME_RATE),
+            noise=Noise(*noise_snr(-140)), network=parse_loop("4000"), faults=(Fault(700, 20000),))
+        self.assertEqual((first.reason, first.left_showtime), ("502T dropped the link", 2140))
+        self.assertFalse(first.connected)
+        self.assertEqual(second.reason, "sustained Showtime")
+        self.assertTrue(second.connected)
+        self.assertEqual((second.downstream_kbps, second.upstream_kbps), (3072, 1056))
 
 
 if __name__ == "__main__":

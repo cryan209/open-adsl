@@ -91,16 +91,23 @@ def phase_block(values, frame, case, after, rate):
     return octet_phase(values, (frame - after) * len(values), rate, GALF)
 
 
-def fft_bank(values, scale=128):
+def fft_bank(values, scale=128, dither=None):
     """Candidate receive adapter: one 512-sample period to signed I/Q pairs.
 
     Scale the unnormalised FFT by 1/128, then pack DC through bin 255.
     This is bench reconstruction, not verified hardware gain or byte order.
-    Behind a copper pair the scale is 1/32: see loop.FFT_SCALE.
+    Behind a copper pair the scale is 1/32: see loop.FFT_SCALE. A `dither`
+    generator there turns the rounding error into noise. Otherwise a weak tone
+    that repeats a few points, as in MEDLEY, always rounds the same way, looks
+    noise-free and draws more bits than its data can carry.
     """
     if len(values) != 512:
         raise ValueError("expected one full 512-sample FFT period")
     transformed = python_fft(values)
+    if dither:
+        fraction = dither.random
+        return tuple(max(-32768, min(32767, round(y / scale + fraction() - 0.5)))
+                     for z in transformed[:256] for y in (z.real, z.imag)) + (0,) * 32
     return tuple(max(-32768, min(32767, round(y / scale)))
                  for z in transformed[:256] for y in (z.real, z.imag)) + (0,) * 32
 
@@ -261,6 +268,16 @@ class PostSilencePeer:
         return octet_phase(values, (frame - self.changed) * len(values), rate, octet)
 
 
+def disturb(faults, symbol, values, way, scale=1.0):
+    """Apply the faults due; `scale` converts the upstream noise's units."""
+    for fault in faults:
+        if fault.hits(symbol, way):
+            noise = None if fault.floor is None else Noise(*noise_snr(fault.floor))
+            sigma = noise and scale * (noise.sigma_down() if way == "down" else noise.sigma_up())
+            values = fault.apply(values, sigma, f"{way}/{symbol}")
+    return values
+
+
 class TrainingPeer:
     """Clock the G.dmt central endpoint from native 502T symbols."""
 
@@ -287,7 +304,8 @@ class TrainingPeer:
             self.up.agc = 1 / up_gain(network)
         self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
         self.showtime_at = None
-        self.faults = ()                    # Set by replay; they only act in SHOWTIME.
+        self.faults = ()                    # Set by replay.
+        self.symbol = None                  # On a redial, set by replay: the faults' clock.
 
     def emit(self, *, wide_showtime_pcm=False):
         """Return the full FFT period; optionally widen the software intermediate.
@@ -329,15 +347,12 @@ class TrainingPeer:
 
     def disturb(self, values, way):
         """Apply the faults due in the symbol just clocked in."""
-        if self.showtime_at is None:
-            return values
-        symbol = (self.pulled - self.showtime_at) // 544
-        for fault in self.faults:
-            if fault.hits(symbol, way):
-                noise = None if fault.floor is None else Noise(*noise_snr(fault.floor))
-                sigma = noise and (noise.sigma_down() if way == "down" else noise.sigma_up())
-                values = fault.apply(values, sigma, f"{way}/{symbol}")
-        return values
+        symbol = self.symbol
+        if symbol is None:
+            if self.showtime_at is None:
+                return values
+            symbol = (self.pulled - self.showtime_at) // 544
+        return disturb(self.faults, symbol, values, way)
 
     @property
     def showtime_heard(self):
@@ -677,13 +692,17 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            handshake=None, fft_input=False, flag_delay_blocks=0, negotiate=False,
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
            on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
-           faults=()):
+           faults=(), receiver=None, elapsed=None, ended=None):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
+
+    A redial starts from an idle CPU, with the converter's registers in
+    `receiver` and `elapsed` symbols after the first connection's SHOWTIME, the
+    clock that `faults` keep. `ended(cpu, pair, bench)` gets what the replay leaves.
 
     With `frame_cycles`, the foreground program runs between frames for the
     cycles that the interrupt handler left over. Without, it stays parked.
     """
-    if initial_cpu.pc != 0xF9B8 or initial_cpu.active_irq is not None:
+    if initial_cpu.active_irq is not None or receiver is None and initial_cpu.pc != 0xF9B8:
         raise ValueError("need a returned frame")
     if fft_input and (samples != BANK_SAMPLES or rate != 2 * FS):
         raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
@@ -729,6 +748,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             if progress:
                 progress("resume", start, last_state)
     pair = peer.pair if negotiate else None
+    if receiver:
+        pair.receiver = receiver
     for frame in range(start, frames):
         if progress and frame % 64 == 0:
             progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
@@ -744,6 +765,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                              frame, phase_case, phase_after, rate)
         if training:
             training.faults = faults    # Checkpoints end before SHOWTIME, so they never hold any.
+            training.symbol = None if elapsed is None else elapsed + frame
         if peer is not None:
             try:
                 # Verification needs the crest headroom the training clamp removes.
@@ -756,12 +778,16 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         if pair:
             if not training:
                 values = pair.down.push(values)
+                if receiver:
+                    values = disturb(faults, elapsed + frame, values, "down")
             line_samples = values
             values = pair.receiver.convert(noise.line(values, frame), bool(training))
         if training and showtime_superframes:
             if bench is None:
                 bench = Showtime(training.central, showtime_superframes)
-                bench.previous, bench.pair, bench.faults = held, pair is not None, bool(faults)
+                bench.previous, bench.pair = held, pair is not None
+                # A redial after the last fault has to be free of errors.
+                bench.faults = any(elapsed is None or f.start + f.length > elapsed + frame for f in faults)
             try:
                 values = bench.input(cpu, values, training.showtime_heard if pair else None)
             except ValueError as exc:
@@ -772,7 +798,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             values = line_samples = noise.down(values, frame, clip=not (training and training.central.final))
         mmio_start, frame_start = len(cpu.mmio), cpu.cycles
         if use_fft:
-            values = fft_bank(values, FFT_SCALE) if pair else fft_bank(values)
+            values = (fft_bank(values, FFT_SCALE, Random(f"{noise.seed}/fft/{frame}")) if pair
+                      else fft_bank(values))
         elif pair:
             values = tuple(max(-32768, min(32767, round(v))) for v in values)
             values += values[:samples - len(values)]
@@ -789,9 +816,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         try:
             if cpu.run_to_return(budget, 0x1F218, decoded):
                 completed += 1
-                if training is not None and word(cpu, DMA_ARMED) == 1:
+                if (training is not None or receiver) and word(cpu, DMA_ARMED) == 1:
                     page = deliver_overlay(cpu)
-                    training.central.log(training.central.tx_time, f"502T overlay {page}")
+                    if training:
+                        training.central.log(training.central.tx_time, f"502T overlay {page}")
             else:
                 reason = "frame step budget"
         except ValueError as exc:
@@ -815,7 +843,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             on_pcm(frame + 1, emitted, line_samples)
         observed = None
         if training is None:
-            heard = noise.handshake_up(pair.handshake_up(emitted) if pair else emitted, frame)
+            heard = pair.handshake_up(emitted) if pair else emitted
+            if receiver and heard:
+                heard = disturb(faults, elapsed + frame, heard, "up", 8192 / 2)
+            heard = noise.handshake_up(heard, frame)
             observed = upstream.observe(frame + 1, pair.level(heard) if pair else heard)
         if peer is not None and effective_onset is not None:
             if training is not None and reason != "frame count reached":
@@ -890,8 +921,9 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 messages.append((frame + 1, message))
                 if progress:
                     progress("mailbox", frame + 1, message.hex(), "connected" if host.connected else "down")
-                if bench and bench.left is not None and message[0] == DSP_IDLE:
-                    reason = "502T dropped the link"
+                if message[0] == DSP_IDLE and (receiver or bench and bench.left is not None):
+                    reason = ("502T dropped the link" if bench and bench.left is not None else
+                              f"502T gave up in state {message[2]}")
         else:
             wire = mailbox_replies(cpu)
             if wire != last_replies:
@@ -922,6 +954,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 tx_samples, tx_nonzero, first_silence, first_restart, first_tx_bins,
                 previous, flips, native_octets, effective_onset, host, messages),
                 bench and bench.previous)
+    if ended:
+        ended(cpu, pair, bench)
     central = peer.training.central if negotiate and peer.training else None
     rates = central.rates if central and central.final == "C-SHOWTIME" else {}
     return Result(completed, tuple(transitions), tuple(replies), matching_reads,
@@ -938,6 +972,29 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                   tuple(b - a for a, b in zip(bench.history, bench.history[1:])) if bench else (),
                   bench.left if bench else None,
                   dict(central.rates) if central else None)
+
+
+def connections(initial_cpu, wave, frames, redials, *, faults, showtime_superframes, checkpoint=None, **setup):
+    """Replay, then redial each time the firmware goes idle, like the AU driver.
+
+    The driver answers every DSP_IDLE with HOST_ACTREQ. It also reloads the
+    overlay pages into the memory it freed; the bench never freed them.
+    `frames` limits each connection. Returns one Result for each.
+    """
+    left = []
+    # The central end must outlast the 21 missed syncs and the 16000 symbols of state 117.
+    longest = max([showtime_superframes] + [f.start // 69 + 260 for f in faults if f.length > 20 * 69])
+    results = [replay(initial_cpu, wave, frames, faults=faults, showtime_superframes=longest,
+                      checkpoint=checkpoint, ended=lambda *state: left.append(state), **setup)]
+    elapsed = 0
+    while len(results) <= redials and results[-1].reason.startswith(("502T dropped", "502T gave up")):
+        cpu, pair, bench = left.pop()
+        elapsed += bench.symbols if len(results) == 1 else results[-1].frames
+        cpu.queue_activation(inspect(cpu.image))
+        results.append(replay(cpu, wave, frames, faults=faults, showtime_superframes=showtime_superframes,
+                              receiver=pair.receiver, elapsed=elapsed,
+                              ended=lambda *state: left.append(state), **setup))
+    return results
 
 
 def boot(image):
@@ -1002,6 +1059,8 @@ def main():
                         "SHOWTIME; WAY is down (default), up or both; repeatable")
     p.add_argument("--burst", action="append", default=[], metavar="START:LENGTH:DBM/HZ[:WAY]",
                    help="the same with a burst of white noise in place of the dropout")
+    p.add_argument("--redials", type=int, default=0, metavar="N",
+                   help="after a dropped link, ask the firmware to connect again, up to N times")
     args = p.parse_args()
     try:
         faults = tuple([Fault.parse(t, False) for t in args.drop] + [Fault.parse(t, True) for t in args.burst])
@@ -1009,6 +1068,8 @@ def main():
         p.error(f"--drop/--burst: {exc}")
     if faults and not args.loop:
         p.error("--drop and --burst need --loop")
+    if args.redials < 0 or args.redials and not faults:
+        p.error("--redials needs --drop or --burst, and a count of at least 0")
     network, noise = None, Noise(args.down_snr, args.up_snr, args.noise_seed)
     if args.loop:
         if not args.showtime_superframes:
@@ -1044,17 +1105,20 @@ def main():
     print("Original overlay ready at state 4, without skipped frames.", flush=True)
     for case in args.cases:
         for phase_case in args.phase_case:
-            result = replay(cpu, waveform(case, args.rate, args.level), args.frames,
-                            onset=args.onset, samples=args.block_size, phase_case=phase_case,
-                            phase_after=args.phase_after, rate=args.rate,
-                            respond_to_tx=args.respond_to_tx, handshake=args.handshake,
-                            fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
-                            negotiate=args.negotiate, progress=progress,
-                            showtime_superframes=args.showtime_superframes,
-                            checkpoint=args.checkpoint,
-                            frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
-                            noise=noise, network=network, faults=faults)
-            print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
+            setup = dict(onset=args.onset, samples=args.block_size, phase_case=phase_case,
+                         phase_after=args.phase_after, rate=args.rate,
+                         respond_to_tx=args.respond_to_tx, handshake=args.handshake,
+                         fft_input=args.fft_input, flag_delay_blocks=args.flag_delay_blocks,
+                         negotiate=args.negotiate, progress=progress,
+                         showtime_superframes=args.showtime_superframes,
+                         checkpoint=args.checkpoint,
+                         frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
+                         noise=noise, network=network, faults=faults)
+            wave = waveform(case, args.rate, args.level)
+            results = (connections(cpu, wave, args.frames, args.redials, **setup) if args.redials else
+                       [replay(cpu, wave, args.frames, **setup)])
+            for result in results:
+                print(f"{case}/{phase_case} at {args.rate} samples/s: {result}", flush=True)
 
 
 if __name__ == "__main__":
