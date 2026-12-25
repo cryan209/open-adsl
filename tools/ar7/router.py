@@ -9,13 +9,15 @@ from collections import deque
 from .ethernet import Lan, Mac, Mdio
 from .mips import Mips
 from .sar import Sar
+from .usb import Usb
 
 RAM, FLASH, FLASH_SIZE, BLOCK = 0x14000000, 0x10000000, 0x400000, 0x10000
 MEGABYTE = 1 << 20
 REGISTERS = 0x08610000
 RESET = 0x1600                          # A bit for each part of the chip that runs.
 LOADER = b"\x42\xfa\xed\xfe"            # Then the size and load address of the kernel loader.
-IRQ_UART, IRQ_ETHERNET, IRQ_ATM, IRQ_DSP = 7, 19, 15, 39
+IRQ_UART, IRQ_ETHERNET, IRQ_ATM, IRQ_USB, IRQ_DSP = 7, 19, 15, 24, 39
+USB_RUNS = 1 << 8                       # The USB controller's bit in the reset register.
 
 
 class Interrupts:
@@ -212,8 +214,11 @@ class Router:
         self.lan.reset()
         self.mac = self.lan.mac = Mac(self.ram, lambda on: self.interrupts.set(IRQ_ETHERNET, on), self.lan.frame)
         self.sar = Sar(self.ram, lambda on: self.interrupts.set(IRQ_ATM, on))
+        self.usb = Usb(self.ram, lambda on: self.interrupts.set(IRQ_USB, on))
         self.devices = [(REGISTERS, REGISTERS + 0x800, self.mac), (REGISTERS + 0x1E00, REGISTERS + 0x1F00, Mdio()),
-                        (Sar.BASE, Sar.BASE + Sar.SIZE, self.sar)] + self.extra
+                        (Sar.BASE, Sar.BASE + Sar.SIZE, self.sar),
+                        (Usb.BASE, Usb.BASE + Usb.SIZE, self.usb),
+                        (Usb.RINGS, Usb.RINGS + Usb.RINGS_SIZE, self.usb.rings)] + self.extra
         self.flash = Flash(self.cpu, self.storage)
         self.unpack()
         self.start(self.KERNEL)
@@ -298,6 +303,8 @@ class Router:
                 self.registers[offset] = value
             elif offset == RESET:
                 old, self.registers[RESET] = self.registers[RESET], value
+                if old & ~value & USB_RUNS:
+                    self.usb.power_on()
                 self.on_reset(old, value)
             else:
                 self.note(True, address, value)
