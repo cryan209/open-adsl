@@ -1000,19 +1000,19 @@ byte error, and with link-up reported by the firmware:
 | 300 m, 26 AWG | 7616 | 1312 | 6.0 dB | 5.7 dB |
 | 1000 m | 7616 | 1312 | 18.0 | 17.7 |
 | 2000 m | 7616 | 1312 | 33.0 | 32.5 |
-| 3000 m | 6976 | 1216 | 46.5 | 46.0 |
-| 3500 m | 4256 | 1056 | 53.0 | 52.6 |
-| 4000 m | 2752 | 896 | 59.5 | 59.1 |
-| 4500 m | 1696 | 832 | 63.5 (field limit) | |
-| 5000 m | 864 | 672 | 63.5 | |
-| 5500 m | 256 to 320 | 512 | 63.5 | |
+| 3000 m | 7424 | 1216 | 46.5 | 46.0 |
+| 3500 m | 4736 | 1056 | 53.0 | 52.6 |
+| 4000 m | 3104 | 896 | 59.5 | 59.1 |
+| 4500 m | 1760 | 832 | 63.5 (field limit) | |
+| 5000 m | 928 | 672 | 63.5 | |
+| 5500 m | 352 | 512 | 63.5 | |
 | 6000 m | no link: see [redialling](#redialling) | | | |
-| T#7 | 2496 | 864 | 61.0 | 60.5 |
-| T#9, three bridged taps | 2464 | 352 | 57.0 | 56.6 |
-| T#13, two bridged taps | 2208 | 576 | 57.5 | 57.1 |
-| C#4, two bridged taps | 7488 | 992 | 46.0 | 45.9 |
+| T#7 | 2688 | 864 | 61.0 | 60.5 |
+| T#9, three bridged taps | 3104 | 352 | 57.0 | 56.6 |
+| T#13, two bridged taps | 2784 | 576 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7616 | 992 | 46.0 | 45.9 |
 
-5500 m connects with each of four noise seeds. One of them used to fail, until the
+5500 m connects with each of four noise seeds, at the same rates. One of them used to fail, until the
 [echo canceller](#the-502ts-echo-canceller) was modelled.
 
 The cable column is the mean power loss over tones 33 to 255. The one level
@@ -1085,6 +1085,33 @@ interpolation. Left to itself, the firmware now chooses 1 at 300 m, 2 at 800 m, 
 * The estimate itself is some 1400 ft too long at 1000 m. What the firmware expects
   there is not known.
 * The second path is fed only with `--loop`, not on the flat bench.
+
+### The second equaliser
+
+In C-MEDLEY, from about frame 25030 to 28100, the firmware switches the second path's
+buffer to raw samples and trains its equaliser. The code at `0x8f00` reads each frame of 544
+samples in pairs 512 apart: the 32 of the cyclic prefix, and the end of the symbol
+that they copy. On a clean channel they are equal. What differs is noise and what the previous
+symbol left behind. It works that up into a 32 by 32 matrix at `0x80012400`,
+adding to it every third frame (`0x173e0`), 1024 times in all. Then it solves the
+equations by elimination, and loads the taps at frame 28272 or so.
+
+The bench gave it only the last 512 samples of each frame, and filled the buffer up with
+the first 32 of those again. So every pair was equal. The matrix came out as a pure tone,
+tone 40, with nothing in it from the line, and the solution as numbers without a shape, up
+to 4000 either way and different with each noise seed. The path now keeps the whole frame:
+
+| Second equaliser | Before | Now |
+| --- | ---: | ---: |
+| Correlation at 4000 m between two noise seeds | 0.37 | 0.93 |
+| 4000 m, kbit/s | 2752/896 | 3104/896 |
+| 5500 m, four noise seeds | 256/512 or 320/512 | 352/512 each |
+| T#9 | 2464/352 | 3104/352 |
+| T#13 | 2208/576 | 2784/576 |
+| 2000 m, 10 `t1` | 3616/1312 | 4032/1312 |
+
+None of 34 lines, with and without crosstalk, got slower. How the firmware gets from the
+32 differences to the matrix was not followed.
 
 ### Echo and hybrid
 
@@ -1168,6 +1195,8 @@ the echo on tone 43 was as strong as the signal, and spoiled the same bytes each
 Noise on the upper tones then only had to hit one of those: with one seed it did, in byte
 22, all three failed, and the 502T went silent.
 
+These rates are from before the [second equaliser](#the-second-equaliser) was put right:
+
 | Loop | Before, kbit/s | With the canceller |
 | --- | ---: | ---: |
 | 3000 m | 6944/1216 | 6976/1216 |
@@ -1183,7 +1212,6 @@ Noise on the upper tones then only had to hit one of those: with one seed it did
   arbitrary delay, and `CANCELLER_LATE` makes up for it. From 240 to 360 samples
   the filter comes out the same. At 0 most of the echo was cut off, and no rate changed.
 * The filter leaves echo above tone 42 or so.
-* The second equaliser's 32 taps look random, and differ with each noise seed. Why is not known.
 
 ### The central end
 
@@ -1287,10 +1315,10 @@ with no byte error, and no CRC error after the first superframe:
 
 | Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 m | 7616/1312 | 7616/1248 | 7616/1024 | 5664/992 | 7072/1312 |
-| 2000 m | 7616/1312 | 7616/992 | 7616/736 | 5760/640 | 3616/1312 |
-| 3000 m | 6976/1216 | 6336/672 | 5504/384 | 5856/320 | 1760/1216 |
-| 4000 m | 2752/896 | 2240/320 | 1344/160 | 2688/96 | 608/864 |
+| 1000 m | 7616/1312 | 7616/1248 | 7616/1024 | 5760/992 | 7424/1312 |
+| 2000 m | 7616/1312 | 7616/992 | 7616/736 | 5888/640 | 4032/1312 |
+| 3000 m | 7424/1216 | 6656/672 | 5568/384 | 6016/320 | 2080/1216 |
+| 4000 m | 3104/896 | 2432/320 | 1408/160 | 2752/96 | 768/864 |
 
 With `t1` the rates looked lower than the SNR on each tone allows. The firmware does
 load the bits, more than a simple count predicts: 548 a symbol at 3000 m against 517, and 1143
@@ -1394,8 +1422,8 @@ enough, and faults keep counting from the first SHOWTIME:
 
 * **Recovery.** The firmware runs through states 0 to 116 again, fetching its
   overlays again on the way. At 1000 m it returns to
-  7616/1312, as at first. At 4000 m it gets 2752/896 each time, also
-  after a failed start, and at 5500 m 256/512 and then 224/512. None had errors. Redials
+  7616/1312, as at first. At 4000 m, with 3104/896 at first, it gets 3040/896
+  after a failed start, and at 5500 m 352/512 both times. None had errors. Redials
   used to land on other rates, 3104 or 2560 down at 4000 m, through a fault of the bench:
   between connections the firmware sends longer frames than it receives, and the echo fell up to
   3600 samples behind. Cells flow 40368 symbols

@@ -562,12 +562,13 @@ class Channel:
         length, self.latched = self.latched, self.length
         return length
 
-    def period(self, samples, late=0):
-        """The 512 samples that end `late` before the last one, equalised."""
+    def period(self, samples, late=0, size=512):
+        """The `size` samples that end `late` before the last one, equalised."""
         end = len(samples) - late
+        start = end - size
         if self.taps is None:
-            return tuple(samples[end - 512:end])
-        return tuple(fir(samples[end - 512 - len(self.taps) + 1:end - 512], samples[end - 512:end],
+            return tuple(samples[start:end])
+        return tuple(fir(samples[start - len(self.taps) + 1:start], samples[start:end],
                          [t / UNITY for t in self.taps]))
 
 
@@ -623,8 +624,9 @@ class Receiver:
         if not self.cancels & path or not any(self.canceller):
             return values
         end = len(self.sent) - late - CANCELLER_LATE - 4 * self.delay
+        start = end - len(values)
         unit = CANCELLER_UNIT / (1 << self.shift)
-        estimate = fir(self.sent[end - 512 - CANCELLER_TAPS + 1:end - 512], self.sent[end - 512:end],
+        estimate = fir(self.sent[start - CANCELLER_TAPS + 1:start], self.sent[start:end],
                        [t * unit for t in self.canceller])
         return tuple(v - e for v, e in zip(values, estimate))
 
@@ -663,8 +665,11 @@ class Receiver:
             return self.other
         self.history = [*self.history, *values][-2048:]
         # A frame that would end in the future is taken a symbol earlier.
-        late = self.lag % (544 if self.second.length == 544 else 512)
-        self.other = self.cancelled(2, self.second.period(self.history, late), late)
+        size = 544 if self.second.length == 544 else 512
+        late = self.lag % size
+        # With its prefix: the firmware trains this path's equaliser on what
+        # differs between the prefix and the end of the symbol.
+        self.other = self.cancelled(2, self.second.period(self.history, late, size), late)
         return self.cancelled(1, self.main.period(self.history))
 
 

@@ -275,6 +275,15 @@ class ReceiverTests(unittest.TestCase):
         main, other = frame()
         self.assertEqual((main[-1] - 16) / 2, other[-1])
 
+    def test_second_path_keeps_the_prefix(self):
+        """The firmware trains on how a symbol's prefix differs from its end."""
+        r, x = loop.Receiver(), list(range(4096))
+        for i in range(4):
+            r.program([(0, loop.FRAME, 1088), (0, loop.FRAME + 0x400, 1088)])
+            main = r.split(x[544 * i:544 * i + 544])
+        self.assertEqual(r.other, tuple(x[3 * 544:4 * 544]))
+        self.assertEqual(main, r.other[32:])
+
 
 class FaultTests(unittest.TestCase):
     def test_parse(self):
