@@ -1507,8 +1507,6 @@ supplies the factory login. Nothing reaches a real network.
 | `router.py` | flash, serial port, interrupt controller, clocks and restarts |
 | `ethernet.py` | the Ethernet port, and a computer at 10.1.1.2 that relays local connections |
 | `sar.py` | the ATM unit: AAL5 packets to cells and back |
-| `usb.py` | the [USB port](#usb-port), as the device side of a USB bus |
-| `usbhost.py` | a small USB host with an RNDIS network driver, for tests |
 | `dspport.py` | the router's window onto DSP memory, and the DSP's interrupt |
 | `exchange.py` | the far end: PPPoE or PPPoA login, then ping, DNS and one web page |
 
@@ -1529,44 +1527,11 @@ Its overlay pointers stay hidden from the DSP, since the bench has its own copy 
 - **Speed:** once connected, the bench is about thirty times slower than the real line.
   The router's clock therefore runs 4 times faster than the DSP's in training and
   40 times faster afterwards, close to real time.
-- **Not modelled:** line rates in the ATM unit, and the boot loader. The
+- **Not modelled:** USB, line rates in the ATM unit, and the boot loader. The
   reset button always reads as released.
 - **Firewall:** once connected, the router accepts one new connection a second
   after a burst of five. The script keeps images and scripts, so only the first
   visit to a page is slow.
-
-### USB port
-
-The modem is also a USB network adapter, "TI RNDIS Network Adapter" (`0451:6060`). The
-AU V1 image's `avalanche_usb` driver runs it and the router bridges it with Ethernet. With the
-test host attached, the router's DHCP server gives it an address and its pages open over USB.
-`modem.py` does not attach a host.
-
-```sh
-python3 -m unittest test_ar7_usb
-```
-
-Everything here comes from the driver's code; no data sheet was used. Registers are at
-`0x03401000`, one byte to a 32-bit word, and the interrupt is channel 24.
-
-| Endpoint | Carries | Through |
-|---|---|---|
-| 0 | control requests | 8-byte buffers on the chip |
-| 1, in and out | network packets | two rings of 256 packets of 64 bytes in RAM, placed by registers at `0x08611200` |
-| 2, in | "an answer is ready" | two 8-byte buffers on the chip, in turn |
-
-The driver polls the rings from a kernel timer. The other two endpoints interrupt, and
-the register at `0x03401e48` gives the cause.
-
-Two things the chip must do, since the driver does not:
-
-- **New address:** the driver writes it before the request that sets it has ended. The chip has to
-  answer to the old one until then.
-- **Data toggles:** a bus reset starts them again. Otherwise the modem fails when plugged in a second time.
-
-**Not known:** the order of simultaneous interrupt causes (the model gives the earliest first), what
-the DMA channel settings mean, and bus timing, which is not modelled. V3 images have
-a newer driver for the same registers, which has not been run.
 
 ### Web interface without the driver
 
