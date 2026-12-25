@@ -12,6 +12,10 @@ class UsbError(Exception):
     pass
 
 
+class Stall(UsbError):
+    pass
+
+
 class UsbHost:
     """A host on `board`'s USB port. It runs the board while it waits, in steps of 0.1 ms."""
 
@@ -39,7 +43,7 @@ class UsbHost:
         if result is None:
             raise UsbError(f"no answer to {what}")
         if result == STALL:
-            raise UsbError(f"stall on {what}")
+            raise Stall(f"stall on {what}")
         return result
 
     def out(self, endpoint, data):

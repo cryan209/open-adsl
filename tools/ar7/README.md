@@ -1509,6 +1509,7 @@ supplies the factory login. Nothing reaches a real network.
 | `sar.py` | the ATM unit: AAL5 packets to cells and back |
 | `usb.py` | the [USB port](#usb-port), as the device side of a USB bus |
 | `usbhost.py` | a small USB host with an RNDIS network driver, for tests |
+| `usbport.py` | the USB port offered [to an emulated PC](#usb-to-an-emulated-pc) over a socket |
 | `dspport.py` | the router's window onto DSP memory, and the DSP's interrupt |
 | `exchange.py` | the far end: PPPoE or PPPoA login, then ping, DNS and one web page |
 
@@ -1543,7 +1544,7 @@ test host attached, the router's DHCP server gives it an address and its pages o
 `modem.py` does not attach a host.
 
 ```sh
-python3 -m unittest test_ar7_usb
+python3 -m unittest test_ar7_usb test_ar7_usbport
 ```
 
 Everything here comes from the driver's code; no data sheet was used. Registers are at
@@ -1567,6 +1568,44 @@ Two things the chip must do, since the driver does not:
 **Not known:** the order of simultaneous interrupt causes (the model gives the earliest first), what
 the DMA channel settings mean, and bus timing, which is not modelled. V3 images have
 a newer driver for the same registers, which has not been run.
+
+### USB to an emulated PC
+
+`usbport.py` runs the router at its real speed and offers its USB port to another program on
+the same computer, such as 86Box with its "D-Link DSL-502T ADSL Modem (USB)" network card.
+
+```sh
+python3 -m tools.ar7.usbport specs/pdfs/dsl-cpe/local/ar7/dlink-au-v1.img
+```
+
+A PC polls a USB device thousands of times a second, too often to pass each transaction on.
+So there are two USB hosts. This program is the modem's: it handles bus resets, addresses, toggles
+and repeats. The device in the PC answers the PC's host from queues.
+
+The program listens on TCP port 15502, on `127.0.0.1` only, for one PC at a time. Each message is a
+type, an argument (one byte each), a 16-bit little-endian length, and that many bytes:
+
+| From the modem | Argument | Content |
+|---|---|---|
+| `V` | protocol version, 1 | |
+| `D`, `C` | 0 | device or configuration descriptor |
+| `S` | index | string descriptor, as ASCII |
+| `P`, `U` | 0 | plugged in, with the descriptors sent before; unplugged, as when the modem restarts |
+| `R` | number | that bus reset is done; what came before it is out of date |
+| `A`, `N` | number | the answer to that control request, or its stall |
+| `I` | endpoint | a packet to the PC |
+| `O` | endpoint | the modem took a packet |
+
+| To the modem | Argument | Content |
+|---|---|---|
+| `R` | number | reset the bus |
+| `F` | configuration | choose it |
+| `C` | number | a control request: its 8 bytes, then its data |
+| `O` | endpoint | a packet from the PC |
+| `I` | endpoint | the PC took a packet |
+
+At most 64 packets wait on an endpoint each way. The modem's DSL side is not connected here, so a
+PC reaches the router but not the Internet. Suspend is not passed on, and settings are not kept.
 
 ### Web interface without the driver
 
