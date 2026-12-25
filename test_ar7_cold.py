@@ -8,19 +8,19 @@ from pathlib import Path
 
 from tools.ar7 import native
 from tools.ar7.line import DSP_MHZ, FRAME_RATE, Noise, boot, connections, replay, waveform
-from tools.ar7.loop import Fault, noise_snr, parse_loop
+from tools.ar7.loop import PPM_PER_STEP, Fault, noise_snr, parse_loop, steering
 from tools.ar7.tidsl import parse
 
 
 @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
 @unittest.skipUnless(native.available(), "native kernels not built")
 class ColdStart(unittest.TestCase):
-    def cold(self, frame_cycles, noise=Noise(), network=None, ended=None):
+    def cold(self, frame_cycles, noise=Noise(), network=None, ended=None, clock_ppm=0.0):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
         result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",
                         fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
                         showtime_superframes=3, frame_cycles=frame_cycles, noise=noise,
-                        network=network, ended=ended)
+                        network=network, ended=ended, clock_ppm=clock_ppm)
         self.assertEqual(result.reason, "sustained Showtime")
         self.assertTrue(result.connected)
         for key in ("hec_errors", "damaged_cells", "byte_errors"):
@@ -52,7 +52,7 @@ class ColdStart(unittest.TestCase):
         chosen = []
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"),
                            lambda cpu, *_: chosen.extend(cpu.guest_byte(0x80011090 + n) for n in range(256)))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3104, 896))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3072, 928))
         # The firmware takes each tone from the better of its two receive paths. The
         # second has the echo canceller, so it wins next to the upstream band.
         self.assertEqual(set(chosen), {0, 1})
@@ -60,10 +60,18 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(chosen[64], 0)     # The pilot.
         self.assertGreater(sum(chosen), 100)
 
+    def test_two_clocks(self):
+        """The firmware makes up for a crystal 50 ppm off, and the link is as fast as ever."""
+        steps = []
+        result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("1000"),
+                           lambda cpu, *_: steps.append(steering(cpu) / PPM_PER_STEP), 50.0)
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (7616, 1312))
+        self.assertAlmostEqual(steps[0], 100, delta=2)
+
     def test_five_and_a_half_kilometres_of_cable(self):
         """With this noise it failed in training before the echo canceller was modelled."""
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("5500"))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (352, 512))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (352, 544))
 
     def test_crosstalk_from_other_adsl_pairs(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE),
@@ -101,7 +109,7 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(second.reason, "502T gave up in state 87 (C-REVERB-RA timed out before R-SEGUE-RA)")
         self.assertEqual(third.reason, "sustained Showtime")
         self.assertTrue(third.connected)
-        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (3040, 896))
+        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (3072, 928))
 
 
 if __name__ == "__main__":

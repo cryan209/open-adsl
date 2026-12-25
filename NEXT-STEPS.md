@@ -72,7 +72,8 @@ or each other. None is a physical-hardware test.
   equaliser, second receive path, second equaliser, echo, hybrid choice and echo canceller are modelled too. The
   bench's own central end trains its equaliser and cancels its echo, and
   spreads Reed-Solomon codewords over up to eight symbols on slow lines. The firmware
-  picks the better receive path for each tone. Beyond 5.5 km it gets no answer, which can wait.
+  picks the better receive path for each tone, and steers its clock to follow the
+  central end's, up to 100 ppm away. Beyond 5.5 km it gets no answer, which can wait.
 
 ### 3. Roadmap
 

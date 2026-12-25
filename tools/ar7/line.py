@@ -14,7 +14,9 @@ from pathlib import Path
 from random import Random
 from struct import pack, unpack, unpack_from
 
-from dmt import float_fft, gauss_add
+from dmt import float_fft, gauss_add, spectrum
+from gdmt_init import MEDLEY_WINDOW, Equalizer, MedleyMeter
+from gdmt_training import r_reverb_bins
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
 from ghs_negotiation import AnnexA, DEFAULT_CAPABILITIES, Negotiation
 from ghs_pcm import Receiver
@@ -22,7 +24,8 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .corrector import Corrector
-from .loop import CANCELLER, CANCELLER_CONTROL, FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, train_equalizer, up_gain
+from .loop import (CANCELLER, CANCELLER_CONTROL, CLOCK_RANGE, FFT_SCALE, FILTER, HYBRID, Cable, Clock, Crosstalk, Fault, Pair, Resampler,
+                   Upstream, noise_snr, parse_crosstalk, parse_loop, steering, train_equalizer, up_gain)
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -33,6 +36,7 @@ BANK_SAMPLES = 544
 STATE = 0x80007FFC
 IDLE_LOOP = 0xF9B8
 FRAME_RATE = 4000 * 69 / 68  # Interrupts a second, sync symbols included.
+SLIPS = 64  # Samples that the 502T's clock may gain or lose before its symbols are counted wrong.
 DSP_MHZ = 200  # Assumed. The longest frame handler needs at least 160.
 PHASE_CASES = ("steady", "invert", "galf", "drop")
 TX_COPY = 0x4EC
@@ -390,7 +394,13 @@ class TrainingPeer:
             self.central.rate_adaptive_options = lambda: spread_options(self.central)
         starts = {name: at for at, name, _ in C_SCHEDULE}
         self.reverb2 = starts["C-REVERB2"], starts["C-PILOT3"]
-        self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
+        self.reverb3 = starts["C-REVERB3"]  # R-REVERB2 runs beside it.
+        self.medley = MedleyMeter("up", self.central.up_bins)
+        self.again, self.late = [], []      # Spectra of R-REVERB2, and samples still to be cut in blocks.
+        self.clock = Clock()
+        self.down_sampler, self.up_sampler = Resampler(128), Resampler(32)
+        self.up_sampler.held += [0.0] * 34      # The samples to come, for the first block.
+        self.pulled = 0                     # Samples of the pair clocked in.
         self.showtime_at = None
         self.faults = ()                    # Set by replay.
         self.symbol = None                  # On a redial, set by replay: the faults' clock.
@@ -416,10 +426,14 @@ class TrainingPeer:
             return tuple(counts)
         return tuple(max(-32768, min(32767, x)) for x in counts)
 
-    def pull(self, length):
-        """Clock `length` samples off a copper pair, in receive counts."""
-        c = self.central
-        while len(self.stream) < length:
+    def pull(self, length, ppm=0.0):
+        """Clock `length` samples off a copper pair, in receive counts.
+
+        The 502T's clock is `ppm` faster than the central end's in this frame.
+        """
+        c, sampler = self.central, self.down_sampler
+        self.clock.run(length, ppm)
+        while sampler.missing(length):
             samples, label = next(self.tx)
             if label:
                 c.log(c.tx_time, label)
@@ -428,10 +442,11 @@ class TrainingPeer:
             c.tx_time += self.down.write(samples)
             sent = self.down.read(c.tx_time - self.down.taken)
             self.cables[1].transmit(sent)
-            self.stream += self.cables[0].push([x * 16000 for x in sent])
-        out, self.stream = self.stream[:length], self.stream[length:]
-        self.pulled += length
-        self.observed += pack("<H", length)
+            sampler.held += self.cables[0].push([x * 16000 for x in sent])
+        used = length + self.clock.slip
+        out = sampler.take(length, self.clock.at, self.clock.end, used)
+        self.pulled += used
+        self.observed += pack("<Hd", length, ppm)
         return self.disturb(out, "down")
 
     def disturb(self, values, way):
@@ -440,13 +455,13 @@ class TrainingPeer:
         if symbol is None:
             if self.showtime_at is None:
                 return values
-            symbol = (self.pulled - self.showtime_at) // 544
+            symbol = (self.pulled - self.showtime_at + SLIPS) // 544
         return disturb(self.faults, symbol, values, way)
 
     @property
     def showtime_heard(self):
         """Whether the last window clocked in is C-SEGUE3's last, or later."""
-        return self.showtime_at is not None and self.pulled - 512 >= self.showtime_at - 544
+        return self.showtime_at is not None and self.pulled - 512 + SLIPS >= self.showtime_at - 544
 
     def reverb_mean(self, count, bins, observe=None):
         """Train the central end's equaliser on the first half of R-REVERB1, measure on the rest."""
@@ -456,7 +471,9 @@ class TrainingPeer:
         self.cables[1].taps = train_equalizer(blocks)
         c.log(self.up.taken, "trained the upstream equaliser")
         yield ("skip", 2 * 512)     # Heard before it, or as it filled.
-        return (yield from type(c).reverb_mean(c, count - count // 2 - 2, bins, observe))
+        # `remeasure` changes these before the central end recognises signals by them.
+        self.mean = yield from type(c).reverb_mean(c, count - count // 2 - 2, bins, observe)
+        return self.mean
 
     def cancel_echo(self):
         """Train the central end's canceller in C-REVERB2, while the 502T is silent."""
@@ -470,6 +487,48 @@ class TrainingPeer:
             self.cables[1].learn()
             c.log(self.written, "trained the echo canceller")
 
+    def remeasure(self, heard):
+        """Measure the upstream again in R-REVERB2, for the central end's equaliser and symbol timing.
+
+        Since R-REVERB1 the 502T's samples have moved. It ran without a pilot for a
+        while, and then tried out its clock: 100 frames at another speed. The
+        central end waits for this before it looks for R-SEGUE1.
+        """
+        c = self.central
+        if c.eq is None or self.again is None:
+            return
+        self.late += heard
+        while len(self.late) >= 512:
+            block, start = self.late[:512], self.written - len(self.late)
+            if start % 512:         # Align to the central end's blocks.
+                del self.late[:512 - start % 512]
+                continue
+            del self.late[:512]
+            at = start // 512 - c.sync - self.reverb3
+            if 8 <= at < 72:        # It starts a few blocks early.
+                self.again.append(spectrum(block))
+            elif at >= 72:
+                n, scale = len(self.again), self.up.agc
+                self.mean.update({k: sum(b[k] for b in self.again) * scale / n for k in self.mean})
+                c.eq, self.again, self.late = Equalizer(self.mean, r_reverb_bins(c.annex), c.up_bins, c.pilot), None, []
+                c.log(self.written, "measured the upstream again")
+                return
+
+    def refine(self, symbol):
+        """Refine the central end's equaliser on R-MEDLEY.
+
+        The 502T takes a new reference for its clock when the prefix starts, after
+        R-REVERB2. That is a fraction of a sample, but dense tones need better.
+        """
+        c = self.central
+        if c.r_msg1 is None or c.eq is None or len(symbol) != 544 or self.medley is None:
+            return
+        self.medley.push(c.eq, symbol, self.medley.count)
+        if self.medley.count == MEDLEY_WINDOW:
+            for k in c.up_bins:
+                c.eq.add_tone(k, self.medley.sum[k] / MEDLEY_WINDOW)
+            self.medley = None
+
     def observe(self, samples):
         if len(samples) not in (128, 136):
             raise ValueError("missing native training TX block")
@@ -482,16 +541,24 @@ class TrainingPeer:
         following = samples[1:] + samples[-128:-127]
         fine = [((4 - j) * x + j * y) / 32768
                 for x, y in zip(samples, following) for j in range(4)]
-        self.written += self.up.write(self.cables[1].push(
-            fine, lambda heard: self.disturb(heard, "up")) if self.cables else fine)
+        if self.cables:
+            sampler, clock = self.up_sampler, self.clock
+            sampler.held += fine
+            fine = sampler.take(len(fine) + clock.slip, -clock.at, -clock.end, len(fine))
+            fine = self.cables[1].push(fine, lambda heard: self.disturb(heard, "up"))
+        self.written += self.up.write(fine)
+        if self.cables:
+            self.remeasure(fine)
         c = self.central
         while self.request is not None:
             kind, count, *steering = self.request
             if steering or kind not in ("skip", "read"):
                 raise ValueError("unsupported clocked training request")
-            if self.written - self.up.taken < count:
+            if self.written - self.up.taken < count or self.cables and c.eq and self.again is not None:
                 break
             data = self.up.read(count) if kind == "read" else self.up.skip(count)
+            if self.cables and kind == "read":
+                self.refine(data)
             c.rx_time = c.rx_pos = self.up.taken
             try:
                 self.request = self.rx.send(data)
@@ -505,8 +572,8 @@ def rebuild(selection, observed, noise=Noise(), network=None):
     at = 0
     while at < len(observed):
         if network:
-            peer.pull(*unpack_from("<H", observed, at))
-            at += 2
+            peer.pull(*unpack_from("<Hd", observed, at))
+            at += 10
         size, = unpack_from("<H", observed, at)
         if not network:
             peer.emit()
@@ -833,7 +900,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
            progress=None, showtime_superframes=0, checkpoint=None, interval=128,
            on_pcm=None, frame_cycles=0, noise=Noise(), network=None,
            faults=(), receiver=None, elapsed=None, ended=None, await_idle=False,
-           watch=None, driver=None):
+           watch=None, driver=None, clock_ppm=0.0):
     """Apply samples before each INT4; never write DSP state or consume its mailbox.
 
     A redial starts from an idle CPU, with the converter's registers in
@@ -843,6 +910,8 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     and the replay goes on until the firmware gives up too. `watch(cpu, messages)`
     is called after each frame with the firmware's new mailbox messages.
     `driver`, a modem.LiveDriver, takes the place of the modelled host and test traffic.
+    On a copper pair the 502T's crystal is `clock_ppm` faster than the central end's
+    before the firmware steers it.
 
     With `frame_cycles`, the foreground program runs between frames for the
     cycles that the interrupt handler left over. Without, it stays parked.
@@ -853,6 +922,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         raise ValueError("FFT input needs 544-sample banks at the 2.208-MS/s bench rate")
     if showtime_superframes and (not negotiate or showtime_superframes < 3):
         raise ValueError("data verification needs negotiation and at least three superframes")
+    if clock_ppm and not network:
+        raise ValueError("two clocks need a copper pair")
+    if abs(clock_ppm) > CLOCK_RANGE:
+        raise ValueError("the clocks are too far apart")
     if network and (not negotiate or not showtime_superframes):
         raise ValueError("a copper pair needs negotiation and data verification")
     if noise.crosstalk and not network:
@@ -884,7 +957,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ()) + ((network, "second prefix") if network else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network, "clocks", clock_ppm) if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
@@ -919,7 +992,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
             try:
                 # Verification needs the crest headroom the training clamp removes.
                 values = ((0.0,) * (pair.receiver.next_length() if training else width) if failed
-                          else training.pull(pair.receiver.next_length()) if training and pair
+                          else training.pull(pair.receiver.next_length(), clock_ppm + steering(cpu)) if training and pair
                           else training.emit(wide_showtime_pcm=True) if training and showtime_superframes
                           else peer.emit(values, frame, rate))
             except StopIteration:
@@ -931,7 +1004,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
                 values = (0.0,) * pair.receiver.length
         if pair:
             if not training:
-                values = pair.down.push(values)
+                values = pair.handshake_down(values, clock_ppm + steering(cpu))
                 if elapsed is not None:
                     values = disturb(faults, elapsed + frame, values, "down")
             line_samples = values
@@ -1270,7 +1343,13 @@ def main():
                    help="the same with a burst of white noise in place of the dropout")
     p.add_argument("--redials", type=int, default=0, metavar="N",
                    help="after a dropped link or a failed training, ask the firmware to connect again, up to N times")
+    p.add_argument("--clock-ppm", type=float, default=0.0, metavar="PPM",
+                   help="on a copper pair, how much faster the 502T's crystal is than the central end's")
     args = p.parse_args()
+    if args.clock_ppm and not args.loop:
+        p.error("--clock-ppm requires --loop")
+    if abs(args.clock_ppm) > CLOCK_RANGE:
+        p.error(f"--clock-ppm must be within {CLOCK_RANGE} of 0")
     try:
         faults = tuple([Fault.parse(t, False) for t in args.drop] + [Fault.parse(t, True) for t in args.burst])
     except ValueError as exc:
@@ -1328,7 +1407,7 @@ def main():
                          showtime_superframes=args.showtime_superframes,
                          checkpoint=args.checkpoint,
                          frame_cycles=round(args.dsp_mhz * 1e6 / FRAME_RATE) if args.negotiate else 0,
-                         noise=noise, network=network, faults=faults)
+                         noise=noise, network=network, faults=faults, clock_ppm=args.clock_ppm)
             wave = waveform(case, args.rate, args.level)
             results = (connections(cpu, wave, args.frames, args.redials, **setup) if args.redials else
                        [replay(cpu, wave, args.frames, **setup)])

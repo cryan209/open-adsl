@@ -360,6 +360,85 @@ def train_equalizer(blocks):
     return tuple(out)
 
 
+# The 502T steers its sample clock with a signed 9-bit value, here the low byte and the
+# top bit. PPM_PER_STEP is assumed; its sign is the one with which the firmware's loop settles.
+CLOCK_LOW, CLOCK_HIGH = 0x0204000A, 0x0204000B
+PPM_PER_STEP = -0.5
+CLOCK_RANGE = 128           # What the firmware can make up for, in ppm.
+
+
+def steering(cpu):
+    """What the firmware last wrote to its clock, in ppm."""
+    value = cpu.last_mmio_write(CLOCK_LOW) & 0xFF | (cpu.last_mmio_write(CLOCK_HIGH) & 1) << 8
+    return ((value ^ 256) - 256) * PPM_PER_STEP
+
+
+class Clock:
+    """The 502T's sample clock, counted in the central end's samples.
+
+    `at` is how much later than the central end's nearest sample the 502T takes
+    its own. A whole sample of drift makes one frame a sample longer or shorter
+    at the central end: `slip`.
+    """
+
+    def __init__(self):
+        self.at = self.end = 0.0
+        self.slip = 0
+
+    def run(self, count, ppm):
+        """Pass `count` samples of the 502T, `ppm` faster than the central end."""
+        self.at = self.end - self.slip
+        self.end = self.at - count * ppm * 1e-6
+        self.slip = (self.end > 1) - (self.end < -1)
+
+
+class Resampler:
+    """Band-limited interpolation at a place that drifts by less than a sample per block."""
+
+    def __init__(self, half):
+        self.half = half
+        self.held = [0.0] * (half + 1)
+
+    def missing(self, count):
+        """How many samples have to come before `count` can be taken."""
+        return max(0, count + 2 * self.half + 2 - len(self.held))
+
+    def take(self, count, start, end, used):
+        """`count` samples, the first `start` late and the next block's `end`; then drop `used`."""
+        half, held = self.half, self.held
+        first = half + 1        # The sample at place 0.
+        ahead = held[first - half:first + half], held[first + half:first + half + count]
+        a, b = (fir(*ahead, sinc_taps(half, place)) for place in (start, end))
+        self.held = held[used:]
+        return [x + (y - x) * k / count for k, (x, y) in enumerate(zip(a, b))]
+
+
+@lru_cache(maxsize=8)
+def sinc_taps(half, late):
+    """Taps for the value `late` samples after the one in the middle."""
+    top = sin(pi * late) / pi
+    if abs(top) < 1e-12:
+        return tuple(float(j == -round(late)) for j in range(-half, half + 1))
+    return tuple(w * (-top if j & 1 else top) / (j + late) for j, w in zip(range(-half, half + 1), kaiser(half)))
+
+
+@lru_cache(maxsize=4)
+def kaiser(half):
+    """A Kaiser window with side lobes 80 dB down."""
+    return tuple(bessel(8 * sqrt(1 - (j / (half + 1)) ** 2)) / bessel(8) for j in range(-half, half + 1))
+
+
+def bessel(x):
+    """Modified Bessel function of the first kind, order zero."""
+    total = term = 1.0
+    n = 0
+    while term > 1e-12 * total:
+        n += 1
+        term *= (x / 2 / n) ** 2
+        total += term
+    return total
+
+
 class Upstream:
     """The pair towards the central end, and that end's receive path.
 
@@ -687,6 +766,15 @@ class Pair:
         self.down, self.up = Cable(network), Cable(network)
         self.receiver = Receiver(Echo(network, scale))
         self.last = 0
+        self.clock, self.sampler = Clock(), Resampler(128)
+        # The cable's samples wait one symbol, so that the 502T's clock can gain on them.
+        self.sampler.held += [0.0] * 512
+
+    def handshake_down(self, samples, ppm):
+        """G.hs as it reaches the 502T, whose clock is `ppm` faster in this frame."""
+        self.sampler.held += self.down.push(samples)
+        self.clock.run(len(samples), ppm)
+        return tuple(self.sampler.take(len(samples), self.clock.at, self.clock.end, len(samples) + self.clock.slip))
 
     def handshake_up(self, samples):
         """552-kS/s G.hs output as the central end hears it."""

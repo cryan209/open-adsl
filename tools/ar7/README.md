@@ -1149,6 +1149,55 @@ both paths. What the second is worth, with noise put in its place from C-MEDLEY 
 It wins most clearly on tones 33 to 45, next to the upstream band. Only the second path has
 an [echo canceller](#the-502ts-echo-canceller): at 4000 m tone 34 has 36 dB there and 4 dB on the first.
 
+### Two clocks
+
+The two modems have a crystal each. With `--loop`, the 502T samples the line with its own, and
+`--clock-ppm 50` makes it 50 ppm faster than the central end's. `modem.py` has the option too.
+
+**How the firmware follows.** It turns the pilot, tone 64, against a stored reference
+(`0x80012264`), and what is left of the angle drives a proportional and integral loop at
+`0x80012248`. The result is a signed 9-bit number: its low byte goes to `0x0204000a` and its
+top bit to `0x0204000b`, once a frame.
+
+1. **In G.hs** tone 64 is one of the carriers, and the loop locks within some hundred frames. It
+   holds the result while there is no pilot.
+2. **From C-PILOT2 on**, state 36, it follows the pilot.
+3. **In state 42** it pushes the clock 128 steps away for 100 frames, to the side with more room,
+   and then locks wherever that left it. What it learns from this was not followed. Its samples
+   end up about 3.5 from where they were.
+4. **In state 59**, when the prefix starts, it takes a new reference: up to 0.3 samples more.
+
+While the firmware holds its correction it can be a few ppm off, after a redial up to 7, and
+its samples drift by up to 15. So the central end has to measure the upstream again after
+step 3. It does so in R-REVERB2, before it looks for R-SEGUE1; otherwise some redials
+failed. After step 4 it refines that in R-MEDLEY. With R-REVERB1 alone, as before,
+training failed or the data was full of errors.
+
+| Loop | Offset, ppm | Steps settled at | kbit/s |
+| --- | ---: | ---: | ---: |
+| 300 m | -50 | -100 | 7616/1152 |
+| 1000 m | 0 | 0 | 7616/1312 |
+| 1000 m | 50 | 100 | 7616/1312 |
+| 1000 m | -100 | -200 | 7616/1216 |
+| 2000 m | 100 | 200 | 7616/1216 |
+| 4000 m | 0 | 0 | 3072/928 |
+| 4000 m | 50 | 100 | 3072/928 |
+| 5000 m | 50 | 100 | 960/672 |
+| 5500 m | 0 | 0 | 352/544 |
+
+Before, both ends shared a clock, the pilot stayed 33 degrees off, and the number ran to its limit.
+The tables in the other sections are from then. The rates at 4000 and 5500 m were 3104/896
+and 352/512. Redials connect too, with offsets of -100 to 50 ppm.
+
+* **Assumed:** half a ppm a step. The firmware's loop settles only if a higher number slows the
+  clock, so the sign is not a guess. In a run at 1000 m, 1 ppm a step locked just as well.
+* **Not modelled:** the 502T's clock in the upstream half of G.hs. The central end needs no
+  exact timing there.
+* **5500 m with an offset** fails with some noise seeds. In R-REVERB1 the firmware also sends a tone at
+  276 kHz, the pilot's own frequency. At 5500 m its echo is as strong as the pilot, and
+  the two can cancel. How strong the echo is depends on the assumed
+  [transmit filter](#echo-and-hybrid).
+
 ### Echo and hybrid
 
 A modem hears its own transmitter. With `--loop` the 502T now does too. The hybrid

@@ -455,6 +455,46 @@ class SpreadOptionTests(unittest.TestCase):
         self.assertEqual(self.options(700, 40, stm=True), self.options(700, 40, False, stm=True))
 
 
+class ClockTests(unittest.TestCase):
+    def test_steering_is_signed(self):
+        for low, high, steps in ((0, 0, 0), (100, 0, 100), (0xFF, 1, -1), (0, 1, -256)):
+            cpu = SimpleNamespace(last_mmio_write={loop.CLOCK_LOW: low, loop.CLOCK_HIGH: high}.get)
+            self.assertEqual(loop.steering(cpu), steps * loop.PPM_PER_STEP)
+
+    def test_samples_follow_a_drifting_clock(self):
+        for ppm in (0, 100, -100):
+            for tone in (30, 240):
+                turn = 2 * math.pi * tone / 512
+                clock, sampler, made, used, power = loop.Clock(), loop.Resampler(128), 0, 0, 0.0
+                for block in range(60):
+                    clock.run(544, ppm)
+                    missing = sampler.missing(544)
+                    sampler.held += [math.cos(turn * (made + i)) for i in range(missing)]
+                    made += missing
+                    out = sampler.take(544, clock.at, clock.end, 544 + clock.slip)
+                    if block > 1:
+                        power += sum((v - math.cos(turn * (used + i + clock.at + i * (clock.end - clock.at) / 544))) ** 2
+                                     for i, v in enumerate(out)) / 544 / 58
+                    used += 544 + clock.slip
+                self.assertLess(10 * math.log10(2 * power + 1e-12), -48)
+                # A faster clock takes more samples of its own from the same signal.
+                self.assertAlmostEqual(used + clock.end - clock.slip, 60 * 544 * (1 - ppm * 1e-6), 6)
+
+    def test_both_directions_slip_together(self):
+        peer = TrainingPeer(AnnexA.R_ACK1 | AnnexA.ATM, Noise(), loop.parse_loop("1000"))
+        for ppm in (100, -100):
+            for _ in range(50):
+                peer.pull(512, ppm)
+                peer.observe([0] * 128)
+                self.assertEqual(peer.pulled, peer.written)
+            self.assertNotEqual(peer.clock.at, 0)
+        self.assertAlmostEqual(peer.pulled, 100 * 512, delta=1)     # Back to where it began.
+
+    def test_limits(self):
+        with self.assertRaises(ValueError):
+            line.replay(SimpleNamespace(active_irq=None, pc=0xF9B8), (), 0, clock_ppm=50)
+
+
 class RebuildTests(unittest.TestCase):
     def test_a_rebuilt_peer_continues_identically(self):
         selection = AnnexA.R_ACK1 | AnnexA.ATM
@@ -462,7 +502,7 @@ class RebuildTests(unittest.TestCase):
         rng = random.Random(3)
 
         def step(peer, length, samples):
-            down = peer.pull(length)
+            down = peer.pull(length, 40.0)
             peer.observe(samples)
             return down, peer.up.buf[peer.up.pos:]
 
