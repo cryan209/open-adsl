@@ -69,10 +69,10 @@ or each other. None is a physical-hardware test.
   driver asks, also after a failed start. The whole modem
   runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
   and the web interface, with traffic over the line. Its analog
-  equaliser, second receive path, echo and hybrid choice are modelled too. The
+  equaliser, second receive path, echo, hybrid choice and echo canceller are modelled too. The
   bench's own central end trains its equaliser and cancels its echo, and
   spreads Reed-Solomon codewords over up to eight symbols on slow lines. Next is
-  why training at 5.5 km sometimes fails.
+  why the firmware's second equaliser looks random, and why 5.75 km gets no answer.
 
 ### 3. Roadmap
 

@@ -5,7 +5,7 @@ from types import SimpleNamespace
 import unittest
 
 from tools.ar7.activation import overlay_requests, run
-from tools.ar7.line import CapabilityPeer, PostSilencePeer, UpstreamMonitor, fft_bank, pcm_block, phase_block, replay, tx_copy_samples, tx_tone_bins, waveform
+from tools.ar7.line import CapabilityPeer, PostSilencePeer, UpstreamMonitor, canceller_load, fft_bank, pcm_block, phase_block, replay, tx_buffer, tx_copy_samples, tx_tone_bins, waveform
 from tools.ar7.mailbox import Mailbox, activation_writes, inspect
 from tools.ar7.overlay import (afe_config_readback, after_first_fetch, complete, continuous,
                                dispatch_targets, mailbox_replies,
@@ -248,6 +248,28 @@ class ResetTests(unittest.TestCase):
                  (0x4e8, 0, "STH [8000cc36]=00007fff"),
                  (0x4ec, 0, "STH [8000cd44]=00000000")]
         self.assertEqual(tx_copy_samples(trace), (-2, 0))
+
+    def test_tx_buffer_sees_what_replaced_silence(self):
+        """The firmware trains its echo canceller with impulses stored after the copy."""
+        ram = {0x8000CC34 + i: 0 for i in range(4)}
+        cpu = SimpleNamespace(trace=[(0x4ec, 0, "STH [8000cc34]=00000000"), (0x4ec, 0, "STH [8000cc36]=00000000")],
+                              guest_byte=ram.__getitem__)
+        self.assertEqual(tx_buffer(cpu), (0, 0))
+        ram[0x8000CC34], ram[0x8000CC35] = 0xFF, 0x7F
+        self.assertEqual(tx_buffer(cpu), (32767, 0))
+        cpu.trace[1] = (0x4ec, 0, "STH [8000cc36]=00000005")
+        self.assertEqual(tx_buffer(cpu), (0, 5))
+        cpu.trace.clear()
+        self.assertEqual(tx_buffer(cpu), ())
+
+    def test_canceller_load(self):
+        ram = dict(enumerate(b"\x01\x00\xfe\xff", 0x8000C654))
+        cpu = SimpleNamespace(guest_byte=ram.__getitem__)
+        writes = [(0, 0x02000540, 0x8000C654), (0, 0x02000544, 0x02030400), (0, 0x02000548, 0x80200004)]
+        self.assertEqual(canceller_load(cpu, writes), (1, -2))
+        self.assertIsNone(canceller_load(cpu, writes[:2]))
+        writes[1] = (0, 0x02000544, 0x0001B000)
+        self.assertIsNone(canceller_load(cpu, writes))
 
     def test_tx_carrier_rank_is_independent_of_polarity(self):
         from math import cos, tau

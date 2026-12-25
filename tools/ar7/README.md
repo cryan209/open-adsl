@@ -989,6 +989,8 @@ has to sort that out with hardware the flat bench ignored:
 | `0x02010824`, `0x02031100` | The same two for the second receive path. |
 | `0x02040010` | [Hybrid](#echo-and-hybrid): one bit each for balance networks 1 to 4, or none. |
 | `0x02040024` to `0x0204003a` | Receive filter, two second-order sections of six registers each: exponent, a1, a2, b0, b1, b2. |
+| `0x02030400` to `0x020306cc` | [Echo canceller](#the-502ts-echo-canceller): 360 taps, two a word. |
+| `0x0203008c` | Its control: receive paths served (bits 0 and 1), delay in transmitted samples (8 to 13), right shift (16 to 19). |
 
 Results at -140 dBm/Hz, each held for four superframes with no cell, CRC or
 byte error, and with link-up reported by the firmware:
@@ -998,20 +1000,20 @@ byte error, and with link-up reported by the firmware:
 | 300 m, 26 AWG | 7616 | 1312 | 6.0 dB | 5.7 dB |
 | 1000 m | 7616 | 1312 | 18.0 | 17.7 |
 | 2000 m | 7616 | 1312 | 33.0 | 32.5 |
-| 3000 m | 6944 | 1216 | 46.5 | 46.0 |
+| 3000 m | 6976 | 1216 | 46.5 | 46.0 |
 | 3500 m | 4256 | 1056 | 53.0 | 52.6 |
-| 4000 m | 2624 | 896 | 59.5 | 59.1 |
-| 4500 m | 1536 | 832 | 63.5 (field limit) | |
-| 5000 m | 672 | 672 | 63.5 | |
-| 5500 m, 2 of 3 tries | 192 | 512 | 63.5 | |
+| 4000 m | 2752 | 896 | 59.5 | 59.1 |
+| 4500 m | 1696 | 832 | 63.5 (field limit) | |
+| 5000 m | 864 | 672 | 63.5 | |
+| 5500 m | 256 to 320 | 512 | 63.5 | |
 | 6000 m | no link: see [redialling](#redialling) | | | |
-| T#7 | 2304 | 864 | 61.0 | 60.5 |
-| T#9, three bridged taps | 2272 | 352 | 57.0 | 56.6 |
-| T#13, two bridged taps | 2080 | 576 | 57.5 | 57.1 |
-| C#4, two bridged taps | 7456 | 992 | 46.0 | 45.9 |
+| T#7 | 2496 | 864 | 61.0 | 60.5 |
+| T#9, three bridged taps | 2464 | 352 | 57.0 | 56.6 |
+| T#13, two bridged taps | 2208 | 576 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7488 | 992 | 46.0 | 45.9 |
 
-At 5500 m one of three noise seeds failed in training: the 502T went silent after
-C-RATES-RA, although another seed connected with the very same offer.
+5500 m connects with each of four noise seeds. One of them used to fail, until the
+[echo canceller](#the-502ts-echo-canceller) was modelled.
 
 The cable column is the mean power loss over tones 33 to 255. The one level
 constant in the model was fitted on a lossless line, so the agreement is a
@@ -1116,8 +1118,8 @@ odd length to the transmit frame registers `0x0201041c` and `0x02030068`. So the
 upstream symbols fall inside downstream ones, and spill into the lowest downstream tones.
 An earlier note here of a transmit shift was wrong: that was the second receive path's.
 
-What echo costs, at -140 dBm/Hz, with the receive filter in both cases (measured
-before [codewords were spread](#codewords-over-several-symbols)):
+What echo costs without a canceller, at -140 dBm/Hz, with the receive filter in both
+cases (measured before [codewords were spread](#codewords-over-several-symbols)):
 
 | Loop | Without echo | With echo |
 | --- | ---: | ---: |
@@ -1134,6 +1136,54 @@ Assumed, as neither firmware nor driver says:
 * **Analog high-pass.** Second order at 138 kHz, ahead of the converter. Without it
   the standard test loops T#9 and T#13 do not connect. A fourth-order one changes
   the rates by 10% at most.
+
+### The 502T's echo canceller
+
+The AR7 has an echo canceller of its own, a filter that turns what is being sent into an
+estimate of its echo and subtracts that. The bench used to ignore it. TI's driver source
+has a header for it, `phy_ec.h`, whose frame counts match what the firmware does from
+frame 17383, in the 502T's silence between R-REVERB1 and R-REVERB2:
+
+1. It zeroes the equalisers and loads one tap of -512. Then it stores a single sample of
+   32767 in the transmit buffer and looks for the sample that comes out. Nothing else can
+   be there, so the canceller must work after the equaliser.
+2. It sets the second equaliser to unity and sends one such sample in every frame. It
+   averages what comes back over 256 frames and makes the filter from that.
+3. Late in C-MEDLEY it gives the second path its real equaliser, and a new filter to match.
+
+The bench had missed the samples, as the firmware stores them past the copy routine that
+the bench watched. It trained on silence.
+
+| Check | Result |
+| --- | --- |
+| Echo over the filter it fits, 1000, 3000 and 5500 m | 1/512 each time, to 0.1%, correlation 0.992 to 0.996 |
+| Second filter against the first one put through the new equaliser, six runs | correlation 0.9999 or more, gain 0.999 to 1.000 |
+
+So one tap of 512 is unity, and the -512 of the first step is just that. Only the second
+receive path is served. The firmware leaves the control's low bits at 2.
+
+**What was wrong at 5500 m.** The firmware reads C-RATES-RA three ways: from tones 43 to
+46, from 91 to 94, and from the two combined. Each needs all its 122 bytes right. Without the canceller
+the echo on tone 43 was as strong as the signal, and spoiled the same bytes each time.
+Noise on the upper tones then only had to hit one of those: with one seed it did, in byte
+22, all three failed, and the 502T went silent.
+
+| Loop | Before, kbit/s | With the canceller |
+| --- | ---: | ---: |
+| 3000 m | 6944/1216 | 6976/1216 |
+| 4000 m | 2624/896 | 2752/896 |
+| 4500 m | 1536/832 | 1696/832 |
+| 5000 m | 672/672 | 864/672 |
+| 5250 m | 352/576 | 544/576 |
+| 5500 m | 192/512, 1 of 8 failed | 256/512 or 320/512 |
+| 4000 m, 10 `t1` | 448/864 | 608/864 |
+
+* **Timing** is assumed. The firmware measures the canceller's delay but adds a fixed 128
+  samples, so an echo that comes sooner is cut off. The bench's filters give theirs an
+  arbitrary delay, and `CANCELLER_LATE` makes up for it. From 240 to 360 samples
+  the filter comes out the same. At 0 most of the echo was cut off, and no rate changed.
+* The filter leaves echo above tone 42 or so.
+* The second equaliser's 32 taps look random, and differ with each noise seed. Why is not known.
 
 ### The central end
 
@@ -1198,7 +1248,8 @@ The interleaver's depth falls as the span grows, so the delay stays the same.
 | 3000 m, 10 `t1` | 1504/1024 | 1696/1216 | 2/4 |
 
 A codeword still has at most 255 bytes, so fast lines keep S = 1 downstream. A lost
-symbol is still repaired at 4000 m.
+symbol is still repaired at 4000 m. These were measured before the
+[502T's echo canceller](#the-502ts-echo-canceller) was modelled.
 
 This turned up an error in the bench. Its framer sent S - 1 symbols of fill before the
 first codeword. The firmware expects codewords to start with the superframe, as
@@ -1237,9 +1288,9 @@ with no byte error, and no CRC error after the first superframe:
 | Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
 | 1000 m | 7616/1312 | 7616/1248 | 7616/1024 | 5664/992 | 7072/1312 |
-| 2000 m | 7616/1312 | 7616/992 | 7616/736 | 5728/640 | 3648/1312 |
-| 3000 m | 6944/1216 | 6304/672 | 5472/384 | 5824/320 | 1696/1216 |
-| 4000 m | 2624/896 | 2112/320 | 1344/160 | 2560/96 | 448/864 |
+| 2000 m | 7616/1312 | 7616/992 | 7616/736 | 5760/640 | 3616/1312 |
+| 3000 m | 6976/1216 | 6336/672 | 5504/384 | 5856/320 | 1760/1216 |
+| 4000 m | 2752/896 | 2240/320 | 1344/160 | 2688/96 | 608/864 |
 
 With `t1` the rates looked lower than the SNR on each tone allows. The firmware does
 load the bits, more than a simple count predicts: 548 a symbol at 3000 m against 517, and 1143
@@ -1300,7 +1351,7 @@ fills. That costs one CRC error.
 With `--loop`, `--drop 700:100` loses the signal for 100 symbols, 700 symbols
 into SHOWTIME, and `--burst 700:200:-125` adds noise at -125 dBm/Hz instead.
 Append `:up` or `:both` for the other direction. A symbol is 0.246 ms. All of
-these start at symbol 700, downstream:
+these start at symbol 700, downstream (measured before the echo canceller was modelled):
 
 | Line | Fault | Bytes in error | What the firmware does |
 | --- | --- | ---: | --- |
@@ -1343,10 +1394,11 @@ enough, and faults keep counting from the first SHOWTIME:
 
 * **Recovery.** The firmware runs through states 0 to 116 again, fetching its
   overlays again on the way. At 1000 m it returns to
-  7616/1312, as at first. At 4000 m, with 2624/896 at first, one redial gave 3104/896 and
-  one after a failed start 2560/896, as the firmware's equaliser trains differently each
-  time: it counted 798 bits a symbol on the first call and 920 on that redial. None had
-  errors. Cells flow 40368 symbols
+  7616/1312, as at first. At 4000 m it gets 2752/896 each time, also
+  after a failed start, and at 5500 m 256/512 and then 224/512. None had errors. Redials
+  used to land on other rates, 3104 or 2560 down at 4000 m, through a fault of the bench:
+  between connections the firmware sends longer frames than it receives, and the echo fell up to
+  3600 samples behind. Cells flow 40368 symbols
   (9.9 s) after the request. Its cell counters start again from zero.
 * **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
   107 symbols) until it hears an answer, then connects as usual. The driver does

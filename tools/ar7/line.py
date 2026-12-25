@@ -12,7 +12,7 @@ from hashlib import sha256
 from math import cos, sin, sqrt, tau
 from pathlib import Path
 from random import Random
-from struct import pack, unpack_from
+from struct import pack, unpack, unpack_from
 
 from dmt import float_fft, gauss_add
 from ghs import CARRIERS, FLAG, FS, GALF, SPS, Signal, frame as frame_ghs
@@ -22,7 +22,7 @@ from ghs_pcm import Receiver
 from .activation import run
 from .atm_tc import AtmTc, firmware_counts
 from .corrector import Corrector
-from .loop import FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, train_equalizer, up_gain
+from .loop import CANCELLER, CANCELLER_CONTROL, FFT_SCALE, FILTER, HYBRID, Cable, Crosstalk, Fault, Pair, Upstream, noise_snr, parse_crosstalk, parse_loop, train_equalizer, up_gain
 from .mailbox import DSP_IDLE, Host, inspect
 from .native import accelerate, plain
 from .overlay import (DMA_ARMED, deliver_overlay, MATCHING_POINTERS, afe_config_readback, continuous, mailbox_replies,
@@ -39,6 +39,7 @@ TX_COPY = 0x4EC
 SECOND = 0x880       # From the first receive path's bank to the second's.
 RX_FFT = 0x02010478  # 1: the receive bank holds FFT bins. 0: raw samples, while the firmware sets its receive gain.
 TX_LIMIT = (0x8000CC34, 0x8000CE54)
+DMA_START = 0x02000548  # After its source and destination: start, and the size in bytes.
 PULSE_READS = frozenset((0x1B3E8, 0x1B3EC, 0x1B40C, 0x1B414))
 CASES = {"quiet": (), "c-tones": CARRIERS["c"], "offset": (39, 55, 63),
          "pilot": (64,)}
@@ -196,6 +197,30 @@ def tx_copy_samples(trace):
                 raw = int(op[15:], 16) & 0xffff
                 samples.append(raw if raw < 0x8000 else raw - 0x10000)
     return tuple(samples)
+
+
+def tx_buffer(cpu):
+    """What the transmitter sends next: the copy's output, or what the firmware put over its silence.
+
+    It trains the echo canceller with single impulses, written straight to the buffer.
+    """
+    samples = tx_copy_samples(cpu.trace)
+    if not samples or any(samples):
+        return samples
+    start = next(int(op[5:13], 16) for pc, _, op in cpu.trace if pc == TX_COPY and op.startswith("STH [")
+                 and TX_LIMIT[0] <= int(op[5:13], 16) < TX_LIMIT[1])
+    data = bytes(cpu.guest_byte(start + i) for i in range(2 * len(samples)))
+    return unpack(f"<{len(samples)}h", data)
+
+
+def canceller_load(cpu, writes):
+    """The taps that a DMA transfer among `writes` takes to the echo canceller, or None."""
+    regs = {}
+    for _, address, value in writes:
+        regs[address] = value
+        if address == DMA_START and regs.get(DMA_START - 4) == CANCELLER:
+            source, size = regs[DMA_START - 8], value & 0xFFFF
+            return unpack(f"<{size // 2}h", bytes(cpu.guest_byte(source + i) for i in range(size)))
 
 
 def tx_tone_bins(samples, count=3):
@@ -859,7 +884,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ()) + ((network, "spread codewords") if network else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network, "echo canceller") if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,
@@ -873,7 +898,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
     if receiver:
         pair.receiver = receiver
     elif pair and not start:    # Set during the boot.
-        pair.receiver.program([w for w in cpu.mmio if w[1] == HYBRID or FILTER <= w[1] < FILTER + 24])
+        pair.receiver.program([w for w in cpu.mmio if w[1] in (HYBRID, CANCELLER_CONTROL) or FILTER <= w[1] < FILTER + 24])
     for frame in range(start, frames):
         if progress and frame % 64 == 0:
             progress("heartbeat", frame, last_state, completed, f"0x{cpu.pc:x}")
@@ -983,7 +1008,10 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         state = cpu.guest_byte(STATE)
         if pair:
             pair.receiver.program(cpu.mmio[mmio_start:])
-        emitted = tx_copy_samples(cpu.trace)
+            taps = canceller_load(cpu, cpu.mmio[mmio_start:])
+            if taps:
+                pair.receiver.load_canceller(taps)
+        emitted = tx_buffer(cpu)
         if pair:
             pair.receiver.echo.push(emitted)
         if on_pcm:

@@ -190,6 +190,9 @@ class ReceiverTests(unittest.TestCase):
         self.assertEqual(len(echo.queue), 512)
         echo.push([1] * 136)
         self.assertEqual(len(echo.queue), 512 + 544)
+        for _ in range(8):      # A receiver on shorter frames must not fall ever further behind.
+            echo.push([1] * 136)
+            self.assertEqual((len(echo.queue), len(echo.sent)), (loop.QUEUE,) * 2)
 
     def test_hybrid_switch(self):
         receiver = loop.Receiver(loop.Echo(loop.parse_loop("1000"), 1.0))
@@ -198,6 +201,44 @@ class ReceiverTests(unittest.TestCase):
             self.assertEqual(receiver.echo.hybrid, hybrid)
         with self.assertRaises(ValueError):
             receiver.program([(0, loop.HYBRID, 0x83)])
+
+    def test_canceller(self):
+        """A filter made as the firmware makes it takes the echo off the second path only."""
+        receiver = loop.Receiver(loop.Echo(loop.parse_loop("4000"), 1.0))
+        rng = random.Random(1)
+        echo = [rng.randrange(-300, 300) for _ in range(loop.CANCELLER_TAPS)]
+        late = loop.CANCELLER_LATE + 4 * 32
+
+        def heard(symbols):
+            sent = [0.0] * 2048
+            for _ in range(symbols):
+                fine = [0.0] * 544
+                fine[::4] = [rng.gauss(0, 100) for _ in range(136)]
+                receiver.sent = sent = (sent + fine)[-2048:]
+            end = len(sent) - late
+            return [sum(h / 64 * sent[end - 512 + i - k] for k, h in enumerate(echo)) for i in range(512)]
+        values = heard(4)
+        self.assertEqual(receiver.cancelled(2, values), values)
+        # Bits 16 to 19 shift right, by 3 here, and one tap of 512 is unity.
+        receiver.program([(0, loop.CANCELLER_CONTROL, 0x32002)])
+        self.assertEqual((receiver.cancels, receiver.delay, receiver.shift), (2, 32, 3))
+        receiver.load_canceller([64 * h for h in echo])
+        self.assertLess(max(map(abs, receiver.cancelled(2, values))), 1e-6)
+        self.assertEqual(receiver.cancelled(1, values), values)
+        # The second path's window may end earlier than the first's.
+        self.assertGreater(max(map(abs, receiver.cancelled(2, values, 1))), 1)
+        # Written a word at a time, low half first.
+        receiver.program([(0, loop.CANCELLER + 4, 0xFFFE0003)])
+        self.assertEqual(receiver.canceller[2:4], [3, -2])
+
+    def test_canceller_clock(self):
+        """What was sent stays in step with its echo, also when frames run dry."""
+        receiver = loop.Receiver(loop.Echo(loop.parse_loop("4000"), 1.0))
+        for length in (512, 544, 71, 544):
+            receiver.convert([0.0] * length, True)
+            self.assertEqual(len(receiver.sent), 2048)
+            receiver.echo.push([7] * (length // 4 if length > 500 else 0))
+            self.assertEqual(len(receiver.echo.sent), len(receiver.echo.queue))
 
     def test_receive_filter(self):
         """The firmware's training setting: a high-pass at 120 kHz."""

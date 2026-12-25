@@ -54,6 +54,18 @@ HYBRID = 0x02040010
 BALANCE = (100, 0, 0), (120, 270, 47), (110, 240, 68), (100, 200, 33), (91, 560, 110)
 FILTER = 0x02040024             # Receive high-pass: two sections of exponent, a1, a2, b0, b1, b2.
 FILTER_TAPS = 256
+QUEUE = 2 * 544                 # Samples between the 502T's transmitter and its echo, at most.
+# The echo canceller: 180 words, each two taps. Its control word holds the paths it
+# serves (bits 0 and 1), a delay in transmitted samples (bits 8 to 13) and a right
+# shift (bits 16 to 19). The firmware's own probe is one tap of -512, and the filter
+# it then fits is the echo over 512, on every pair.
+CANCELLER, CANCELLER_CONTROL = 0x02030400, 0x0203008C
+CANCELLER_TAPS = 360
+CANCELLER_UNIT = 1 / 512
+# Assumed: how much later than the echo's 512 samples the canceller hears what was
+# sent. The firmware measures it, but its filter only starts 128 samples after that,
+# so the echo has to come later still. Anything from 240 to 360 gives the same fit.
+CANCELLER_LATE = 320
 # The central end is the bench's own, and so are these. The equaliser runs at
 # 552 kS/s. The canceller's taps start a little ahead of the echo; the lowest
 # tone sent leaves the echo below 138 kHz unknown, which the ridge keeps small.
@@ -488,16 +500,25 @@ class Echo:
         # A frame is heard in the next one. The receiver's one odd frame leaves
         # the two clocks apart for good.
         self.queue = [0.0] * 512
+        self.sent = [0.0] * 512         # What was sent, on the same clock.
+        self.sending = ()               # Of that, what went with the last frame heard.
 
     def push(self, samples):
         """One frame of the transmitter's 552-kS/s samples."""
         fine = [0.0] * (4 * len(samples) or 512)
-        fine[:4 * len(samples):4] = [v * self.scale for v in samples]
+        fine[:4 * len(samples):4] = samples
+        self.sent += fine
+        fine = [v * self.scale for v in fine]
         self.queue += fir(self.history, fine, echo_response(self.network, self.hybrid))
         self.history = [*self.history, *fine][1 - TAPS:]
+        # Both directions share a clock, but between two connections the firmware sends
+        # longer frames than it receives for a while. What two frames cannot hold is lost.
+        self.queue, self.sent = self.queue[-QUEUE:], self.sent[-QUEUE:]
 
     def add(self, values):
         heard, self.queue = self.queue[:len(values)], self.queue[len(values):]
+        self.sending, self.sent = self.sent[:len(values)], self.sent[len(values):]
+        self.sending += [0.0] * (len(values) - len(self.sending))
         return [v + e for v, e in zip(values, heard)] + list(values[len(heard):])
 
 
@@ -564,6 +585,9 @@ class Receiver:
         self.history = [0] * 2048
         self.lag = 0            # Samples that the second path's frames end behind the first's.
         self.other = ()         # The second path's samples in this frame.
+        self.canceller = [0] * CANCELLER_TAPS
+        self.cancels = self.delay = self.shift = 0
+        self.sent = [0.0] * 2048
 
     @property
     def length(self):
@@ -583,9 +607,26 @@ class Receiver:
                     self.echo.hybrid = (value & 15).bit_length()
             elif FILTER <= address < FILTER + 24:
                 self.filter[(address - FILTER) // 2] = value
+            elif address == CANCELLER_CONTROL:
+                self.cancels, self.delay, self.shift = value & 3, value >> 8 & 63, value >> 16 & 15
+            elif CANCELLER <= address < CANCELLER + 2 * CANCELLER_TAPS:
+                self.load_canceller([signed(value), signed(value >> 16)], (address - CANCELLER) // 2)
             else:
                 self.main.program(address, value)
                 self.second.program(address, value)
+
+    def load_canceller(self, taps, at=0):
+        self.canceller[at:at + len(taps)] = taps
+
+    def cancelled(self, path, values, late=0):
+        """One path's window with the echo canceller's estimate taken out, after the equaliser."""
+        if not self.cancels & path or not any(self.canceller):
+            return values
+        end = len(self.sent) - late - CANCELLER_LATE - 4 * self.delay
+        unit = CANCELLER_UNIT / (1 << self.shift)
+        estimate = fir(self.sent[end - 512 - CANCELLER_TAPS + 1:end - 512], self.sent[end - 512:end],
+                       [t * unit for t in self.canceller])
+        return tuple(v - e for v, e in zip(values, estimate))
 
     def next_length(self):
         length = self.main.next_length()
@@ -600,6 +641,7 @@ class Receiver:
         scale = self.gain()
         if self.echo:
             values = self.echo.add(values)
+            self.sent = [*self.sent, *self.echo.sending][-2048:]
         if self.setting:
             shaped = fir(self.line, values, analog_equalizer(self.setting))
         else:
@@ -621,8 +663,9 @@ class Receiver:
             return self.other
         self.history = [*self.history, *values][-2048:]
         # A frame that would end in the future is taken a symbol earlier.
-        self.other = self.second.period(self.history, self.lag % (544 if self.second.length == 544 else 512))
-        return self.main.period(self.history)
+        late = self.lag % (544 if self.second.length == 544 else 512)
+        self.other = self.cancelled(2, self.second.period(self.history, late), late)
+        return self.cancelled(1, self.main.period(self.history))
 
 
 def signed(value):
