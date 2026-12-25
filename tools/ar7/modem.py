@@ -17,7 +17,7 @@ import signal
 import socket
 import threading
 
-from . import exchange, line, usbport
+from . import exchange, internet, line, usbport
 from .dspport import SELECT, WINDOW, DspPort, Select
 from .loop import CLOCK_RANGE, noise_snr, parse_crosstalk, parse_loop
 from .mailbox import HOST_ACTREQ, inspect
@@ -242,6 +242,9 @@ def main():
     parser.add_argument("--far-port", type=int, help="also open the web page at the far end, through the router")
     parser.add_argument("--usb-port", type=int, nargs="?", const=usbport.PORT, metavar="PORT",
                         help=f"offer the USB port to an emulated PC on this TCP port ({usbport.PORT})")
+    parser.add_argument("--internet", action="store_true",
+                        help="let the far end reach the real internet, but not this computer or its networks "
+                             "(needs libslirp)")
     parser.add_argument("--flash", type=Path, metavar="FILE", help="keep the router's settings in FILE")
     parser.add_argument("--quiet", action="store_true", help="do not print the router's console")
     options = parser.parse_args()
@@ -255,6 +258,10 @@ def main():
         parser.error(f"--crosstalk: {error}")
     if abs(options.clock_ppm) > CLOCK_RANGE:
         parser.error(f"--clock-ppm must be within {CLOCK_RANGE} of 0")
+    try:
+        outside = internet.Internet() if options.internet else None
+    except OSError as error:
+        parser.error(f"--internet: {error}")
     kept = options.flash and options.flash.exists() and bytearray(options.flash.read_bytes())
     router = Router(options.image.read_bytes(), flash=kept or None)
 
@@ -277,17 +284,22 @@ def main():
     tasks = [] if options.quiet else [Console(router)]
     if options.usb_port is not None:
         tasks.append(usbport.Socket(router, socket.create_server(("127.0.0.1", options.usb_port)), say))
+    if outside:
+        tasks.append(outside)
 
     def idle():
         for task in tasks:
             task()
-    driver = LiveDriver(router, parse(options.dsp.read_bytes()), exchange.Exchange(on_event=say), idle=idle)
+    driver = LiveDriver(router, parse(options.dsp.read_bytes()), exchange.Exchange(on_event=say, outside=outside),
+                        idle=idle)
     Handler.port = router.lan.listen(0)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", options.port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     say(f"http://127.0.0.1:{options.port}/ (Ctrl-C stops the router; the line takes about two minutes)")
     if options.usb_port is not None:
         say(f"the USB port is at 127.0.0.1:{options.usb_port}, for an emulated PC")
+    if outside:
+        say("the far end leads to the real internet; this computer and its networks are blocked")
     if options.far_port:
         router.lan.listen(options.far_port, exchange.WEB)
         say(f"http://127.0.0.1:{options.far_port}/ is the page at the far end of the line")

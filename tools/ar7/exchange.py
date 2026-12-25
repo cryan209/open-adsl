@@ -3,7 +3,8 @@
 It reassembles the router's ATM cells and answers PPP over Ethernet (bridged,
 RFC 2684) or over ATM (RFC 2364), whichever the router uses. Behind it, every
 address answers pings, DNS queries resolve to WEB, and WEB serves one page.
-Nothing here reaches the real internet.
+Nothing here reaches the real internet, unless `outside` is given
+(internet.Internet): then only 203.0.113.x and names under .test stay here.
 """
 import socket
 import struct
@@ -18,6 +19,7 @@ LLC_PPP = bytes.fromhex("fefe03cf")
 LCP, PAP, CHAP, IPCP, IP = 0xC021, 0xC023, 0xC223, 0x8021, 0x0021
 REQUEST, ACK, NAK, REJECT, TERMINATE, TERMINATED, _, PROTOCOL_REJECT, ECHO, REPLY = range(1, 11)
 WEB = "203.0.113.80"
+QUEUE = 1400                            # Cells that may wait for the line when more arrive from outside: 2 to 3 s.
 PAGE = b"<html><title>It works</title><h1>Hello from the far end of the line</h1></html>\n"
 PAGE = b"HTTP/1.0 200 OK\r\nContent-Type: text/html\r\nContent-Length: %d\r\n\r\n" % len(PAGE) + PAGE
 
@@ -38,14 +40,16 @@ class Exchange:
     """`down` is an iterator of cells for the line and `up` takes the cells that arrive."""
     MAC, SESSION = b"\x02\0\0\0\x01\0", 0x0102
 
-    def __init__(self, vpi=8, vci=35, address="203.0.113.10", gateway="203.0.113.1", on_event=print):
+    def __init__(self, vpi=8, vci=35, address="203.0.113.10", gateway="203.0.113.1", on_event=print, outside=None):
         self.vpi, self.vci, self.on_event = vpi, vci, on_event
         self.address, self.gateway = socket.inet_aton(address), socket.inet_aton(gateway)
         self.queue, self.reassembler = deque(), aal5.Reassembler(vci, vpi)
         self.encapsulation, self.router, self.magic = None, None, b"exch"
         self.identity, self.open, self.user = 0, set(), None
         self.packets = {"up": 0, "down": 0}
-        self.streams = {}
+        self.streams, self.outside = {}, outside
+        if outside:
+            outside.deliver = self.arrive
 
     def __iter__(self):
         return self
@@ -166,9 +170,13 @@ class Exchange:
             self.control(protocol, ACK, identity, packed(asked))
             self.opened(protocol, "theirs")
 
+    @property
+    def connected(self):
+        return {(IPCP, "ours"), (IPCP, "theirs")} <= self.open
+
     def opened(self, protocol, side):
         self.open.add((protocol, side))
-        if protocol == IPCP and {(IPCP, "ours"), (IPCP, "theirs")} <= self.open:
+        if protocol == IPCP and self.connected:
             self.on_event(f"PPP connected, router address {socket.inet_ntoa(self.address)}")
 
     # The test internet.
@@ -176,7 +184,15 @@ class Exchange:
         self.packets["down"] += 1
         self.frame(IP, ipv4(source, self.address, protocol, payload))
 
+    def arrive(self, packet):
+        """A packet from the real internet. The line is slow: drop what it cannot take soon, as a real one does."""
+        if self.connected and len(self.queue) < QUEUE:
+            self.packets["down"] += 1
+            self.frame(IP, packet)
+
     def internet(self, packet):
+        if self.outside and packet[16:19] != self.gateway[:3]:
+            return self.outside.send(packet)
         head, total = (packet[0] & 15) * 4, struct.unpack_from("!H", packet, 2)[0]
         protocol, target, body = packet[9], packet[16:20], packet[head:total]
         if protocol == 1 and body[0] == 8:
@@ -194,10 +210,20 @@ class Exchange:
         while end < len(query) and query[end]:
             end += query[end] + 1
         question = query[12:end + 5]
-        address = struct.unpack_from("!H", question, len(question) - 4)[0] == 1
-        answer = (query[:2] + struct.pack("!5H", 0x8180, 1, address, 0, 0) + question
-                  + (b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + socket.inet_aton(WEB) if address else b""))
-        self.reply(server, 17, struct.pack("!4H", 53, port, 8 + len(answer), 0) + answer)
+        wanted = struct.unpack_from("!H", question, len(question) - 4)[0] == 1
+
+        def answer(code, addresses):
+            data = (query[:2] + struct.pack("!5H", 0x8180 | code, 1, len(addresses), 0, 0) + question
+                    + b"".join(b"\xc0\x0c" + struct.pack("!2HIH", 1, 1, 60, 4) + a for a in addresses))
+            self.reply(server, 17, struct.pack("!4H", 53, port, 8 + len(data), 0) + data)
+        labels, at = [], 0
+        while at < len(question) - 5:
+            labels.append(question[at + 1:at + 1 + question[at]].decode("latin1"))
+            at += question[at] + 1
+        if self.outside and wanted and labels[-1:] != ["test"]:
+            self.outside.resolve(".".join(labels), answer)
+        else:
+            answer(0, [socket.inet_aton(WEB)] if wanted else [])
 
     def tcp(self, server, body):
         port, service, sequence, _, size, flags = struct.unpack_from("!HHIIBB", body)

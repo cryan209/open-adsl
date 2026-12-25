@@ -1561,6 +1561,7 @@ supplies the factory login. Nothing reaches a real network.
 | `usbport.py` | the USB port offered [to an emulated PC](#usb-to-an-emulated-pc) over a socket |
 | `dspport.py` | the router's window onto DSP memory, and the DSP's interrupt |
 | `exchange.py` | the far end: PPPoE or PPPoA login, then ping, DNS and one web page |
+| `internet.py` | an optional way from there [to the real internet](#the-real-internet) |
 
 The driver runs unmodified. It writes the DSP firmware through the window, sets
 two of its options (`0x80010328` = 2, `0x800107e8` = 1) and releases it with bit 23
@@ -1662,7 +1663,33 @@ type, an argument (one byte each), a 16-bit little-endian length, and that many 
 | `I` | endpoint | the PC took a packet |
 
 At most 64 packets wait on an endpoint each way. Suspend is not passed on, and `usbport.py` does
-not keep settings. The far end is the modelled exchange, not the Internet.
+not keep settings.
+
+### The real internet
+
+The far end is a model, and nothing leaves this computer unless `modem.py` is given `--internet`:
+
+```sh
+brew install libslirp
+python3 -m tools.ar7.modem $IMAGES/dlink-au-v1.img $IMAGES/ar0700xx.bin --usb-port --internet
+```
+
+libslirp then makes ordinary connections of this computer from the router's packets, so it needs no
+special rights. `example.test` and 203.0.113.x remain the model's.
+
+- **Blocked, both ways:** this computer, the networks its interfaces are on (looked up every two
+  seconds), and all private and reserved addresses. The router gets an "administratively
+  prohibited" answer. Nothing listens for connections from outside.
+- **Names:** this computer looks them up. Private addresses are left out of the answers, and names
+  such as `printer.local` are not looked up.
+- **Not blocked:** the public address of the home's own router. The model cannot know it, and some
+  routers answer on it from inside. Nor is anything on the internet: an old, unpatched PC is
+  behind two NATs, but can still open a bad page.
+- **Only IPv4**, and packets that would wait more than two or three seconds for the line are dropped.
+
+```sh
+python3 -m unittest test_ar7_internet
+```
 
 ### Web interface without the driver
 
