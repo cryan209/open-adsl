@@ -15,12 +15,12 @@ from tools.ar7.tidsl import parse
 @unittest.skipUnless(os.getenv("AR7_DLINK_DSP"), "original firmware not provided")
 @unittest.skipUnless(native.available(), "native kernels not built")
 class ColdStart(unittest.TestCase):
-    def cold(self, frame_cycles, noise=Noise(), network=None):
+    def cold(self, frame_cycles, noise=Noise(), network=None, ended=None):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
         result = replay(cpu, waveform("c-tones", 2208000, 12000), 45000, rate=2208000, handshake="duplex",
                         fft_input=True, flag_delay_blocks=8, respond_to_tx=True, negotiate=True,
                         showtime_superframes=3, frame_cycles=frame_cycles, noise=noise,
-                        network=network)
+                        network=network, ended=ended)
         self.assertEqual(result.reason, "sustained Showtime")
         self.assertTrue(result.connected)
         for key in ("hec_errors", "damaged_cells", "byte_errors"):
@@ -49,8 +49,16 @@ class ColdStart(unittest.TestCase):
         self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5184, 320))
 
     def test_four_kilometres_of_cable(self):
-        result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
+        chosen = []
+        result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"),
+                           lambda cpu, *_: chosen.extend(cpu.guest_byte(0x80011090 + n) for n in range(256)))
         self.assertEqual((result.downstream_kbps, result.upstream_kbps), (3104, 896))
+        # The firmware takes each tone from the better of its two receive paths. The
+        # second has the echo canceller, so it wins next to the upstream band.
+        self.assertEqual(set(chosen), {0, 1})
+        self.assertEqual(chosen[33:64], [1] * 31)
+        self.assertEqual(chosen[64], 0)     # The pilot.
+        self.assertGreater(sum(chosen), 100)
 
     def test_five_and_a_half_kilometres_of_cable(self):
         """With this noise it failed in training before the echo canceller was modelled."""

@@ -71,8 +71,8 @@ or each other. None is a physical-hardware test.
   and the web interface, with traffic over the line. Its analog
   equaliser, second receive path, second equaliser, echo, hybrid choice and echo canceller are modelled too. The
   bench's own central end trains its equaliser and cancels its echo, and
-  spreads Reed-Solomon codewords over up to eight symbols on slow lines. Next is
-  how the firmware combines its two receive paths. Beyond 5.5 km it gets no answer, which can wait.
+  spreads Reed-Solomon codewords over up to eight symbols on slow lines. The firmware
+  picks the better receive path for each tone. Beyond 5.5 km it gets no answer, which can wait.
 
 ### 3. Roadmap
 

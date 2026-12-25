@@ -1089,17 +1089,23 @@ interpolation. Left to itself, the firmware now chooses 1 at 300 m, 2 at 800 m, 
 ### The second equaliser
 
 In C-MEDLEY, from about frame 25030 to 28100, the firmware switches the second path's
-buffer to raw samples and trains its equaliser. The code at `0x8f00` reads each frame of 544
-samples in pairs 512 apart: the 32 of the cyclic prefix, and the end of the symbol
-that they copy. On a clean channel they are equal. What differs is noise and what the previous
-symbol left behind. It works that up into a 32 by 32 matrix at `0x80012400`,
-adding to it every third frame (`0x173e0`), 1024 times in all. Then it solves the
-equations by elimination, and loads the taps at frame 28272 or so.
+buffer to raw samples and trains its equaliser. Every third frame:
 
-The bench gave it only the last 512 samples of each frame, and filled the buffer up with
-the first 32 of those again. So every pair was equal. The matrix came out as a pure tone,
-tone 40, with nothing in it from the line, and the solution as numbers without a shape, up
-to 4000 either way and different with each noise seed. The path now keeps the whole frame:
+1. It transforms the last 512 of the frame's 544 samples.
+2. The code at `0x8f00` subtracts samples 512 apart: the 32 of the cyclic prefix, and the
+   end of the symbol that they copy. With those `0x19ce0` slides the window back a
+   sample at a time, without another transform. That gives one tone, number 40, at
+   32 window positions.
+3. `0x173e0` adds the products of the 32 values to a matrix at `0x80012400`, and `0x17554`
+   their products with the known MEDLEY data to a right-hand side at `0x80004de8`.
+
+After 1024 of those it solves the equations by elimination, and loads the taps at frame 28272
+or so. Solving the matrix exactly did not give the same taps, so a step is still missing here.
+
+The bench gave the path only the last 512 samples of each frame, and filled the buffer up with
+the first 32 of those again. So every difference was zero, and every window position said the
+same. The solution was numbers without a shape, up to 4000 either way and different with
+each noise seed. The path now keeps the whole frame:
 
 | Second equaliser | Before | Now |
 | --- | ---: | ---: |
@@ -1110,8 +1116,38 @@ to 4000 either way and different with each noise seed. The path now keeps the wh
 | T#13 | 2208/576 | 2784/576 |
 | 2000 m, 10 `t1` | 3616/1312 | 4032/1312 |
 
-None of 34 lines, with and without crosstalk, got slower. How the firmware gets from the
-32 differences to the matrix was not followed.
+None of 34 lines, with and without crosstalk, got slower.
+
+**Very quiet lines** can still train badly. At 980 and 1000 m, at -140 dBm/Hz, the second path
+ends up some 25 to 30 dB worse than the first, with each noise seed. At 950 and 1020 m it does
+not, nor at 1000 m with 10 dB more noise. The 32 window positions then differ by so little
+that the equations hardly have a solution. It costs nothing: the firmware uses the
+first path there, and 7616 kbit/s is the most it can do.
+
+### Combining the two paths
+
+The firmware does not add the two paths up. It picks one for each tone, once, at frames 36269
+and 36270, just after C-MEDLEY:
+
+* `0x18468` compares the SNR of each tone on the second path (`0x80010e90`) with the first
+  (`0x8000867c`). Where the second is higher it writes a 1 to a table of 256 bytes at
+  `0x80011090`, and copies that SNR and the tone's one-tap equaliser over the first path's.
+  The pilot, tone 64, always stays with the first.
+* From then on, with the flag at `0x80010e84` set, `0x18440` takes each tone from the path
+  in the table. The bits are loaded by the combined SNR.
+
+TI's header calls this `MATH_FUNC_combineArrays`. The bench has nothing to add, as it feeds
+both paths. What the second is worth, with noise put in its place from C-MEDLEY on:
+
+| Loop | Tones on the second path | Its gain there, tones 33 to 249 | Both paths, kbit/s | First only |
+| --- | ---: | ---: | ---: | ---: |
+| 1000 m | 4 | 2.6 dB | 7616/1312 | 7616/1312 |
+| 4000 m | 149 | 2.8 dB | 3104/896 | 2624/896 |
+| 5500 m | 157 | 4.0 dB | 352/512 | no link |
+| T#9 | 193 | 4.5 dB | 3104/352 | 2272/352 |
+
+It wins most clearly on tones 33 to 45, next to the upstream band. Only the second path has
+an [echo canceller](#the-502ts-echo-canceller): at 4000 m tone 34 has 36 dB there and 4 dB on the first.
 
 ### Echo and hybrid
 
@@ -1471,6 +1507,8 @@ supplies the factory login. Nothing reaches a real network.
 | `router.py` | flash, serial port, interrupt controller, clocks and restarts |
 | `ethernet.py` | the Ethernet port, and a computer at 10.1.1.2 that relays local connections |
 | `sar.py` | the ATM unit: AAL5 packets to cells and back |
+| `usb.py` | the [USB port](#usb-port), as the device side of a USB bus |
+| `usbhost.py` | a small USB host with an RNDIS network driver, for tests |
 | `dspport.py` | the router's window onto DSP memory, and the DSP's interrupt |
 | `exchange.py` | the far end: PPPoE or PPPoA login, then ping, DNS and one web page |
 
@@ -1491,11 +1529,44 @@ Its overlay pointers stay hidden from the DSP, since the bench has its own copy 
 - **Speed:** once connected, the bench is about thirty times slower than the real line.
   The router's clock therefore runs 4 times faster than the DSP's in training and
   40 times faster afterwards, close to real time.
-- **Not modelled:** USB, line rates in the ATM unit, and the boot loader. The
+- **Not modelled:** line rates in the ATM unit, and the boot loader. The
   reset button always reads as released.
 - **Firewall:** once connected, the router accepts one new connection a second
   after a burst of five. The script keeps images and scripts, so only the first
   visit to a page is slow.
+
+### USB port
+
+The modem is also a USB network adapter, "TI RNDIS Network Adapter" (`0451:6060`). The
+AU V1 image's `avalanche_usb` driver runs it and the router bridges it with Ethernet. With the
+test host attached, the router's DHCP server gives it an address and its pages open over USB.
+`modem.py` does not attach a host.
+
+```sh
+python3 -m unittest test_ar7_usb
+```
+
+Everything here comes from the driver's code; no data sheet was used. Registers are at
+`0x03401000`, one byte to a 32-bit word, and the interrupt is channel 24.
+
+| Endpoint | Carries | Through |
+|---|---|---|
+| 0 | control requests | 8-byte buffers on the chip |
+| 1, in and out | network packets | two rings of 256 packets of 64 bytes in RAM, placed by registers at `0x08611200` |
+| 2, in | "an answer is ready" | two 8-byte buffers on the chip, in turn |
+
+The driver polls the rings from a kernel timer. The other two endpoints interrupt, and
+the register at `0x03401e48` gives the cause.
+
+Two things the chip must do, since the driver does not:
+
+- **New address:** the driver writes it before the request that sets it has ended. The chip has to
+  answer to the old one until then.
+- **Data toggles:** a bus reset starts them again. Otherwise the modem fails when plugged in a second time.
+
+**Not known:** the order of simultaneous interrupt causes (the model gives the earliest first), what
+the DMA channel settings mean, and bus timing, which is not modelled. V3 images have
+a newer driver for the same registers, which has not been run.
 
 ### Web interface without the driver
 
