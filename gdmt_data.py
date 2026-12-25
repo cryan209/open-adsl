@@ -830,12 +830,39 @@ class _SuperframeCRC:
         return value
 
 
+@lru_cache(maxsize=None)
+def _spread(n, depth):
+    """(byte, codewords back) of each line byte of one `n`-byte codeword period."""
+    width, (pad,) = _interleave_geometry((n,), depth)
+    inverse = pow(depth, -1, width)
+    slots = ((i, (depth * i - t) // width) for t in range(width) for i in [t * inverse % width])
+    return tuple((i - pad, back) for i, back in slots if i >= pad)
+
+
+@lru_cache(maxsize=None)
+def start_fill(buffer):
+    """Line bytes that a transmitter sends before its first codeword.
+
+    None if each byte of an S-frame codeword exists by the time that the
+    interleaver sends it. Codewords then start with the superframe, S x D
+    symbols ahead of the receiver's output (7.4.1.2.2). At a small depth,
+    parity would be due before the last mux frame is in, and the codeword
+    stream starts S - 1 symbols late instead: a bench delay, which a
+    transmitter that reads its data ahead does not have.
+    """
+    if buffer.s < 2 or not buffer.k:
+        return 0
+    for at, (i, back) in enumerate(_spread(buffer.codeword, buffer.depth)):
+        if not back and at // buffer.n < min(i // buffer.k, buffer.s - 1):
+            return (buffer.s - 1) * buffer.n
+    return 0
+
+
 class _Transmit:
     """Mux frames to FEC output frames of one buffer.
 
-    With S > 1 an RS codeword closes only after S mux frames, so the FEC
-    output starts with (S - 1) x N fill bytes; each line frame then carries
-    N bytes of the codeword stream (7.4.1.2.2).
+    With S > 1 an RS codeword closes only after S mux frames, but its bytes
+    leave as the interleaver reaches them; see start_fill for when they cannot.
     """
 
     def __init__(self, buffer, interleave, crc=None):
@@ -846,7 +873,11 @@ class _Transmit:
         self.started = False
         self.last_crc = 0
         self.message = bytearray()
-        self.output = bytearray(max(0, buffer.s - 1) * buffer.n)
+        self.output = bytearray(start_fill(buffer))
+        self.spread = self.words = None
+        if buffer.s > 1 and buffer.k and not self.output:
+            self.spread = _spread(buffer.codeword, buffer.depth)
+            self.words = [bytes(buffer.codeword)] * buffer.depth    # Newest last.
 
     def push(self, position, sync, lex, payload, corrupt, aex=AEX_IDLE):
         b = self.buffer
@@ -861,6 +892,8 @@ class _Transmit:
         mux = head + bytes(payload) + tail
         self.crc.update(mux[len(head):] if position == 0 else mux)
         self.message += self.scrambler(mux)
+        if self.spread:
+            return self._spread_frame()
         if len(self.message) == max(1, b.s) * b.k:
             first = b.codewords[0] - b.parity
             parts = ([self.message[:first], self.message[first:]] if b.s == 0
@@ -872,6 +905,20 @@ class _Transmit:
             self.message = bytearray()
         out = bytes(self.output[:b.n])
         del self.output[:b.n]
+        return out
+
+    def _spread_frame(self):
+        """This frame's share of the interleaved line bytes, codeword still open or not."""
+        b = self.buffer
+        start = (len(self.message) // b.k - 1) * b.n
+        done = len(self.message) == b.s * b.k
+        if done:
+            self.message += rs.encode(self.message, b.parity)
+        words = self.words + [self.message]
+        out = bytes(words[-1 - back][i] for i, back in self.spread[start:start + b.n])
+        if done:
+            self.words = words[1:]
+            self.message = bytearray()
         return out
 
 
@@ -994,7 +1041,7 @@ class _Receive:
         self.crc_erased = False
         self.corrected = self.uncorrectable = 0
         self.crc_checked = self.crc_errors = 0
-        self.fill = max(0, buffer.s - 1) * buffer.n    # Transmitter's start-up fill.
+        self.fill = start_fill(buffer)
         self.stream = bytearray()
         self.stream_erasures = bytearray()
 

@@ -9,11 +9,12 @@ from unittest.mock import patch
 
 import dmt
 import g9961
+import gdmt_data
 import gdmt_training
 import psd
-from gdmt_init import AnnexA
+from gdmt_init import AnnexA, Central, Link, Profile
 from tools.ar7 import line, loop
-from tools.ar7.line import Noise, TrainingPeer, rebuild
+from tools.ar7.line import Noise, TrainingPeer, rebuild, spread_options
 
 
 class FirTests(unittest.TestCase):
@@ -363,6 +364,45 @@ class RedialTests(unittest.TestCase):
         self.assertEqual(len(self.dial(["502T dropped the link"] * 3, 1)[0]), 2)
         results, calls, _ = self.dial(["recovered"], 3, (loop.Fault(700, 10),))
         self.assertEqual((len(results), calls[0]["showtime_superframes"]), (1, 11))
+
+
+class SpreadOptionTests(unittest.TestCase):
+    """C-RATES-RA with Reed-Solomon codewords over several symbols."""
+
+    def options(self, bmax, snr_up, spread=True, **state):
+        central = Central(AnnexA.R_ACK1 | AnnexA.ATM, Profile(), Link(0, 1, 0, 1), Link(0, 1, 0, 2), [])
+        central.r_msg1 = dict(dual_down=True, dual_up=True, framing=3, trellis=True, max_bits=15, half_s=False)
+        central.r_ra, central.snr_up = dict(bmax=bmax, loaded=0), {k: snr_up for k in range(7, 32)}
+        for name, value in state.items():
+            setattr(central, name, value)
+        before = central.profile
+        out = spread_options(central) if spread else central.rate_adaptive_options()
+        self.assertIs(central.profile, before)
+        return out
+
+    def test_the_span_grows_as_the_rate_falls(self):
+        spans = []
+        for bmax in (2100, 700, 420, 200):
+            plain, spread = self.options(bmax, 40, False)[0], self.options(bmax, 40)[0]
+            down = spread.down
+            spans.append(down.s)
+            self.assertEqual((down.s * down.rsi, down.s * down.depth), (16, 32))
+            self.assertLessEqual(spread.framing("down").interleaved.codeword, 255)
+            self.assertLessEqual(spread.bits("down"), bmax)
+            self.assertGreaterEqual(spread.kbps("down"), plain.kbps("down"))
+            # Upstream is chosen by itself: four symbols, and two check bytes in each.
+            self.assertEqual((spread.up.s, spread.up.rsi, spread.up.depth), (4, 2, 2))
+            self.assertEqual(spread.kbps("up") - plain.kbps("up"), 32 * (plain.up.rsi - 2))
+        self.assertEqual(spans, [1, 2, 4, 8])
+
+    def test_every_offer_can_start_with_the_superframe(self):
+        for bmax in range(150, 2100, 90):
+            for option in self.options(bmax, 25):
+                for direction in ("down", "up"):
+                    self.assertEqual(gdmt_data.start_fill(option.framing(direction).interleaved), 0)
+
+    def test_fixed_rates_are_left_alone(self):
+        self.assertEqual(self.options(700, 40, stm=True), self.options(700, 40, False, stm=True))
 
 
 class RebuildTests(unittest.TestCase):

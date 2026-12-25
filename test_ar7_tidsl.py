@@ -19,8 +19,8 @@ def fixture(entries, contents=b"abcd"):
     return struct.pack("<6sHI", b"TIDSL\x01", len(entries), 12 + len(table) + len(contents) + 2) + table + contents + bytes(2)
 
 
-AGREED = dict(rates=dict(down_kbps=7616, up_kbps=1120, down_option=1),
-              c_rates_ra=(SimpleNamespace(down=SimpleNamespace(depth=32, s=1)),))
+AGREED = dict(rates=dict(down_kbps=7616, up_kbps=1120, down_option=1, up_option=1),
+              c_rates_ra=(SimpleNamespace(down=SimpleNamespace(depth=32, s=1), up=SimpleNamespace(rsi=8, s=1)),))
 
 
 class TidslTests(unittest.TestCase):
@@ -386,8 +386,9 @@ class ResetTests(unittest.TestCase):
         from gdmt_init import Latency, Profile
         from tools.ar7.line import Showtime
         central = SimpleNamespace(profile=Profile(), final="C-SHOWTIME", stm=False, mode=3,
-                                  rates=dict(down_kbps=1568, up_kbps=320, down_option=2),
-                                  c_rates_ra=(None, SimpleNamespace(down=Latency(rsi=4, s=2, depth=16))))
+                                  rates=dict(down_kbps=1568, up_kbps=320, down_option=2, up_option=2),
+                                  c_rates_ra=(None, SimpleNamespace(down=Latency(rsi=4, s=2, depth=16),
+                                                                    up=Latency(rsi=8, depth=8))))
         bench = Showtime(central, 4)
         bench.previous = (0,)
         cpu = SimpleNamespace(irq_status={}, sparse_ram={}, ram_bytes={}, guest_byte=lambda addr: 0, mmio=[])
@@ -592,7 +593,8 @@ class ResetTests(unittest.TestCase):
         from gdmt_init import Profile
         from tools.ar7.line import Showtime
         stats = dict(cells=80, cell_state="SYNC", hec_errors=0, damaged_cells=0,
-                     crc_errors=0, crc_checked=2, uncorrectable=0, sequence_gaps=0)
+                     crc_errors=0, crc_checked=2, uncorrectable=0, sequence_gaps=0,
+                     error_history=[0, 0, 0])
         central = SimpleNamespace(profile=Profile(), showtime_exit=None, data=stats,
                                   maintenance=SimpleNamespace(_sync_hits=3))
         bench = Showtime(central, 3)
@@ -604,6 +606,17 @@ class ResetTests(unittest.TestCase):
             stats[key] = 1
             self.assertIn("failed", bench.outcome())
             stats[key] = 0
+        # An upstream codeword of several symbols costs the first CRC, and no later one.
+        bench.up_span = 4
+        self.assertIn("failed", bench.outcome())
+        for bad, words, history, verdict in ((1, 0, [0, 1, 1], "sustained Showtime"),
+                                             (1, 1, [1, 2, 2], "sustained Showtime"),
+                                             (1, 0, [0, 0, 1], "Showtime verification failed"),
+                                             (2, 0, [0, 1, 2], "Showtime verification failed")):
+            stats.update(crc_errors=bad, uncorrectable=words, error_history=history)
+            self.assertEqual(bench.outcome(), verdict)
+        bench.up_span = 1
+        stats.update(crc_errors=0, uncorrectable=0, error_history=[0, 0, 0])
         central.maintenance._sync_hits = 2
         self.assertIn("failed", bench.outcome())
         central.showtime_exit = (1, "C-SILENT1", "loss")

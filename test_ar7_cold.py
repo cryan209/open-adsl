@@ -25,8 +25,10 @@ class ColdStart(unittest.TestCase):
         self.assertTrue(result.connected)
         for key in ("hec_errors", "damaged_cells", "byte_errors"):
             self.assertEqual(result.downstream_data[key], 0)
-        for key in ("crc_errors", "uncorrectable", "hec_errors", "damaged_cells", "sequence_gaps"):
+        for key in ("uncorrectable", "hec_errors", "damaged_cells", "sequence_gaps"):
             self.assertEqual(result.upstream_data[key], 0)
+        # An upstream codeword of several symbols costs the first superframe's CRC.
+        self.assertEqual(result.upstream_data["crc_errors"], int(network is not None))
         return result
 
     def silent(self, frame_cycles):
@@ -48,13 +50,13 @@ class ColdStart(unittest.TestCase):
 
     def test_four_kilometres_of_cable(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE), Noise(*noise_snr(-140)), parse_loop("4000"))
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (2368, 768))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (2624, 896))
 
     def test_crosstalk_from_other_adsl_pairs(self):
         result = self.cold(round(DSP_MHZ * 1e6 / FRAME_RATE),
                            Noise(*noise_snr(-140), crosstalk=(("adsl", 24),)), parse_loop("1000"))
         # 1376 down before the analog equaliser was modelled.
-        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5664, 800))
+        self.assertEqual((result.downstream_kbps, result.upstream_kbps), (5664, 992))
 
     def test_a_dropout_loses_and_regains_cell_sync(self):
         cpu = boot(parse(Path(os.environ["AR7_DLINK_DSP"]).read_bytes()))
@@ -67,7 +69,8 @@ class ColdStart(unittest.TestCase):
         self.assertIsNone(result.left_showtime)
         # The firmware repairs the single lost symbol, in superframe 3.
         self.assertEqual([n for n, bad in enumerate(result.superframe_errors, 1) if bad], [5, 6, 7])
-        self.assertGreater(result.downstream_data["corrected"], 20)
+        # Its bytes are spread over 16 codewords of two symbols each.
+        self.assertGreaterEqual(result.downstream_data["corrected"], 16)
         # Not yet synchronised, synchronised, lost in the dropout, regained.
         self.assertEqual([m[0] for _, m in result.host_messages if m[0] in (0x12, 0x13)],
                          [0x13, 0x12, 0x13, 0x12])
@@ -85,7 +88,7 @@ class ColdStart(unittest.TestCase):
         self.assertEqual(second.reason, "502T gave up in state 87 (C-REVERB-RA timed out before R-SEGUE-RA)")
         self.assertEqual(third.reason, "sustained Showtime")
         self.assertTrue(third.connected)
-        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (2304, 768))
+        self.assertEqual((third.downstream_kbps, third.upstream_kbps), (2560, 896))
 
 
 if __name__ == "__main__":

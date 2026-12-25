@@ -995,22 +995,22 @@ byte error, and with link-up reported by the firmware:
 
 | Loop | Downstream, kbit/s | Upstream, kbit/s | Attenuation, firmware | Attenuation, cable |
 | --- | ---: | ---: | ---: | ---: |
-| 300 m, 26 AWG | 7616 | 1120 | 6.0 dB | 5.7 dB |
-| 1000 m | 7616 | 1120 | 18.0 | 17.7 |
-| 2000 m | 7616 | 1120 | 33.0 | 32.5 |
-| 3000 m | 6944 | 1024 | 46.5 | 46.0 |
-| 3500 m | 4256 | 864 | 53.0 | 52.6 |
-| 4000 m | 2368 | 768 | 59.5 | 59.1 |
-| 4500 m | 1280 | 704 | 63.5 (field limit) | |
-| 5000 m | 544 | 544 | 63.5 | |
-| 5500 m, 3 of 4 tries | 192 | 448 | 63.5 | |
+| 300 m, 26 AWG | 7616 | 1312 | 6.0 dB | 5.7 dB |
+| 1000 m | 7616 | 1312 | 18.0 | 17.7 |
+| 2000 m | 7616 | 1312 | 33.0 | 32.5 |
+| 3000 m | 6944 | 1216 | 46.5 | 46.0 |
+| 3500 m | 4256 | 1056 | 53.0 | 52.6 |
+| 4000 m | 2624 | 896 | 59.5 | 59.1 |
+| 4500 m | 1536 | 832 | 63.5 (field limit) | |
+| 5000 m | 672 | 672 | 63.5 | |
+| 5500 m, 2 of 3 tries | 192 | 512 | 63.5 | |
 | 6000 m | no link: see [redialling](#redialling) | | | |
-| T#7 | 2048 | 736 | 61.0 | 60.5 |
-| T#9, three bridged taps | 2016 | 352 | 57.0 | 56.6 |
-| T#13, two bridged taps | 1824 | 512 | 57.5 | 57.1 |
-| C#4, two bridged taps | 7456 | 800 | 46.0 | 45.9 |
+| T#7 | 2304 | 864 | 61.0 | 60.5 |
+| T#9, three bridged taps | 2272 | 352 | 57.0 | 56.6 |
+| T#13, two bridged taps | 2080 | 576 | 57.5 | 57.1 |
+| C#4, two bridged taps | 7456 | 992 | 46.0 | 45.9 |
 
-At 5500 m one of four noise seeds failed in training: the 502T went silent after
+At 5500 m one of three noise seeds failed in training: the 502T went silent after
 C-RATES-RA, although another seed connected with the very same offer.
 
 The cable column is the mean power loss over tones 33 to 255. The one level
@@ -1043,7 +1043,9 @@ Assumptions and limits:
   training began. The weakest tone's SNR, over 2^bits - 1, rose from -5 to 29 dB.
 * The central end's gain is set from the cable. Its equaliser and echo canceller are
   [trained](#the-central-end).
-* Noise here is white. [Crosstalk](#crosstalk) lowers these rates. The transmit gain is not modelled.
+* Noise here is white. [Crosstalk](#crosstalk) lowers these rates.
+* The 502T has no transmit gain to model. The firmware sets its converter's transmit
+  registers once, at boot, and sends at the same level on every line from 300 to 4000 m.
 * On a long line a few strong low tones dominate, and now and then they line up
   beyond the converter's 16 bits. At 4 km 4 symbols in 13800 did in one run.
   The firmware repairs the damage. That was before the analog equaliser was modelled.
@@ -1114,7 +1116,8 @@ odd length to the transmit frame registers `0x0201041c` and `0x02030068`. So the
 upstream symbols fall inside downstream ones, and spill into the lowest downstream tones.
 An earlier note here of a transmit shift was wrong: that was the second receive path's.
 
-What echo costs, at -140 dBm/Hz, with the receive filter in both cases:
+What echo costs, at -140 dBm/Hz, with the receive filter in both cases (measured
+before [codewords were spread](#codewords-over-several-symbols)):
 
 | Loop | Without echo | With echo |
 | --- | ---: | ---: |
@@ -1144,7 +1147,8 @@ of the cable, and heard no echo.
 | Equaliser, 8 taps at 552 kS/s | first half of R-REVERB1 | Shortens the line's response to the length of the cyclic prefix, at the delay that promises most bits. The rest of R-REVERB1 measures the result. |
 | Echo canceller, 128 taps at 2.208 MS/s | C-REVERB2, while the 502T is silent | Least squares from what the central end sends to what it hears |
 
-What a trained receiver costs, in kbit/s upstream at -140 dBm/Hz:
+What a trained receiver costs, in kbit/s upstream at -140 dBm/Hz (measured before
+[codewords were spread](#codewords-over-several-symbols)):
 
 | Loop | Exact inverse, no echo | Trained, with echo |
 | --- | ---: | ---: |
@@ -1176,6 +1180,39 @@ Assumed for this end:
 * **Converter.** None. In the offline model 14 bits made no difference.
 * G.hs is not affected: this echo starts with training.
 
+### Codewords over several symbols
+
+Reed-Solomon check bytes take room whatever the line carries. With one codeword a
+symbol (S = 1) they are 16 bytes down and 8 up, or 512 and 256 kbit/s. G.992.1 lets a
+codeword span up to 16 symbols, which share the check bytes. With `--loop` the central
+end offers the span that carries most: 1, 2, 4 or 8 symbols down, 1, 2 or 4 up.
+The interleaver's depth falls as the span grows, so the delay stays the same.
+
+| Loop | S = 1, kbit/s | Best span, kbit/s | S down/up |
+| --- | ---: | ---: | --- |
+| 1000 m | 7616/1120 | 7616/1312 | 1/4 |
+| 3000 m | 6944/1024 | 6944/1216 | 1/4 |
+| 4000 m | 2368/768 | 2624/896 | 2/4 |
+| 4500 m | 1280/704 | 1536/832 | 4/4 |
+| 5000 m | 544/544 | 672/672 | 8/4 |
+| 3000 m, 10 `t1` | 1504/1024 | 1696/1216 | 2/4 |
+
+A codeword still has at most 255 bytes, so fast lines keep S = 1 downstream. A lost
+symbol is still repaired at 4000 m.
+
+This turned up an error in the bench. Its framer sent S - 1 symbols of fill before the
+first codeword. The firmware expects codewords to start with the superframe, as
+G.992.1 7.4.1.2.2 has it, so no codeword decoded. Its own upstream codewords start
+there too. The bench's two ends shared the error and never noticed. The interleaver
+delays later bytes for longer, so a frame's bytes are ready when they are due, except
+at very small depths.
+
+With S > 1 upstream the firmware's scrambler and CRC leave out its first frame, which is
+whatever its memory held. The first superframe therefore always costs one CRC error,
+and after a redial one codeword too, as the memory then holds the last connection's data.
+None follow. The router's
+status page shows it as one CRC and 68 HEC errors upstream, which then stay put.
+
 ### Crosstalk
 
 With `--loop`, `--crosstalk KIND:N` adds the noise that N other pairs in the
@@ -1195,17 +1232,19 @@ end, through the cable. White noise is filtered to the spectrum, and a test chec
 the result to within 1 dB at both ends. It is present from the first frame, G.hs included.
 
 Downstream/upstream in kbit/s, at -140 dBm/Hz. Every link held four superframes
-with no CRC or byte error:
+with no byte error, and no CRC error after the first superframe:
 
 | Loop | None | 24 `dsl` | 10 `hdsl` | 24 `adsl` | 10 `t1` |
 | --- | ---: | ---: | ---: | ---: | ---: |
-| 1000 m | 7616/1120 | 7616/1056 | 7616/832 | 5664/800 | 7072/1120 |
-| 2000 m | 7616/1120 | 7616/800 | 7616/608 | 5728/576 | 3648/1120 |
-| 3000 m | 6944/1024 | 6304/544 | 5472/384 | 5824/320 | 1504/1024 |
-| 4000 m | 2368/768 | 1856/320 | 1152/160 | 2304/96 | 384/736 |
+| 1000 m | 7616/1312 | 7616/1248 | 7616/1024 | 5664/992 | 7072/1312 |
+| 2000 m | 7616/1312 | 7616/992 | 7616/736 | 5728/640 | 3648/1312 |
+| 3000 m | 6944/1216 | 6304/672 | 5472/384 | 5824/320 | 1696/1216 |
+| 4000 m | 2624/896 | 2112/320 | 1344/160 | 2560/96 | 448/864 |
 
-With `t1` the rates stay below what the noise alone allows, as counted from the SNR
-on each tone, most of all at 3000 m. Why is not traced.
+With `t1` the rates looked lower than the SNR on each tone allows. The firmware does
+load the bits, more than a simple count predicts: 548 a symbol at 3000 m against 517, and 1143
+at 2000 m against 1049. The rest went on check bytes, 128 bits of each symbol, which weigh most
+where few bits are left. [Longer codewords](#codewords-over-several-symbols) win part of it back.
 
 The [analog equaliser](#analog-equaliser-and-second-receive-path) matters here.
 Without it the firmware trained on a signal it had not asked for, and noise that
@@ -1266,11 +1305,11 @@ these start at symbol 700, downstream:
 | Line | Fault | Bytes in error | What the firmware does |
 | --- | --- | ---: | --- |
 | 4000 m | 1 symbol lost | 0 | Repairs it: see [error correction](#error-correction) |
-| 4000 m | 10 lost | 821 | Nothing |
-| 4000 m | 10 at -110 dBm/Hz | 798 | Nothing |
-| 4000 m | 100 lost | 7397 | `0x13` 29 symbols in, `0x12` 32 symbols after the end |
-| 4000 m | 200 at -125 dBm/Hz | 12472 | `0x13`, then `0x12` 29 symbols after the end |
-| 4000 m | 1400 lost | 101831 | `0x13`, then `0x12` |
+| 4000 m | 10 lost | 865 | Nothing |
+| 4000 m | 10 at -110 dBm/Hz | 856 | Nothing |
+| 4000 m | 100 lost | 8155 | `0x13` 28 symbols in, `0x12` 37 symbols after the end |
+| 4000 m | 200 at -125 dBm/Hz | 13570 | `0x13`, then `0x12` 34 symbols after the end |
+| 4000 m | 1400 lost | 112791 | `0x13`, then `0x12` |
 | 4000 m | 1450 lost | | Leaves SHOWTIME at symbol 2140 |
 | 1000 m | 1 symbol lost | 0 | Repairs it |
 | 1000 m | 200 at -125 dBm/Hz | 0 | Nothing: the line has margin to spare |
@@ -1303,8 +1342,11 @@ enough, and faults keep counting from the first SHOWTIME:
     --loop 4000 --drop 700:20000 --redials 2 --showtime-superframes 11
 
 * **Recovery.** The firmware runs through states 0 to 116 again, fetching its
-  overlays again on the way. It returns to about the first connection's rates, 7616/1120
-  at 1000 m and 2304/768 (2368 at first) at 4000 m, without errors. Cells flow 40368 symbols
+  overlays again on the way. At 1000 m it returns to
+  7616/1312, as at first. At 4000 m, with 2624/896 at first, one redial gave 3104/896 and
+  one after a failed start 2560/896, as the firmware's equaliser trains differently each
+  time: it counted 798 bits a symbol on the first call and 920 on that redial. None had
+  errors. Cells flow 40368 symbols
   (9.9 s) after the request. Its cell counters start again from zero.
 * **Line still dead.** It repeats its opening tones (states 3, 4 and 13, every
   107 symbols) until it hears an answer, then connects as usual. The driver does

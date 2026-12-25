@@ -152,6 +152,47 @@ class MultiFrameCodewordTests(unittest.TestCase):
             self.assertGreater(deframer.count("corrected"), 0)
             self.assertEqual(deframer.count("crc_errors"), 0)
 
+    def test_codewords_start_with_the_superframe(self):
+        """7.4.1.2.2: S x D symbols after the first, the first codeword is whole.
+
+        The 502T's firmware expects this, and a codeword interleaved in one
+        go must give the same line bytes.
+        """
+        for s, rsi, depth, k in ((2, 8, 16, 83), (4, 4, 8, 40), (8, 2, 4, 20), (16, 1, 4, 6)):
+            with self.subTest(s=s):
+                b = gdmt_data.framing(3, [0] * 7, [k] + [0] * 6, 4, 0, rsi, depth, s).interleaved
+                self.assertEqual(gdmt_data.start_fill(b), 0)
+                transmit = gdmt_data._Transmit(b, True)
+                scrambler, whole = gdmt_data.Scrambler(), gdmt_data.Interleaver(b.codeword, depth)
+                deinterleaver = gdmt_data.Deinterleaver(b.codeword, depth)
+                message, line, expected, words = b"", b"", b"", []
+                rng = random.Random(s)
+                for frame in range(10 * s * depth):
+                    payload = bytes(rng.randrange(256) for _ in range(k))
+                    out = transmit.push(1, 0, None, payload, False)
+                    self.assertEqual(len(out), b.n)
+                    line += out
+                    message += scrambler(bytes([0]) + payload)
+                    if frame % s == s - 1:
+                        word = message + gdmt_data.rs.encode(message, b.parity)
+                        expected += whole.push(word)
+                        words.append(word)
+                        message = b""
+                    if not frame:
+                        first = None
+                    got = deinterleaver.push(out)
+                    if got and first is None:
+                        first = frame
+                        self.assertEqual(got[0], words[0])
+                self.assertEqual(line, expected)
+                self.assertLess(first, s * depth)
+                self.assertGreaterEqual(first, s * (depth - 1))
+
+    def test_a_shallow_interleaver_starts_late(self):
+        for s, rsi, depth, late in ((2, 8, 1, True), (2, 0, 1, False), (2, 8, 2, False)):
+            b = gdmt_data.framing(3, [0] * 7, [30] + [0] * 6, 4, 0, rsi, depth, s).interleaved
+            self.assertEqual(gdmt_data.start_fill(b), b.n * late)
+
 
 class HalfSTests(unittest.TestCase):
     """S = 1/2: two RS codewords per frame and Table 7-9 dummy bytes."""

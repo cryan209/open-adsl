@@ -302,6 +302,40 @@ def disturb(faults, symbol, values, way, scale=1.0):
     return values
 
 
+SPANS = dict(down=(2, 4, 8), up=(2, 4))   # Symbols per Reed-Solomon codeword, besides 1.
+
+
+def spread_options(central):
+    """C-RATES-RA options whose codewords span as many symbols as pays best.
+
+    With S = 1 the check bytes are sent anew in each symbol: 16 downstream and
+    8 upstream, 512 and 256 kbit/s whatever the pair carries. A longer codeword
+    shares them out. The interleaver's depth falls as S grows, so that the delay
+    stays the same; a burst that it can mend is then shorter.
+    """
+    from dataclasses import replace
+    from gdmt_init import Latency, option
+    plain = type(central).rate_adaptive_options
+    options, profile = plain(central), central.profile
+    if central.stm or profile.fixed_rates:
+        return options
+    try:
+        for direction, parity, delay in (("down", 16, 32), ("up", 8, 8)):
+            for s in SPANS[direction]:
+                latency = Latency(rsi=parity // s, s=s, depth=delay // s)
+                # One small option: it is scaled up, and must itself fit in a codeword.
+                central.profile = replace(profile, c_rates1=(option(1, 1, **{direction: latency}),))
+                # A codeword over 255 bytes comes back with a smaller S and too little parity.
+                options = tuple(
+                    replace(old, bi=new.bi[:7] + old.bi[7:] if direction == "down" else old.bi[:7] + new.bi[7:],
+                            **{direction: latency})
+                    if getattr(new, direction) == latency and new.kbps(direction) > old.kbps(direction) else old
+                    for old, new in zip(options, plain(central)))
+    finally:
+        central.profile = profile
+    return options
+
+
 class TrainingPeer:
     """Clock the G.dmt central endpoint from native 502T symbols."""
 
@@ -328,6 +362,7 @@ class TrainingPeer:
         if network:
             self.up.agc = 1 / up_gain(network)
             self.central.reverb_mean = self.reverb_mean
+            self.central.rate_adaptive_options = lambda: spread_options(self.central)
         starts = {name: at for at, name, _ in C_SCHEDULE}
         self.reverb2 = starts["C-REVERB2"], starts["C-PILOT3"]
         self.stream, self.pulled = [], 0    # What the pair delivers, not yet clocked in.
@@ -584,6 +619,7 @@ class Showtime:
         self.left = None        # The symbol in which the firmware left SHOWTIME.
         self.history = [0]      # Byte errors at the end of each superframe.
         self.down_bytes = self.up_bytes = self.depth = None  # From the agreed rates.
+        self.up_span = 1        # Upstream symbols per codeword.
 
     def check_cell(self, cell):
         import atm
@@ -613,6 +649,9 @@ class Showtime:
             rates = self.central.rates
             self.down_bytes, self.up_bytes = rates["down_kbps"] // 32, rates["up_kbps"] // 32
             latency = self.central.c_rates_ra[rates["down_option"] - 1].down
+            up = self.central.c_rates_ra[rates["up_option"] - 1].up
+            self.up_span = up.s
+            block = 0xeba8 + up.s * (self.up_bytes + 1)
             self.depth = latency.depth * latency.s  # Symbols the interleaver spans.
             # A status input and uninitialized scratch observed on this image.
             cpu.irq_status.setdefault(0x02000308, 0)
@@ -622,7 +661,10 @@ class Showtime:
                                (0x4704, 0x4714), (0xe018, 0xe024), (0xe458, 0xe45c),
                                (0xe468, 0xe470), (0xe8fe, 0xe900),
                                # One byte past the upstream block, whatever its size.
-                               (0xeba9 + self.up_bytes, 0xebaa + self.up_bytes),
+                               (block, block + 1),
+                               # A codeword of several blocks is interleaved from the first
+                               # symbol on, and its first block is filled from the second.
+                               *(((0xeba8, block + up.s * up.rsi + 1),) if up.s > 1 else ()),
                                (0xf0e8, 0xf0ea), (0xf584, 0xf58c),
                                # Past the block in the two receive buffers: at
                                # 352 kbit/s it is read, and 0 or 255 changes nothing.
@@ -711,9 +753,14 @@ class Showtime:
             if (not stats["cells"] or stats["cell_state"] != "SYNC" or
                     stats["hec_errors"] or stats["damaged_cells"]):
                 return "ATM verification failed"
-        if (self.errors or up["sequence_gaps"] or up["uncorrectable"] or
+        # With S > 1 the 502T's scrambler and CRC leave out its first frame, which is stale
+        # memory. The first superframe never checks, and after a redial, when the memory
+        # holds the last connection's data, neither does the first codeword.
+        stale = self.up_span > 1
+        if (self.errors or up["sequence_gaps"] or up["uncorrectable"] > stale or
                 up["crc_checked"] != self.count - 1 or
-                up["crc_errors"] or
+                up["crc_errors"] != stale or
+                up["error_history"][1] != up["crc_errors"] + up["uncorrectable"] or
                 self.central.maintenance._sync_hits < self.count):
             return "Showtime verification failed"
         return "sustained Showtime"
@@ -812,7 +859,7 @@ def replay(initial_cpu, wave, frames, *, onset=0, samples=BANK_SAMPLES, budget=4
         key = sha256(initial_cpu.image.data + repr((
             wave, onset, samples, phase_case, phase_after, rate, respond_to_tx,
             flag_delay_blocks) + ((frame_cycles,) if frame_cycles else ()) +
-            ((noise,) if noise != Noise() else ()) + ((network, "both echoes") if network else ())).encode()).hexdigest()
+            ((noise,) if noise != Noise() else ()) + ((network, "spread codewords") if network else ())).encode()).hexdigest()
         if checkpoint.exists():
             start, state, held = load_checkpoint(checkpoint, key)
             (cpu, peer, upstream, transitions, replies, last_state, last_replies,

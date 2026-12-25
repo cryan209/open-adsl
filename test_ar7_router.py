@@ -326,7 +326,7 @@ class FirmwareTests(unittest.TestCase):
         self.assertTrue(driver.connected)
         self.assertEqual(events, ["PPPoE discovery", "PPPoE session opened", "PPP login as 'username'",
                                   "PPP connected, router address 203.0.113.10"])
-        self.assertIn(b"US Connection Rate:\t1120\tDS Connection Rate:\t7616", board.sent)
+        self.assertIn(b"US Connection Rate:\t1312\tDS Connection Rate:\t7616", board.sent)
         self.assertIn(b"DSL in Sync", board.sent)
 
     def run_until(self, board, ready, seconds=60):

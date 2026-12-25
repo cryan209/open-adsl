@@ -70,8 +70,9 @@ or each other. None is a physical-hardware test.
   runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
   and the web interface, with traffic over the line. Its analog
   equaliser, second receive path, echo and hybrid choice are modelled too. The
-  bench's own central end trains its equaliser and cancels its echo. Next is
-  the transmit gain, and why T1 crosstalk costs more than its noise explains.
+  bench's own central end trains its equaliser and cancels its echo, and
+  spreads Reed-Solomon codewords over up to eight symbols on slow lines. Next is
+  why training at 5.5 km sometimes fails.
 
 ### 3. Roadmap
 
