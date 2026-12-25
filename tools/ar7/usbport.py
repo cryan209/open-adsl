@@ -4,7 +4,8 @@
 
 The PC's own USB controller polls far too often to pass every transaction on.
 So `Port` is the USB host of the modem, the program in the PC answers the PC's
-host from queues, and only whole packets and requests cross the socket. See
+host from queues, and only whole packets and requests cross the socket. This runs
+the router alone; `modem.py --usb-port` offers the port with the line. See
 "USB to an emulated PC" in README.md.
 """
 import argparse
@@ -16,7 +17,7 @@ import time
 from .router import Router
 from .usbhost import Stall, UsbError, UsbHost
 
-VERSION, WINDOW = 1, 64                 # WINDOW: packets each way that wait on an endpoint.
+PORT, VERSION, WINDOW = 15502, 1, 64    # WINDOW: packets each way that wait on an endpoint.
 HEAD = struct.Struct("<BBH")            # Type, argument, and length of what follows.
 
 
@@ -140,34 +141,50 @@ class Port(UsbHost):
         return self.exchange()
 
 
+class Socket:
+    """Offers `board`'s USB port on the listening socket `server`, to one PC at a time.
+
+    Call it often between runs of the board. It runs the board itself while the
+    modem answers a control request."""
+
+    def __init__(self, board, server, say=print):
+        server.setblocking(False)
+        self.board, self.server, self.say, self.port = board, server, say, None
+
+    def __call__(self):
+        if self.port is None:
+            try:
+                self.port = Port(self.board, self.server.accept()[0])
+            except BlockingIOError:
+                return
+            self.say("The PC has connected.")
+        elif not self.port.poll():
+            self.close()
+            self.say("The PC has gone.")
+
+    def close(self):
+        if self.port:
+            self.port.link.close()
+            self.port = None
+
+
 def serve(board, server, stop=lambda: False, say=print):
-    """Run `board` at its real speed, for one PC at a time."""
-    server.setblocking(False)
-    port, step = None, board.HZ // 1000
+    """Run `board` at its real speed, without a line, for one PC at a time."""
+    usb, step = Socket(board, server, say), board.HZ // 1000
     due = time.monotonic()
     while not stop():
-        if port is None:
-            try:
-                port = Port(board, server.accept()[0])
-                say("The PC has connected.")
-            except BlockingIOError:
-                pass
-        elif not port.poll():
-            port.link.close()
-            port = None
-            say("The PC has gone.")
+        usb()
         before = board.cycles
         board.run(step)
         due = max(due + (board.cycles - before) / board.HZ, time.monotonic() - 0.1)
         time.sleep(max(0, due - time.monotonic()))
-    if port:
-        port.link.close()
+    usb.close()
 
 
 def main():
     p = argparse.ArgumentParser(description="Offer the DSL-502T's USB port to an emulated PC.")
     p.add_argument("image", type=Path, help="the router's flash image")
-    p.add_argument("--port", type=int, default=15502, help="TCP port, on this computer only")
+    p.add_argument("--port", type=int, default=PORT, help="TCP port, on this computer only")
     args = p.parse_args()
     with socket.create_server(("127.0.0.1", args.port)) as server:
         board = Router(args.image.read_bytes())

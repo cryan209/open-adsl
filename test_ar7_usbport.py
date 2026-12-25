@@ -1,14 +1,17 @@
 """The DSL-502T's USB port over a socket, with a PC that follows 86Box's side of the protocol."""
+import os
 from pathlib import Path
 import socket
 import struct
 import threading
+import time
 import unittest
 
 import dmt
-from tools.ar7 import router, usbhost, usbport
+from tools.ar7 import ethernet, exchange, router, usbhost, usbport
 
 IMAGE = Path("specs/pdfs/dsl-cpe/local/ar7/dlink-au-v1.img")
+FIRMWARE = os.environ.get("AR7_DLINK_DSP")
 NATIVE = bool(dmt.native()) and hasattr(dmt.native(), "oa_mips_run")
 
 
@@ -92,6 +95,25 @@ class Adapter(usbhost.Rndis):
             self.unpack(transfer)
 
 
+def lease(pc):
+    """An adapter on `pc`, opened, and what the router's DHCP server gives it."""
+    adapter = Adapter(pc)
+    adapter.open()
+    client = usbhost.Dhcp(adapter)
+    adapter.on_frame = client.frame
+    pc.link.settimeout(2)
+    for _ in range(60):                 # The router's bridge takes a while to open the port.
+        client.send(1)
+        try:
+            while not client.lease:
+                adapter.poll()
+        except TimeoutError:
+            continue
+        pc.link.settimeout(60)
+        return adapter, client.lease
+    raise AssertionError("no address")
+
+
 @unittest.skipUnless(NATIVE and IMAGE.exists(), "needs the native library and the AU V1 firmware image")
 class SocketTests(unittest.TestCase):
     @classmethod
@@ -117,23 +139,6 @@ class SocketTests(unittest.TestCase):
         self.pc.until(b"P")
         self.first = {(kind, argument): data for kind, argument, data in self.pc.seen}
 
-    def lease(self):
-        adapter = Adapter(self.pc)
-        adapter.open()
-        client = usbhost.Dhcp(adapter)
-        adapter.on_frame = client.frame
-        self.pc.link.settimeout(2)
-        for _ in range(30):                 # The router's bridge takes a while to open the port.
-            client.send(1)
-            try:
-                while not client.lease:
-                    adapter.poll()
-            except TimeoutError:
-                continue
-            self.pc.link.settimeout(60)
-            return client.lease
-        self.fail("no address")
-
     def test_describes_the_modem(self):
         self.assertIn((b"V", usbport.VERSION), self.first)
         self.assertEqual(struct.unpack_from("<2H", self.first[b"D", 0], 8), (0x0451, 0x6060))
@@ -143,7 +148,7 @@ class SocketTests(unittest.TestCase):
 
     def test_leases_an_address_and_again_after_a_reset(self):
         for _ in range(2):
-            address, gateway = self.lease()
+            address, gateway = lease(self.pc)[1]
             self.assertEqual((address[0], gateway), (10, bytes((10, 1, 1, 1))))
 
     def test_passes_a_stall_on(self):
@@ -154,12 +159,74 @@ class SocketTests(unittest.TestCase):
         self.assertEqual(len(self.pc.control(0x80, 6, 0x0100, 0, length=18)), 18)
 
     def test_unplugs_while_the_modem_restarts(self):
-        self.lease()
+        lease(self.pc)
         self.board.uart.feed(b"\n")
         self.board.uart.feed(b"reboot\n")
         self.pc.until(b"U")
         self.pc.until(b"P")
-        self.lease()
+        lease(self.pc)
+
+
+@unittest.skipUnless(NATIVE and IMAGE.exists() and FIRMWARE, "needs AR7_DLINK_DSP too")
+class LineTests(unittest.TestCase):
+    def test_a_pc_reaches_the_far_end_of_the_line(self):
+        """Plugged in before the line trains, and unplugged and plugged in again while it is up."""
+        from tools.ar7 import modem
+        from tools.ar7.tidsl import parse
+
+        class Done(Exception):
+            pass
+        board, online, answers, failed = router.Router(IMAGE.read_bytes()), threading.Event(), [], []
+
+        def ping(adapter, address, target):
+            lan = ethernet.Lan(address=socket.inet_ntoa(address))
+            lan.mac, lan.MAC, adapter.on_frame = adapter, adapter.MAC, lan.frame
+            lan.ping(target=target)
+            while not lan.pings:
+                adapter.poll()
+            answers.append(target)
+
+        def computer():
+            try:
+                for target in ("10.1.1.1", exchange.WEB):
+                    pc = Pc(port)
+                    pc.until(b"P")
+                    adapter, (address, _) = lease(pc)
+                    self.assertNotEqual(address, board.lan.address)
+                    ping(adapter, address, target)
+                    if target != exchange.WEB:          # Hold on to the port until the line is up.
+                        pc.link.settimeout(1)
+                        while not online.is_set():
+                            try:
+                                adapter.poll()
+                            except TimeoutError:
+                                pass
+                        pc.link.settimeout(60)
+                        ping(adapter, address, exchange.WEB)
+                    pc.link.close()
+            except Exception as error:
+                failed.append(error)
+
+        def event(text):
+            if text.startswith("PPP connected"):
+                online.set()
+        worker, end = threading.Thread(target=computer, daemon=True), time.monotonic() + 900
+
+        def idle():
+            usb()
+            if not worker.is_alive() or time.monotonic() > end:
+                raise Done
+        with socket.create_server(("127.0.0.1", 0)) as server:
+            port, usb = server.getsockname()[1], usbport.Socket(board, server, lambda text: None)
+            driver = modem.LiveDriver(board, parse(Path(FIRMWARE).read_bytes()), exchange.Exchange(on_event=event),
+                                      idle=idle)
+            worker.start()
+            with self.assertRaises(Done):
+                modem.connect(driver)
+            usb.close()
+        self.assertFalse(failed)
+        self.assertEqual(answers, ["10.1.1.1", exchange.WEB, exchange.WEB])
+        self.assertTrue(driver.connected)
 
 
 if __name__ == "__main__":

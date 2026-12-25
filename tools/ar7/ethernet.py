@@ -223,10 +223,13 @@ class Lan:
 
     `listen(port)` opens a local port whose connections reach the router's web
     server, or the one at another address through the router. `poll()` moves what
-    has arrived; call it between CPU runs."""
+    has arrived; call it between CPU runs.
+
+    `address` is on the router's network, 10.0.0.0/8, but outside the
+    10.1.1.2 to 10.1.1.254 that its DHCP server gives to others."""
     MAC = b"\x02\0\0\0\0\x10"
 
-    def __init__(self, router="10.1.1.1", address="10.1.1.2"):
+    def __init__(self, router="10.1.1.1", address="10.1.2.1"):
         self.router, self.address = socket.inet_aton(router), socket.inet_aton(address)
         self.router_mac, self.mac, self.connections = None, None, {}
         self.events, self.port, self.held = deque(), 20000, []

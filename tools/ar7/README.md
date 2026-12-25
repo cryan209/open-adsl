@@ -1554,7 +1554,7 @@ supplies the factory login. Nothing reaches a real network.
 |---|---|
 | `mips.py`, `native/src/mips.rs` | MIPS32 processor with TLB, exceptions and timer; native only |
 | `router.py` | flash, serial port, interrupt controller, clocks and restarts |
-| `ethernet.py` | the Ethernet port, and a computer at 10.1.1.2 that relays local connections |
+| `ethernet.py` | the Ethernet port, and a computer at 10.1.2.1, outside the router's DHCP range, that relays local connections |
 | `sar.py` | the ATM unit: AAL5 packets to cells and back |
 | `usb.py` | the [USB port](#usb-port), as the device side of a USB bus |
 | `usbhost.py` | a small USB host with an RNDIS network driver, for tests |
@@ -1590,7 +1590,7 @@ Its overlay pointers stay hidden from the DSP, since the bench has its own copy 
 The modem is also a USB network adapter, "TI RNDIS Network Adapter" (`0451:6060`). The
 AU V1 image's `avalanche_usb` driver runs it and the router bridges it with Ethernet. With the
 test host attached, the router's DHCP server gives it an address and its pages open over USB.
-`modem.py` does not attach a host.
+`modem.py --usb-port` offers it [to an emulated PC](#usb-to-an-emulated-pc).
 
 ```sh
 python3 -m unittest test_ar7_usb test_ar7_usbport
@@ -1620,18 +1620,26 @@ a newer driver for the same registers, which has not been run.
 
 ### USB to an emulated PC
 
-`usbport.py` runs the router at its real speed and offers its USB port to another program on
-the same computer, such as 86Box with its "D-Link DSL-502T ADSL Modem (USB)" network card.
+The USB port can be offered to another program on the same computer, such as 86Box with its
+"D-Link DSL-502T ADSL Modem (USB)" network card. The first command runs the
+[whole modem](#whole-modem), and the PC reaches the far end of the line. The second runs only
+the router, at its real speed:
 
 ```sh
-python3 -m tools.ar7.usbport specs/pdfs/dsl-cpe/local/ar7/dlink-au-v1.img
+IMAGES=specs/pdfs/dsl-cpe/local/ar7
+python3 -m tools.ar7.modem $IMAGES/dlink-au-v1.img $IMAGES/ar0700xx.bin --usb-port
+python3 -m tools.ar7.usbport $IMAGES/dlink-au-v1.img
 ```
+
+With Tiny Core Linux 16.2 in 86Box, pings to the far end take about 0.65 s and its page loads in
+1.4 s. The PC can be restarted without losing the line. While the line trains, the router runs at
+about a third of its real speed, so the PC can wait a minute or two for its address.
 
 A PC polls a USB device thousands of times a second, too often to pass each transaction on.
 So there are two USB hosts. This program is the modem's: it handles bus resets, addresses, toggles
 and repeats. The device in the PC answers the PC's host from queues.
 
-The program listens on TCP port 15502, on `127.0.0.1` only, for one PC at a time. Each message is a
+Either listens on TCP port 15502, on `127.0.0.1` only, for one PC at a time. Each message is a
 type, an argument (one byte each), a 16-bit little-endian length, and that many bytes:
 
 | From the modem | Argument | Content |
@@ -1653,8 +1661,8 @@ type, an argument (one byte each), a 16-bit little-endian length, and that many 
 | `O` | endpoint | a packet from the PC |
 | `I` | endpoint | the PC took a packet |
 
-At most 64 packets wait on an endpoint each way. The modem's DSL side is not connected here, so a
-PC reaches the router but not the Internet. Suspend is not passed on, and settings are not kept.
+At most 64 packets wait on an endpoint each way. Suspend is not passed on, and `usbport.py` does
+not keep settings. The far end is the modelled exchange, not the Internet.
 
 ### Web interface without the driver
 

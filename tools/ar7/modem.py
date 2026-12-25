@@ -14,9 +14,10 @@ import http.server
 import os
 from pathlib import Path
 import signal
+import socket
 import threading
 
-from . import exchange, line
+from . import exchange, line, usbport
 from .dspport import SELECT, WINDOW, DspPort, Select
 from .loop import CLOCK_RANGE, noise_snr, parse_crosstalk, parse_loop
 from .mailbox import HOST_ACTREQ, inspect
@@ -239,6 +240,8 @@ def main():
                         help="how much faster the DSP's crystal is than the far end's")
     parser.add_argument("--port", type=int, default=8502, help="of the router's web interface")
     parser.add_argument("--far-port", type=int, help="also open the web page at the far end, through the router")
+    parser.add_argument("--usb-port", type=int, nargs="?", const=usbport.PORT, metavar="PORT",
+                        help=f"offer the USB port to an emulated PC on this TCP port ({usbport.PORT})")
     parser.add_argument("--flash", type=Path, metavar="FILE", help="keep the router's settings in FILE")
     parser.add_argument("--quiet", action="store_true", help="do not print the router's console")
     options = parser.parse_args()
@@ -271,12 +274,20 @@ def main():
             say("ADSL connected")
         elif kind == "stop":
             say(f"ADSL: {details[-1]}")
-    driver = LiveDriver(router, parse(options.dsp.read_bytes()), exchange.Exchange(on_event=say),
-                        idle=(lambda: None) if options.quiet else Console(router))
+    tasks = [] if options.quiet else [Console(router)]
+    if options.usb_port is not None:
+        tasks.append(usbport.Socket(router, socket.create_server(("127.0.0.1", options.usb_port)), say))
+
+    def idle():
+        for task in tasks:
+            task()
+    driver = LiveDriver(router, parse(options.dsp.read_bytes()), exchange.Exchange(on_event=say), idle=idle)
     Handler.port = router.lan.listen(0)
     server = http.server.ThreadingHTTPServer(("127.0.0.1", options.port), Handler)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     say(f"http://127.0.0.1:{options.port}/ (Ctrl-C stops the router; the line takes about two minutes)")
+    if options.usb_port is not None:
+        say(f"the USB port is at 127.0.0.1:{options.usb_port}, for an emulated PC")
     if options.far_port:
         router.lan.listen(options.far_port, exchange.WEB)
         say(f"http://127.0.0.1:{options.far_port}/ is the page at the far end of the line")
