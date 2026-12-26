@@ -12,6 +12,7 @@ from collections import deque
 
 import aal5
 
+from . import atm_oam
 from .ethernet import checksum, ipv4, segment
 
 LLC_ETHERNET, VC_ETHERNET = bytes.fromhex("aaaa030080c200070000"), bytes(2)
@@ -39,6 +40,7 @@ def packed(items):
 class Exchange:
     """`down` is an iterator of cells for the line and `up` takes the cells that arrive."""
     MAC, SESSION = b"\x02\0\0\0\x01\0", 0x0102
+    STATION = b"\x01far end of line"          # Its ID in loopback cells.
 
     def __init__(self, vpi=8, vci=35, address="203.0.113.10", gateway="203.0.113.1", on_event=print, outside=None):
         self.vpi, self.vci, self.on_event = vpi, vci, on_event
@@ -48,6 +50,8 @@ class Exchange:
         self.identity, self.open, self.user = 0, set(), None
         self.packets = {"up": 0, "down": 0}
         self.streams, self.outside = {}, outside
+        self.circuits = {(vpi, vci)}    # Those that exist here. Only the first carries packets.
+        self.answers, self.defects = [], 0      # Tags of our loopbacks that the modem answered; its RDI cells.
         if outside:
             outside.deliver = self.arrive
 
@@ -60,6 +64,10 @@ class Exchange:
         return self.queue.popleft()
 
     def up(self, cell):
+        word = int.from_bytes(cell[:4], "big")
+        flow = atm_oam.flow(word)
+        if flow:
+            return self.maintain(word >> 20 & 0xFF, word >> 4 & 0xFFFF, flow, cell[5:])
         packet = self.reassembler.push(cell)
         if packet is None:
             return
@@ -74,6 +82,32 @@ class Exchange:
             self.ethernet(packet)
         else:
             self.ppp(packet[2:] if packet.startswith(b"\xff\x03") else packet)
+
+    # Maintenance cells: answer the modem's line test, and test the modem.
+    def maintain(self, vpi, vci, flow, data):
+        known = {circuit[0] for circuit in self.circuits} if flow[0] else self.circuits
+        if (vpi if flow[0] else (vpi, vci)) not in known or not atm_oam.valid(data):
+            return
+        if data[0] == atm_oam.RDI:
+            self.defects += 1
+        elif data[0] == atm_oam.LOOPBACK:
+            asking, tag, location, source = atm_oam.parts(data)
+            if not asking and source == self.STATION:
+                self.answers.append(tag)
+            elif asking and location in (self.STATION, atm_oam.EVERYONE, bytes(16)):
+                self.maintenance(flow, atm_oam.loopback(False, tag, self.STATION, source), vpi, vci)
+
+    def maintenance(self, flow, data, vpi=None, vci=None):
+        vpi, vci = (self.vpi if vpi is None else vpi), (self.vci if vci is None else vci)
+        self.queue.appendleft((atm_oam.header(vpi, vci, *flow), data))
+
+    def test(self, tag, flow=(False, True)):
+        """Send the modem a loopback. Its answer adds `tag` to `answers`."""
+        self.maintenance(flow, atm_oam.loopback(True, tag, atm_oam.EVERYONE, self.STATION))
+
+    def alarm(self, flow=(False, True)):
+        """Report a fault further up the network (AIS), as a switch does every second while it lasts."""
+        self.maintenance(flow, atm_oam.payload(atm_oam.AIS))
 
     def send(self, packet):
         self.queue.extend(aal5.segment(self.encapsulation + packet, self.vci, self.vpi))

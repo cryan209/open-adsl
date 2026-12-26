@@ -213,7 +213,8 @@ class Router:
         self.registers = {0x1A00: 0x00454000, 0xA30: 0x47FE, 0x900: 0xFFFFFFFF, RESET: 0}
         self.lan.reset()
         self.mac = self.lan.mac = Mac(self.ram, lambda on: self.interrupts.set(IRQ_ETHERNET, on), self.lan.frame)
-        self.sar = Sar(self.ram, lambda on: self.interrupts.set(IRQ_ATM, on))
+        self.sar = Sar(self.ram, lambda on: self.interrupts.set(IRQ_ATM, on),
+                       lambda: self.cycles / self.HZ)
         self.usb = Usb(self.ram, lambda on: self.interrupts.set(IRQ_USB, on))
         self.devices = [(REGISTERS, REGISTERS + 0x800, self.mac), (REGISTERS + 0x1E00, REGISTERS + 0x1F00, Mdio()),
                         (Sar.BASE, Sar.BASE + Sar.SIZE, self.sar),
@@ -243,6 +244,7 @@ class Router:
     def run(self, cycles):
         """Run for `cycles`, and on through a restart that the firmware asks for."""
         self.lan.poll(self.cycles / self.HZ)
+        self.sar.poll()
         self.cpu.run(cycles)
         if self.restarting:
             self.elapsed, self.restarting, self.restarts = self.cycles, False, self.restarts + 1

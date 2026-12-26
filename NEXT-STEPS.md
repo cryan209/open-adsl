@@ -68,7 +68,7 @@ or each other. None is a physical-hardware test.
   lost symbol, rides out dropouts of up to 0.35 s, drops the link after that, and connects again when the
   driver asks, also after a failed start. The whole modem
   runs from its own image (`tools/ar7/modem.py`): Linux, the ADSL driver, PPPoE
-  and the web interface, with traffic over the line. Its analog
+  and the web interface, with traffic over the line and working line tests. Its analog
   equaliser, second receive path, second equaliser, echo, hybrid choice and echo canceller are modelled too. The
   bench's own central end trains its equaliser and cancels its echo, and
   spreads Reed-Solomon codewords over up to eight symbols on slow lines. The firmware

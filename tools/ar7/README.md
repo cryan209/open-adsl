@@ -1555,7 +1555,8 @@ supplies the factory login. Nothing reaches a real network.
 | `mips.py`, `native/src/mips.rs` | MIPS32 processor with TLB, exceptions and timer; native only |
 | `router.py` | flash, serial port, interrupt controller, clocks and restarts |
 | `ethernet.py` | the Ethernet port, and a computer at 10.1.2.1, outside the router's DHCP range, that relays local connections |
-| `sar.py` | the ATM unit: AAL5 packets to cells and back |
+| `sar.py` | the ATM unit: AAL5 packets to cells and back, and [line tests](#line-tests) |
+| `atm_oam.py` | the maintenance cells of ITU-T I.610 |
 | `usb.py` | the [USB port](#usb-port), as the device side of a USB bus |
 | `usbhost.py` | a small USB host with an RNDIS network driver, for tests |
 | `usbport.py` | the USB port offered [to an emulated PC](#usb-to-an-emulated-pc) over a socket |
@@ -1585,6 +1586,42 @@ Its overlay pointers stay hidden from the DSP, since the bench has its own copy 
 - **Firewall:** once connected, the router accepts one new connection a second
   after a burst of five. The script keeps images and scripts, so only the first
   visit to a page is slow.
+
+### Line tests
+
+Tools > Test on the modem's pages sends ATM loopback cells to find out how far the
+line works. "Segment" asks the DSLAM and "end to end" the provider's router. The
+ATM unit does this without the CPU, on microcode that the driver loads. That is
+3,940 bytes in `tiatm.o` (`SarPdspFirmware`), and it is code for TI's PRU core:
+
+| Register | Meaning |
+| --- | --- |
+| `0x20` | Starts a loopback: the channel, and `0x1000` F5 end to end, `0x2000` F4 end to end, `0x4000` F5 segment or `0x8000` F4 segment |
+| `0x24`, `0x83d0` | Its tag and the location ID it is for |
+| `0x28` | The result, 1 or 0. Bit 26 of `0x0c` and code `0x1a` in the interrupt vector announce it |
+| `0x85b4` | How long to wait, in ticks of 50 MHz. The driver sets 5 s |
+| `0x83c0` | The modem's own ID. The driver leaves it all ones |
+| `0x2c`, `0x30` | How many loopbacks from the far end it answered, F5 and F4 |
+| `0x34` | The channel for cells of unknown circuits. The driver uses 15 |
+
+F5 is a test of one circuit, F4 of the whole path that carries it. An answer
+counts only with the same flow, tag and source ID. The unit also answers an
+alarm from the network (AIS) with an RDI cell every second, until the alarm has
+been gone for 2.5 s (2.5 to 5 s in the microcode). The driver lists the circuits that pass a test, and unknown
+ones it hears, in `/proc/avalanche/avsar_pvc_table`. The modem's search for its
+VPI/VCI reads that file.
+
+From the router's shell, `echo e8p35c > /proc/sys/dev/dslmod` starts a test (`s`
+for segment, VCI 0 for F4), and `/proc/avalanche/avsar_oam_ping` shows 1 for
+passed, 0 for failed and 2 for still waiting. Before this was modelled it
+stayed at 2.
+
+- **Far end:** `exchange.py` answers for the circuits it has, segment and end to
+  end alike. Its `test()` and `alarm()` send a loopback and an AIS cell to the modem.
+- **Inferred:** how the unit recognises a path. The microcode only sees the
+  result of that lookup. Here the paths of open circuits are known.
+- **Not modelled:** continuity-check cells, alarms that the driver raises itself,
+  and damaged maintenance cells beyond dropping them.
 
 ### USB port
 

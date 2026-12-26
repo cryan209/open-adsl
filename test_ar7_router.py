@@ -2,6 +2,7 @@
 import os
 from pathlib import Path
 import random
+import re
 import socket
 import struct
 import threading
@@ -9,7 +10,7 @@ import unittest
 
 import aal5
 import dmt
-from tools.ar7 import dspport, ethernet, exchange, router, sar
+from tools.ar7 import atm_oam, dspport, ethernet, exchange, router, sar
 
 IMAGE = Path("specs/pdfs/dsl-cpe/local/ar7/dlink-au-v1.img")
 FIRMWARE = os.environ.get("AR7_DLINK_DSP")
@@ -189,6 +190,91 @@ class DeviceTests(unittest.TestCase):
         self.assertFalse(mode & (sar.OWN | sar.BAD_CRC | sar.BAD_LENGTH))
         self.assertTrue(raised[-1])
 
+    def oam_unit(self):
+        """An ATM unit set up as the driver does, with circuit 8/35 on channel 0 and room on channel 15."""
+        ram, now = bytearray(0x4000), [0.0]
+        unit = sar.Sar(ram, lambda on: None, lambda: now[0])
+        unknown = 30 << 4
+        for offset, value in (
+                (0x10, 1 << 26), (0x718, 0xFFFFFFFF), (0x798, 0xFFFFFFFF), (0x85B4, 250_000_000),
+                *((at, 0xFFFFFFFF) for at in range(0x83C0, 0x83E0, 4)), (0x34, 0x8000000F),
+                (0x90, sar.TRANSPARENT << 24 | 15), (0x94, unknown), (0x8F68, unknown), (0x8F70, 0x100),
+                (0x90, 0), (0x94, 8 << 20 | 35 << 4), (0x8068, 8 << 20 | 35 << 4), (0x8070, 0x100),
+                (0x8090, 8 << 20), (0x80D0, 0x100)):
+            unit.write(offset, 4, value)
+        struct.pack_into("<6I", ram, 0x100, 0, 0x1000, 1600, sar.OWN, 0, 0)
+        unit.write(0x8F28, 4, 0x100)
+        return unit, ram, now
+
+    def test_oam_crc(self):
+        self.assertEqual(atm_oam.crc10(b"123456789"), 0x199)
+        cell = atm_oam.payload(atm_oam.AIS)
+        self.assertTrue(atm_oam.valid(cell))
+        self.assertFalse(atm_oam.valid(cell[:20] + b"\0" + cell[21:]))
+
+    def test_line_test_passes_or_times_out(self):
+        for bit, flow in sar.FLOWS.items():
+            unit, _, now = self.oam_unit()
+            far = exchange.Exchange(on_event=None)
+            unit.write(0x24, 4, 7)
+            unit.write(0x20, 4, bit)
+            cell, = unit.cells
+            self.assertEqual(atm_oam.flow(int.from_bytes(cell[0][:4], "big")), flow)
+            far.up(b"".join(cell))
+            answer = b"".join(next(far))
+            other = atm_oam.loopback(False, 6, far.STATION, b"\xff" * 16)      # An answer to some earlier test.
+            unit.receive(answer[:5] + other)
+            self.assertFalse(unit.vector())
+            unit.receive(answer)
+            self.assertEqual((unit.vector() >> 27, unit.vector() >> 12 & 31, unit.read(0x28, 4)), (1, 0x1A, 1))
+            unit.write(0x0C, 4, 1 << 26)
+            now[0] = 6
+            unit.poll()
+            self.assertFalse(unit.vector())
+            unit.write(0x20, 4, bit)
+            now[0] = 10.9
+            unit.poll()
+            self.assertFalse(unit.vector())
+            now[0] = 11.1
+            unit.poll()
+            self.assertEqual((unit.vector() >> 27, unit.read(0x28, 4)), (1, 0))
+
+    def test_unit_answers_the_far_end(self):
+        unit, _, now = self.oam_unit()
+        far = exchange.Exchange(on_event=None)
+        far.test(99)
+        unit.receive(b"".join(next(far)))
+        far.up(b"".join(unit.cells.popleft()))
+        far.test(100, (True, False))
+        unit.receive(b"".join(next(far)))
+        far.up(b"".join(unit.cells.popleft()))
+        self.assertEqual((far.answers, unit.read(0x2C, 4), unit.read(0x30, 4)), ([99, 100], 1, 1))
+        far.alarm()
+        unit.receive(b"".join(next(far)))
+        for step in range(50):                  # RDI at once and each second, until 2.5 s without an alarm.
+            now[0] = step / 10
+            unit.poll()
+        while unit.cells:
+            far.up(b"".join(unit.cells.popleft()))
+        self.assertEqual((far.defects, unit.alarms), (3, {}))
+
+    def test_cells_of_unknown_circuits_reach_their_channel(self):
+        unit, ram, _ = self.oam_unit()
+        cell = atm_oam.header(0, 40, False, True) + atm_oam.payload(atm_oam.LOOPBACK)
+        unit.receive(cell)
+        size, mode, header, kind = struct.unpack_from("<4I", ram, 0x108)
+        self.assertEqual((size & 0xFFFF, mode & 0xFFFF, header, kind >> 16), (48, 48, 40 << 4 | 5 << 1, 3))
+        self.assertEqual(ram[0x1000:0x1030], cell[5:])
+        self.assertEqual(unit.vector(), 1 << 26)
+
+    def test_far_end_answers_only_for_its_circuits(self):
+        far = exchange.Exchange(on_event=None)
+        ask = atm_oam.loopback(True, 1, atm_oam.EVERYONE, atm_oam.EVERYONE)
+        for vpi, vci, path, count in ((8, 35, False, 1), (0, 40, False, 0), (8, 0, True, 1), (1, 0, True, 0)):
+            far.up(atm_oam.header(vpi, vci, path, True) + ask)
+            self.assertEqual(len(far.queue), count)
+            far.queue.clear()
+
     def test_window_shows_the_running_dsp(self):
         class Dsp:
             ram_bytes = {0x80000010: 7}
@@ -301,7 +387,9 @@ class FirmwareTests(unittest.TestCase):
 
     @unittest.skipUnless(FIRMWARE, "needs AR7_DLINK_DSP")
     def test_driver_connects_and_carries_traffic(self):
-        """The real ADSL driver starts the DSP, the line trains, pppd logs in, and a ping crosses the line."""
+        """The real ADSL driver starts the DSP, the line trains, pppd logs in, and a ping crosses the line.
+
+        So do the line tests, in both directions."""
         from tools.ar7 import modem
         from tools.ar7.tidsl import parse
 
@@ -315,12 +403,19 @@ class FirmwareTests(unittest.TestCase):
             if not steps:
                 board.lan.ping(target="198.51.100.7")
                 board.uart.feed(b"\n\ncat /proc/avalanche/avsar_modem_stats\n")
+                far.test(77)
                 steps.append("asked")
-            elif board.lan.pings and b"[OAM Stats]" in board.sent:
+            elif len(steps) == 1 and board.lan.pings and b"[OAM Stats]" in board.sent and far.answers:
+                # F5 and F4, then an unopened circuit, which fails.
+                for kind in ("e8p35c", "s8p35c", "e8p0c", "e0p40c"):
+                    board.uart.feed(f"echo {kind}D3000T > /proc/sys/dev/dslmod; sleep 4; echo "
+                                    f"{kind}=`cat /proc/avalanche/avsar_oam_ping`\n".encode())
+                steps.append("tested")
+            elif len(steps) == 2 and re.search(rb"\ne0p40c=\d", board.sent):
                 raise Done
         board = router.Router(IMAGE.read_bytes())
-        driver = modem.LiveDriver(board, parse(Path(FIRMWARE).read_bytes()),
-                                  exchange.Exchange(on_event=events.append), idle=step)
+        far = exchange.Exchange(on_event=events.append)
+        driver = modem.LiveDriver(board, parse(Path(FIRMWARE).read_bytes()), far, idle=step)
         with self.assertRaises(Done):
             modem.connect(driver)
         self.assertTrue(driver.connected)
@@ -328,6 +423,9 @@ class FirmwareTests(unittest.TestCase):
                                   "PPP connected, router address 203.0.113.10"])
         self.assertIn(b"US Connection Rate:\t1312\tDS Connection Rate:\t7616", board.sent)
         self.assertIn(b"DSL in Sync", board.sent)
+        self.assertEqual(far.answers, [77])
+        self.assertEqual(re.findall(rb"\n(\w+c)=(\d)", board.sent),
+                         [(b"e8p35c", b"1"), (b"s8p35c", b"1"), (b"e8p0c", b"1"), (b"e0p40c", b"0")])
 
     def run_until(self, board, ready, seconds=60):
         end = board.cycles + seconds * board.HZ
