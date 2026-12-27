@@ -431,6 +431,28 @@ NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_wan
 The bench boots the original R01 loader and R04 router with a volatile
 configuration. The WAN tests exercise different PVCs:
 
+- **Concurrent PVCs:** VCC1 uses `0/100 ppp-vc` with NAPT and VCC2
+  uses `0/35 ip-llc` with static routed IP. The same LAN client sends
+  a UDP datagram to the PPP network and an ICMP echo to the static
+  network on each of 24 rounds. Independent ATU-C peers validate the
+  IP addresses, checksums and distinct 1,200-byte payloads; the PPP
+  peer requires the negotiated WAN address, while the static peer
+  requires the unchanged LAN address. The downstream test holds each
+  pair of replies until both are queued and alternates their ATM cells
+  on the same trained G.dmt bearer. Both AAL5 reassemblers and both
+  guest descriptor rings must deliver the exact replies, with no
+  CRC failures, dropped PDUs or modem resets. This tests separation,
+  not ATM QoS, traffic shaping or a physical DSLAM.
+  On 2026-12-27 all 24 rounds passed: 28,800 payload bytes each way
+  on each PVC (115,200 total), 630 cells each way on VCC1 and 624 on
+  VCC2, including 1,224 downstream cell selections while both queues
+  were nonempty. The first run with immediate rather than interleaved
+  replies also delivered all 24 pairs, but did not overlap its queues.
+
+  ```sh
+  NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_wan.NokiaWanTests.test_simultaneous_pppoa_and_routed_pvcs
+  ```
+
 - **Static IP on `0/35 ip-llc`:** a LAN client's ICMP request reaches a reply
   peer at the ATU-C and returns to the client. The test verifies that the guest
   reclaims both ATM descriptors.

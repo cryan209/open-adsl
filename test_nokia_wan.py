@@ -206,6 +206,166 @@ class NokiaWanTests(unittest.TestCase):
         self.assertEqual(vm.mem_read(0x004d0be4, 1), b"\x01")  # RX, 0x2a6e8
         self.assertTrue(int.from_bytes(vm.mem_read(rx, 2), "big") & READY)
 
+    def test_simultaneous_pppoa_and_routed_pvcs(self):
+        """The original router runs independent VCCs on one trained DSL bearer."""
+        from tools.ar7.ethernet import ipv4
+        from tools.ar7.exchange import Exchange, IPCP, LCP
+
+        cfg = PPP_CFG.replace(b"vcc2\r\n", b"vcc2\r\n pvc 0 35 ip-llc\r\n"
+                              b" ip address 198.51.100.1 255.255.255.0\r\n")
+        host = self.boot(cfg)
+        modem = host.modem
+        link = modem.host_link
+        lan, sar = link.ethernet, link.sar
+        check = self
+        session = {(p, side) for p in (LCP, IPCP) for side in ("ours", "theirs")}
+        internet = bytes((203, 0, 113, 80))
+        rounds, size = 24, 1200
+        seq, ready_at, sent_arp, next_round = 0, None, False, None
+        replied, sent = set(), False
+
+        def message(vci):
+            prefix = pack(">HH", vci, seq)
+            return prefix + hashlib.shake_256(prefix).digest(size - len(prefix))
+
+        def udp(src, dst, sport, dport, payload):
+            body = pack(">4H", sport, dport, len(payload) + 8, 0) + payload
+            crc = checksum(src + dst + pack(">BBH", 0, 17, len(body)) + body)
+            return body[:6] + pack(">H", crc or 0xffff) + payload
+
+        class PppPeer(Exchange):
+            def internet(self, packet):
+                ip, datagram = packet[:20], packet[20:]
+                check.assertLessEqual(session, self.open)
+                check.assertEqual((ip[8:10], ip[12:], checksum(ip)),
+                                  (b"\x3f\x11", self.address + internet, 0))
+                sport = unpack_from(">H", datagram)[0]
+                check.assertEqual(datagram, udp(self.address, internet, sport, 4040, message(100)))
+                self.reply(internet, 17, udp(internet, self.address, 4040, sport, message(100)))
+
+        class StaticPeer:
+            def __init__(self):
+                self.queue = deque()
+                self.reassembler = aal5.Reassembler(35)
+                self.packets = 0
+
+            def up(self, cell):
+                packet = self.reassembler.push(cell)
+                if packet is None:
+                    return
+                ip, icmp = packet[len(LLC):len(LLC) + 20], packet[len(LLC) + 20:]
+                check.assertEqual(packet[:len(LLC)], LLC)
+                check.assertEqual((ip[8:10], ip[12:], checksum(ip)), (b"\x3f\x01", CLIENT + SERVER, 0))
+                check.assertEqual((icmp[:2], icmp[4:], checksum(icmp)), (b"\x08\0", message(35), 0))
+                self.packets += 1
+                self.queue.extend(aal5.segment(LLC + ping(SERVER, CLIENT, 0, message(35)), 35))
+
+        ppp = PppPeer(vpi=0, vci=100, on_event=lambda _: None)
+        static = StaticPeer()
+
+        class Mux:
+            def __init__(self):
+                self.peers = {(0, 100): ppp, (0, 35): static}
+                self.turn = 0
+                self.interleaved = 0
+                self.cells = {key: [0, 0] for key in self.peers}
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                # Hold the first data reply until both independent peers
+                # have answered. Then deliberately interleave AAL5 PDUs
+                # at the cell level rather than sending complete packets.
+                if sent and ppp.packets["up"] != static.packets:
+                    raise StopIteration
+                keys = tuple(self.peers)
+                if all(p.queue for p in self.peers.values()):
+                    self.interleaved += 1
+                for n in range(len(keys)):
+                    i = (self.turn + n) % len(keys)
+                    key = keys[i]
+                    queue = self.peers[key].queue
+                    if queue:
+                        self.turn = (i + 1) % len(keys)
+                        self.cells[key][1] += 1
+                        return queue.popleft()
+                raise StopIteration
+
+            def up(self, cell):
+                word = int.from_bytes(cell[:4], "big")
+                key = (word >> 20 & 255, word >> 4 & 65535)
+                if key in self.peers:
+                    self.cells[key][0] += 1
+                    self.peers[key].up(cell)
+
+        mux = Mux()
+
+        def send_round():
+            # Both packets enter the LAN before either response arrives.
+            lan.send(ROUTER + LAN + IP + ipv4(CLIENT, internet, 17,
+                     udp(CLIENT, internet, 31337, 4040, message(100))))
+            lan.send(ROUTER + LAN + IP + ping(CLIENT, SERVER, 8, message(35)))
+
+        def tick(_):
+            nonlocal ready_at, sent_arp, sent, seq, next_round
+            if ready_at is None and session <= ppp.open:
+                ready_at = modem.ticks + 64
+                check.assertEqual([sar._circuit(i) for i in range(2)], [(0, 100), (0, 35)])
+                print(f"both PVCs open at tick={modem.ticks}", flush=True)
+            if not sent_arp and ready_at is not None and modem.ticks >= ready_at:
+                sent_arp = True
+                lan.send(b"\xff" * 6 + LAN + ARP + b"\x00\x01" + LAN + CLIENT + bytes(6) + GATEWAY)
+            if next_round is not None and modem.ticks >= next_round:
+                next_round = None
+                send_round()
+            while lan.outgoing:
+                frame = lan.outgoing.popleft()
+                if frame.startswith(LAN + ROUTER + ARP + b"\x00\x02") and not sent:
+                    sent = True
+                    send_round()
+                elif frame.startswith(LAN + ROUTER + IP) and frame[26:30] in (SERVER, internet):
+                    ip, source = frame[14:34], frame[26:30]
+                    body = frame[34:14 + int.from_bytes(ip[2:4], "big")]
+                    check.assertEqual((ip[16:], checksum(ip)), (CLIENT, 0))
+                    if source == SERVER:
+                        vci = 35
+                        check.assertEqual((ip[8:10], body[:2], body[4:], checksum(body)),
+                                          (b"\x3f\x01", bytes(2), message(vci), 0))
+                    else:
+                        vci = 100
+                        check.assertEqual(ip[8:10], b"\x3f\x11")
+                        check.assertEqual(body, udp(internet, CLIENT, 4040, 31337, message(vci)))
+                    check.assertNotIn(vci, replied)
+                    replied.add(vci)
+                    if replied == {35, 100}:
+                        seq += 1
+                        print(f"round {seq}/{rounds} exact on both PVCs", flush=True)
+                        if seq == rounds:
+                            raise Replied
+                        replied.clear()
+                        next_round = modem.ticks + 250
+
+        try:
+            self.line(host, mux, tick, 1024)
+        except Replied:
+            pass
+        else:
+            self.fail(f"dual PVC incomplete: {seq}/{rounds}, {replied=}, {sent=}, "
+                      f"PPP={ppp.open}, cells={mux.cells}, SAR={sar.sent}/{sar.received}/"
+                      f"{sar.dropped}, circuits={[sar._circuit(i) for i in range(8)]}")
+        self.assertEqual(ppp.packets, {"up": rounds, "down": rounds})
+        self.assertEqual(static.packets, rounds)
+        self.assertEqual((ppp.reassembler.errors, static.reassembler.errors,
+                          sar.dropped, sar.aal5_errors, link.resets, link.reloads),
+                         (0, 0, 0, 0, 0, 0))
+        self.assertGreater(mux.interleaved, 0)
+        self.assertGreaterEqual(min(mux.cells[(0, 35)]), rounds * 25)
+        self.assertGreaterEqual(min(mux.cells[(0, 100)]), rounds * 25)
+        print(f"verified {rounds * size} payload bytes each direction on each PVC; "
+              f"cells={mux.cells}, positions with both downlink queues nonempty={mux.interleaved}",
+              flush=True)
+
     def test_pppoa_napt_through_line(self):
         self.pppoa_napt(self.boot(PPP_CFG), rounds=21)
 
