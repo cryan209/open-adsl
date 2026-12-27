@@ -1,4 +1,6 @@
 """The DSL-502T's router side: its processor, board devices, and the exchange it dials."""
+import hashlib
+from itertools import zip_longest
 import os
 from pathlib import Path
 import random
@@ -189,6 +191,54 @@ class DeviceTests(unittest.TestCase):
         self.assertEqual(mode & 0xFFFF, 100)
         self.assertFalse(mode & (sar.OWN | sar.BAD_CRC | sar.BAD_LENGTH))
         self.assertTrue(raised[-1])
+
+    def test_interleaved_pvcs(self):
+        """Two guest ATM channels carry independent PDUs and descriptor rings."""
+        ram = bytearray(0x10000)
+        unit = sar.Sar(ram, lambda _: None)
+        circuits = ((8, 35), (0, 100))
+        for channel, (vpi, vci) in enumerate(circuits):
+            unit.write(0x90, 4, sar.AAL5 << 24 | channel)
+            unit.write(0x94, 4, vpi << 20 | vci << 4)
+        for seq in range(24):
+            packets = [hashlib.shake_256(struct.pack(">HHH", seq, *address)).digest(1200)
+                       for address in circuits]
+            for channel, ((vpi, vci), packet) in enumerate(zip(circuits, packets)):
+                base = 0x8000 + channel * 256
+                rx, tx = 0x100 + channel * 0x100, 0x500 + channel * 0x100
+                rxbuf, txbuf = 0x1000 + channel * 0x2000, 0x2000 + channel * 0x2000
+                struct.pack_into("<6I", ram, rx, 0, rxbuf, 1600, sar.OWN, 0, 0)
+                unit.write(base + 0x28, 4, rx)
+                ram[txbuf:txbuf + len(packet)] = packet
+                struct.pack_into("<6I", ram, tx, 0, txbuf, len(packet),
+                                 sar.OWN | sar.SOP | sar.EOP | len(packet),
+                                 vpi << 20 | vci << 4, 0)
+                unit.write(base, 4, tx)
+            upstream = [aal5.Reassembler(vci, vpi) for vpi, vci in circuits]
+            received = [[], []]
+            while unit.cells:
+                cell = b"".join(unit.cells.popleft())
+                for n, sink in enumerate(upstream):
+                    packet = sink.push(cell)
+                    if packet is not None:
+                        received[n].append(packet)
+            self.assertEqual(received, [[packet] for packet in packets])
+            self.assertEqual([sink.errors for sink in upstream], [0, 0])
+            queues = [aal5.segment(packet, vci, vpi)
+                      for (vpi, vci), packet in zip(circuits, packets)]
+            for pair in zip_longest(*queues):
+                for cell in pair:
+                    if cell:
+                        unit.receive(b"".join(cell))
+            for channel, packet in enumerate(packets):
+                rx, tx = 0x100 + channel * 0x100, 0x500 + channel * 0x100
+                rxbuf = 0x1000 + channel * 0x2000
+                mode, = struct.unpack_from("<I", ram, rx + 12)
+                self.assertEqual(mode & 0xffff, len(packet))
+                self.assertFalse(mode & (sar.OWN | sar.BAD_CRC | sar.BAD_LENGTH))
+                self.assertEqual(ram[rxbuf:rxbuf + len(packet)], packet)
+                self.assertFalse(struct.unpack_from("<I", ram, tx + 12)[0] & sar.OWN)
+        self.assertEqual(unit.dropped, 0)
 
     def oam_unit(self):
         """An ATM unit set up as the driver does, with circuit 8/35 on channel 0 and room on channel 15."""

@@ -1587,6 +1587,46 @@ Its overlay pointers stay hidden from the DSP, since the bench has its own copy 
   after a burst of five. The script keeps images and scripts, so only the first
   visit to a page is slow.
 
+### Simultaneous ATM virtual circuits
+
+The AU V1 firmware's factory configuration defines eight connection slots
+(`nas0` to `nas7`); the TI SAR model supports 16 channels including its
+unknown-circuit channel. On the original guest Linux, the factory
+PPPoE/NAPT connection on `8/35` remains active while the guest opens a
+second RFC 2684 bridged-LLC PVC `0/100` using its own `br2684ctl`:
+
+```sh
+br2684ctl -b -c 1 -e 0 -a 0.0.100
+ifconfig nas1 198.51.100.1 netmask 255.255.255.0 up
+cat /proc/net/atm/pvc
+```
+
+In the isolated bench, the guest allows forwarding between `br0` and
+`nas1`; the existing PPPoE NAT rule on `ppp0` is retained. Wait for IPCP
+and the default route to be installed by the guest before injecting
+traffic. The second network is statically routed, not NATed, and its
+independent far-end peer answers Ethernet ARP. No live device or outside
+network is involved.
+
+Cold-run result on 2026-12-27: the original DSP trained one DSL bearer,
+the native driver reported both PVCs, and 24 pairs of independent
+1,200-byte ICMP payloads completed both ways. The PPP peer saw its
+negotiated address and the static peer saw the original LAN address;
+the client received both exact replies. That's 115,200 payload bytes,
+665/666 cells (up/down) on 8/35 and 650/650 on 0/100, with 1,273
+downstream selections while both queues were nonempty, zero AAL5
+reassembly errors and zero SAR drops. The SAR-only regression also
+passes the same payload volume with separate descriptors.
+
+```sh
+AR7_DLINK_DSP=/path/to/ar0700xx.bin python -m unittest -v test_ar7_multipvc
+python -m unittest -v test_ar7_router.DeviceTests.test_interleaved_pvcs
+```
+
+This verifies the data paths and concurrent native Linux VC setup, not
+the web UI configuration persistence, ATM traffic shaping/QoS or a
+physical copper line. The native command-line configuration is volatile.
+
 ### Line tests
 
 Tools > Test on the modem's pages sends ATM loopback cells to find out how far the
