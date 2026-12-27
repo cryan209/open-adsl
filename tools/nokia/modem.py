@@ -28,22 +28,27 @@ class Modem:
     """
 
     def __init__(self, image, *, selector=0x7C, mailbox=None):
+        if selector not in (0x7A, 0x7C):
+            raise ValueError("unknown serial controller selector")
+        self.host_link = None
+        self.selector = selector
+        self.output_events = []
+        self.ticks = self.svcs = self.serial_irqs = 0
+        self.rx = deque()
+        self.tx = bytearray()
+        self.boot(image, mailbox)
+
+    def boot(self, image, mailbox):
+        """Reset the ARM and SACHEM after the ROM starts the uploaded image."""
         from unicorn import (Uc, UC_ARCH_ARM, UC_MODE_ARM, UC_HOOK_INTR, UC_HOOK_INSN_INVALID,
                              UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE, UC_PROT_READ, UC_PROT_WRITE)
         from unicorn import arm_const as arm
 
         if sha256(image).hexdigest() != LATE_SLOT1:
             raise ValueError("expected the 2230 slot 1 SACHEM image")
-        if selector not in (0x7A, 0x7C):
-            raise ValueError("unknown serial controller selector")
-        self.host_link = None
-        self.selector = selector
         self.arm = arm
-        self.output_events = []
-        self.ticks = self.svcs = self.serial_irqs = 0
+        self.rx.clear()
         self.dsp = Sachem()
-        self.rx = deque()
-        self.tx = bytearray()
         self.enabled = self.pending = 0
         self.cpu = cpu = Uc(UC_ARCH_ARM, UC_MODE_ARM)
         cpu.ctl_set_cpu_model(arm.UC_CPU_ARM_926)
@@ -58,7 +63,7 @@ class Modem:
             if len(mailbox) != 512:
                 raise ValueError("expected a 512-byte host mailbox")
             cpu.mem_write(MAILBOX, mailbox)
-        cpu.mem_write(SELECTOR, bytes([selector]))
+        cpu.mem_write(SELECTOR, bytes([self.selector]))
         cpu.hook_add(UC_HOOK_INTR, self._svc)
         cpu.hook_add(UC_HOOK_INSN_INVALID, self._alignment)
         cpu.hook_add(UC_HOOK_MEM_READ, self._read, begin=0x100000, end=0xFFFFFFFF)
@@ -184,7 +189,8 @@ class Modem:
         if ticks < 0:
             raise ValueError("negative tick count")
         for _ in range(ticks):
-            self._interrupt(TIMER_IRQ)
+            if self.host_link is None or self.host_link.arm_running:
+                self._interrupt(TIMER_IRQ)
             self.ticks += 1
             if self.host_link is not None:
                 self.host_link.step(self)
@@ -235,13 +241,17 @@ class Modem:
             self._interrupt(DSP_IRQ)
         return word & 255, word >> 8
 
-    def statistics_irq(self, errors):
+    def statistics_irq(self, errors, *, rx_cells=(0, 0)):
         self.dsp.training_event(0x148, 16)
-        self.dsp._store(0x541a, errors)
+        # The PM handler checks for received cells to detect extended LCD.
+        samples = ((0x540c, rx_cells[0]), (0x5408, rx_cells[1]), (0x541a, errors))
+        for reg, value in samples:
+            self.dsp._store(reg, value)
         try:
             self._interrupt(DSP_IRQ)
         finally:
-            self.dsp._store(0x541a, 0)
+            for reg, _ in samples:
+                self.dsp._store(reg, 0)
         if self.dsp.word(0x148):
             raise RuntimeError("guest did not consume statistics interrupt")
 

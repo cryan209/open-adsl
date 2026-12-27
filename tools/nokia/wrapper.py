@@ -70,7 +70,12 @@ def boot_wrapper(raw: bytes, *, board_selector: int = 0x20, boot: bytes | None =
             return
         gpr = UC_PPC_REG_0 + ((word >> 21) & 31)
         if op == 0x7c0003a6:
-            special[spr] = vm.reg_read(gpr)
+            value = vm.reg_read(gpr)
+            if spr == 638:
+                # IMMR writes relocate the internal registers but do not
+                # replace the read-only part/mask number in the low half.
+                value = (value & 0xffff0000) | (special[spr] & 0xffff)
+            special[spr] = value
         else:
             vm.reg_write(gpr, special.get(spr, 0))
         vm.reg_write(UC_PPC_REG_PC, pc + 4)

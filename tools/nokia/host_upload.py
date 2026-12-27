@@ -97,6 +97,58 @@ class Upload:
         return self.mailbox[0x1fa], self.mailbox[0x1fd]
 
 
+class RomDownload:
+    """Modeled on-chip ROM mailbox, shared by initial upload and modem reloads."""
+
+    def __init__(self, images, *, slot, selector=0x7c, boot_rom=None):
+        if boot_rom is not None and slot != 1:
+            raise ValueError("boot ROM input requires slot 1")
+        self.expected = images
+        self.slot, self.selector, self.boot_rom = slot, selector, boot_rom
+        self.images, self.batches = [], []
+        self.diagnostic = None
+        self.data = bytearray()
+        self.count = 0
+
+    @property
+    def complete(self):
+        return len(self.images) == len(self.expected)
+
+    def command(self, window):
+        """Validate bytes in a 512-byte mailbox; return the ROM's reply window."""
+        if len(window) != 512 or self.complete:
+            raise ValueError("unexpected ROM upload mailbox")
+        window = bytearray(window)
+        command = window[0]
+        offset, size = unpack_from("<IH", window, 8)
+        expected = self.expected[len(self.images)]
+        if command == 0x12 and offset == len(self.data) and 0 < size <= 498:
+            end = offset + size
+            chunk = window[14:14+size]
+            if end > len(expected) or chunk != expected[offset:end]:
+                raise ValueError(f"upload bytes differ at {offset:#x}")
+            self.data.extend(chunk)
+            self.count += 1
+            window[1:4] = b"\x65\x00\x01"
+        elif command == 0x14 and offset == 0 and len(self.data) == len(expected):
+            image = bytes(self.data)
+            if not self.images and self.slot == 1:
+                diagnostic = diagnose(image, bytes(window), selector=self.selector, rom=self.boot_rom)
+                if diagnostic.status != 0x80 and not (self.boot_rom is None and diagnostic.status == 0x82):
+                    raise ValueError(f"ARM boot diagnostic failed with status {diagnostic.status:#x}")
+                self.diagnostic = diagnostic
+                window[:] = diagnostic.mailbox
+            self.images.append(image)
+            self.batches.append(self.count)
+            self.data.clear()
+            self.count = 0
+            # The on-chip ROM is unarchived. Keep the diagnostic result separate.
+            window[1:4] = b"\x80\x00\x00"
+        else:
+            raise ValueError(f"unexpected upload command {command:#x}, offset {offset:#x}, length {size}")
+        return bytes(window)
+
+
 def trace_upload(raw: bytes, *, strap: int, variant: int, selector=0x7c, boot_rom=None) -> Upload:
     """Run both PPC stages with a synchronous mailbox and validate each transfer."""
     vm, payload, _ = _host(raw, 1, strap, variant)
@@ -110,49 +162,24 @@ def transfer(vm, payload, strap, variant, selector=0x7c, boot_rom=None):
 
     mailbox = STATUS - 2
     slot = 1 if strap and not variant else 2
-    if boot_rom is not None and slot != 1:
-        raise ValueError("boot ROM input requires slot 1")
-    diagnostic = None
-    images = []
-    batches = []
-    data = bytearray()
-    count = 0
+    start, size = (0x234408, 0x444) if slot == 1 else (0x23484c, 0x3a6)
+    images = (payload[start-HOST_BIAS:start-HOST_BIAS+size], modem_images(payload)[slot-1].data)
+    download = RomDownload(images, slot=slot, selector=selector, boot_rom=boot_rom)
 
     def command(cpu, access, address, width, value, user):
-        nonlocal count, diagnostic
-        offset, size = unpack_from("<IH", cpu.mem_read(mailbox + 8, 6))
-        if width != 1 or offset != (0 if value == 0x14 else len(data)):
-            raise ValueError(f"unexpected upload destination {offset:#x} for command {value:#x}")
-        if value == 0x12 and 0 < size <= 498:
-            data.extend(cpu.mem_read(WINDOW, size))
-            count += 1
-            cpu.mem_write(mailbox + 1, bytes([0x65, 0, 1]))
-        elif value == 0x14 and data:
-            images.append(bytes(data))
-            batches.append(count)
-            data.clear()
-            count = 0
-            if len(images) == 1 and slot == 1:
-                window = bytes([value]) + bytes(cpu.mem_read(mailbox + 1, 511))
-                diagnostic = diagnose(images[0], window, selector=selector, rom=boot_rom)
-                cpu.mem_write(mailbox + 1, diagnostic.mailbox[1:])
-                if diagnostic.status != 0x80 and not (boot_rom is None and diagnostic.status == 0x82):
-                    raise ValueError(f"ARM boot diagnostic failed with status {diagnostic.status:#x}")
-            # Model ROM command completion. A missing ROM has a known signature
-            # mismatch, retained in diagnostic.status for the caller.
-            cpu.mem_write(mailbox + 1, bytes([0x80, 0, 0]))
-        else:
-            raise ValueError(f"unexpected upload command {value:#x}, length {size}")
+        if width != 1:
+            raise ValueError("expected a byte upload command")
+        window = bytes([value]) + bytes(cpu.mem_read(mailbox + 1, 511))
+        cpu.mem_write(mailbox + 1, download.command(window)[1:])
 
     handle = vm.hook_add(UC_HOOK_MEM_WRITE, command, begin=mailbox, end=mailbox)
-    vm.emu_start(SELECT[1], 0x12a494, count=20_000_000)
-    vm.hook_del(handle)
-    if vm.reg_read(UC_PPC_REG_PC) != 0x12a494 or vm.reg_read(UC_PPC_REG_3) != 1 or len(images) != 2:
+    try:
+        vm.emu_start(SELECT[1], 0x12a494, count=20_000_000)
+    finally:
+        vm.hook_del(handle)
+    if vm.reg_read(UC_PPC_REG_PC) != 0x12a494 or vm.reg_read(UC_PPC_REG_3) != 1 or not download.complete:
         raise ValueError(f"incomplete PPC upload at {vm.reg_read(UC_PPC_REG_PC):#x}")
-    start, size = (0x234408, 0x444) if slot == 1 else (0x23484c, 0x3a6)
-    if images[0] != payload[start-HOST_BIAS:start-HOST_BIAS+size] or images[1] != modem_images(payload)[slot-1].data:
-        raise ValueError("uploaded bytes differ from the selected firmware")
-    return Upload(*images, slot, tuple(batches), bytes(vm.mem_read(mailbox, 512)), diagnostic)
+    return Upload(*download.images, slot, tuple(download.batches), bytes(vm.mem_read(mailbox, 512)), download.diagnostic)
 
 
 def main():

@@ -1120,7 +1120,7 @@ class Endpoint:
                 timing.observe(equalizer.equalize(symbol, expected), expected)
             m.sync_symbol(score)
             if rx_superframe_done:
-                rx_superframe_done()
+                rx_superframe_done(cells)
             errors.append(deframer.count("crc_errors") + deframer.count("uncorrectable"))
             payload_errors.append(sum(b.crc_errors + b.uncorrectable
                                       for b in deframer.buffers.values() if any(b.buffer.bearers)))
@@ -1632,6 +1632,7 @@ class Remote(Endpoint):
         self.c_ra = self.c_msg_ra = self.c_rates_ra = None
         self.c_msg2 = self.c_bg = self.c_segue3 = None
         self.fail = None
+        self.native_reset = False
 
     # ATU-R transmitter -------------------------------------------------------
     def transmit(self):
@@ -1806,6 +1807,11 @@ class Remote(Endpoint):
             for symbol in data:
                 yield symbol
                 device.tick(False)
+                if device.line_reset:
+                    self.native_reset = True
+                    self.maintenance.monitor.stop_showtime()
+                    self.leave_showtime("native modem reset")
+                    return
         else:
             yield from data
 
@@ -2200,7 +2206,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
                remote_c_adaptive=None, remote_medley_readout=None, remote_rate_selector=None,
                remote_down_capacity=None, remote_down_allocate=None, remote_c_final=None,
                remote_down_reply=None, down_pilot_tolerance_db=0.0, remote_rate2_reply=None,
-               remote_rate_ra_reply=None, remote_rate1_reply=None, upstream_mask=None, central_training_dsp=None):
+               remote_rate_ra_reply=None, remote_rate1_reply=None, upstream_mask=None, central_training_dsp=None,
+               central_exchange=None, remote_exchange=None):
     """Run G.992.1 initialization from QUIET2 to SHOWTIME or a reset.
 
     `delay` and `gain` describe the upstream path (ATU-R to ATU-C); the
@@ -2208,6 +2215,8 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     at the boundary of the first prefixed signals, C-RATES1 and R-REVERB3.
     Optional remote hooks supply training-signal or message functions, a
     MEDLEY measurement adapter, and the downstream rate selector.
+    A live ATM exchange is polled for outgoing (header, payload) pairs;
+    its up(cell) method consumes incoming cells on the first bearer.
     """
     if profile.annex not in ("A", "B"):
         raise ValueError("initialization supports Annex A or B")
@@ -2253,6 +2262,7 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
     c.training_dsp = central_training_dsp
     c.upstream_mask = None if upstream_mask is None else frozenset(upstream_mask)
     r = Remote(profile, down, up, trace)
+    c.exchange, r.exchange = central_exchange, remote_exchange
     if remote_pilot_factory is not None:
         r.pilot_detector = remote_pilot_factory()
     if remote_first_reverb is not None and len(remote_first_reverb) != N:
@@ -2284,7 +2294,9 @@ def initialize(selection=AnnexA.R_ACK2 | AnnexA.ATM, *, delay=774, reverse_delay
             return c.cp_tx and r.cp_tx and c.far_segue1 is not None and r.far_segue1 is not None
         limit = 12_000 * N
     elif until == "showtime":
-        stop = lambda: c.done and r.done
+        # Return control to the board bench as soon as it asserts modem reset.
+        # The old receiver must not deliver samples or interrupts during upload.
+        stop = lambda: r.native_reset or (c.done and r.done)
         limit = (80_000 + 69 * profile.showtime_superframes) * SYMBOL
     else:
         raise ValueError("until must be 'training' or 'showtime'")

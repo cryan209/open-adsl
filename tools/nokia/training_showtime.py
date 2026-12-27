@@ -274,7 +274,7 @@ class Supervisor:
             self.statistics = RuntimeStatistics(self, self.pilot.statistics_period_ms, device.boot_medley)
             self.indicators = RuntimeIndicators(self.irq, self.statistics)
             device.downstream.interleaved_crc = self.indicators
-            device.downstream.rx_superframe_done = self.statistics.superframe
+            device.downstream.statistics = self.statistics
             remote.maintenance.runtime_indicators = self.indicators
             if boot:
                 boot.enable_eoc()

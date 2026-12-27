@@ -6,7 +6,8 @@ BASE = 0x01400000
 SIZE = 0x6000
 # Halfword offsets observed during host command 3 and receiver acquisition.
 REGISTERS = frozenset((
-    0x20, 0x22, 0x102, 0x104, 0x118, 0x11A, 0x120, 0x122, 0x128, 0x12A,
+    # 0x32 is written by the R04 modem initialization and close handlers.
+    0x20, 0x22, 0x32, 0x102, 0x104, 0x118, 0x11A, 0x120, 0x122, 0x128, 0x12A,
     0x130, 0x132, 0x138, 0x13A, 0x14A, 0x160, 0x162, 0x168, 0x16A,
     0x200, 0x204, 0x206, 0x20A, 0x20E, 0x214, 0x216, 0x218, 0x21A, 0x21C, 0x21E, 0x240, 0x242, 0x244, 0x246, 0x24A,
     0x24E, 0x256, 0x258, 0x25A, 0x25C, 0x260, 0x262, 0x264, 0x266, 0x26A, 0x26E, 0x300, 0x302, 0x400, 0x402, 0x60C, 0x612, 0x61A, 0x61C, 0x61E,
@@ -36,6 +37,11 @@ class Sachem:
         self.eoc_tx = deque()
         self.rx_fifo = deque()
         self.tx_fifo = bytearray()
+        self.rx_cell_sync = 0
+
+    def set_rx_cell_sync(self, *, fast, interleaved):
+        # R04 checks these active-high status bits at 0x2bb0a/0x2bb40.
+        self.rx_cell_sync = (int(fast) << 14) | (int(interleaved) << 13)
 
     def word(self, offset):
         return unpack_from("<H", self.memory, offset)[0]
@@ -51,6 +57,8 @@ class Sachem:
     def read(self, offset):
         self._check(offset)
         value = self.word(offset)
+        if offset == 0xC00:
+            return (value & ~0x6000) | self.rx_cell_sync
         if offset == 0x612:
             return value & ~32 if self.eoc_rx else value | 32
         if offset == 0x610:
@@ -182,11 +190,19 @@ class Sachem:
 
 
 class StartupReceiver:
-    """Clock a reset-booted ARM guest from downstream G.hs grid periods."""
+    """Clock a reset-booted ARM guest from the simulated line.
 
-    def __init__(self, modem):
+    The optional observer runs on the simulation thread after any advance
+    that delivers one or more RTOS ticks, including during SHOWTIME.
+    Set activate=False when attaching after the live host has already
+    delivered its activation command to a freshly uploaded modem.
+    """
+
+    def __init__(self, modem, *, on_advance=None, activate=True):
         self.modem = modem
-        modem.activate()
+        self.on_advance = on_advance
+        if activate:
+            modem.activate()
         self.samples = []
         self.phase = 0
         self.previous = 0
@@ -240,6 +256,8 @@ class StartupReceiver:
         self.phase += samples * 500
         ticks, self.phase = divmod(self.phase, FS)
         self.modem.advance(ticks)
+        if ticks and self.on_advance is not None:
+            self.on_advance(self)
         return ticks
 
     def __call__(self, block):
@@ -470,12 +488,12 @@ class StartupReceiver:
             flags.append("NOTCOR")
         return dict(executed=list(self.eoc_commands), latched=sorted(flags))
 
-    def statistics_irq(self, errors=None):
+    def statistics_irq(self, errors=None, *, rx_cells=(0, 0)):
         m = self.modem
         inhibit = self.statistics_address + 0x71
         if self.state != 9 or bool(m.cpu.mem_read(inhibit, 1)[0]) != (errors is None):
             raise RuntimeError("unexpected booted ARM statistics state")
-        m.statistics_irq(0 if errors is None else errors)
+        m.statistics_irq(0 if errors is None else errors, rx_cells=rx_cells)
         if m.cpu.mem_read(inhibit, 1)[0]:
             raise RuntimeError("booted statistics inhibit did not clear")
         if errors is not None:

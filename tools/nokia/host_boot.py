@@ -4,7 +4,8 @@ from hashlib import sha256
 from struct import pack, unpack
 
 from .ethernet import Ethernet
-from .host_upload import APP_HASH, SELECT, STATUS, WINDOW, Upload, transfer
+from .sar import SOURCE as SAR_SOURCE
+from .host_upload import APP_HASH, SELECT, STATUS, WINDOW, RomDownload, Upload, transfer
 from .modem import HOST_IRQ, MAILBOX, Modem
 
 BOOT_HASH = "3efe520c5bf8e6775fc3b3d0658d190a15cf74e933a455f72f0ed2eee3d16d6e"
@@ -150,21 +151,61 @@ class Exceptions:
 class HostLink:
     """Interleave the running PPC with the ARM at modeled timer boundaries."""
 
-    def __init__(self, exceptions, modem, console):
+    PCDIR, PCPAR, PCDAT = 0x02200970, 0x02200972, 0x02200976
+    MODEM_RESET = 0x80
+
+    def __init__(self, exceptions, modem, console, upload):
         self.console = console
         self.ethernet = Ethernet(exceptions.vm)
+        self.sar = None  # Attach before running a line with live ATM traffic.
         from unicorn import UC_HOOK_MEM_READ, UC_HOOK_MEM_WRITE
         self.exceptions = exceptions
         self.commands = []
         self.replies = []
         self.pending = None
+        self.modem, self.upload = modem, upload
+        self.reset_held = False
+        self.resets = self.reloads = 0
+        self.download = None
         self.base = STATUS - 2
         exceptions.vm.hook_add(UC_HOOK_MEM_WRITE, self._command, begin=self.base, end=self.base)
-
-        # ARM 0x5764 writes +1. PPC 0x12b7a4 tests +3 before reading
-        # +1. Model the ready latch separately from the guest status byte.
-        modem.cpu.hook_add(UC_HOOK_MEM_WRITE, self._reply, begin=MAILBOX + 1, end=MAILBOX + 1)
+        exceptions.vm.hook_add(UC_HOOK_MEM_WRITE, self._port_c, begin=self.PCDIR, end=self.PCDAT)
+        self._attach_arm_mailbox()
         exceptions.vm.hook_add(UC_HOOK_MEM_READ, self._consume, begin=self.base + 1, end=self.base + 1)
+
+    @property
+    def arm_running(self):
+        return not self.reset_held and self.download is None
+
+    def _attach_arm_mailbox(self):
+        from unicorn import UC_HOOK_MEM_WRITE
+
+        # ARM 0x5764 writes +1. PPC 0x12b7a4 tests +3 before reading +1.
+        self.modem.cpu.hook_add(UC_HOOK_MEM_WRITE, self._reply, begin=MAILBOX + 1, end=MAILBOX + 1)
+
+    def _port_c(self, cpu, access, address, width, value, data):
+        # 0x12a9cc and 0x12aa4c drive the active-low modem reset on Port C.
+        if width != 2 or address not in (self.PCDIR, self.PCPAR, self.PCDAT):
+            return
+
+        def pin(reg):
+            return (value if address == reg else
+                    int.from_bytes(cpu.mem_read(reg, 2), "big")) & self.MODEM_RESET
+
+        if not pin(self.PCDIR) or pin(self.PCPAR):
+            return
+        held = not pin(self.PCDAT)
+        if held == self.reset_held:
+            return
+        self.reset_held = held
+        if held:
+            self.resets += 1
+            self.pending = self.download = None
+            if self.sar is not None:
+                self.sar.line_reset()
+        else:
+            self.download = RomDownload((self.upload.boot, self.upload.modem),
+                                        slot=self.upload.slot, selector=self.modem.selector)
 
     def _reply(self, cpu, access, address, width, value, data):
         cpu.mem_write(MAILBOX + 3, b"\x01")
@@ -177,6 +218,13 @@ class HostLink:
     def _command(self, cpu, access, address, width, value, data):
         if width != 1 or self.pending is not None:
             raise RuntimeError("overlapping host mailbox commands")
+        if self.reset_held:
+            return
+        if self.download is not None and not self.download.complete:
+            window = bytes([value]) + bytes(cpu.mem_read(self.base + 1, 511))
+            cpu.mem_write(self.base + 1, self.download.command(window)[1:])
+            self.commands.append((self.modem.ticks, value))
+            return
         self.pending = value
 
     def step(self, modem):
@@ -188,6 +236,8 @@ class HostLink:
             self.console.service_rx(self.exceptions, pc)
             if self.ethernet.service(vm):
                 self.exceptions.external(29, pc)
+            elif self.sar is not None and self.sar.service():
+                self.exceptions.external(SAR_SOURCE, pc)
             else:
                 self.exceptions.post(0x900, pc)
             pc = self.exceptions.STUB
@@ -197,7 +247,16 @@ class HostLink:
         if vm.reg_read(UC_PPC_REG_PC) == 0x16244:
             vm.emu_start(0x16244, 0x161e0, count=1)
             vm.emu_start(vm.reg_read(UC_PPC_REG_PC), 0x16244, count=50_000)
-        modem.cpu.mem_write(MAILBOX, bytes(vm.mem_read(self.base, 512)))
+        window = bytes(vm.mem_read(self.base, 512))
+        if self.download is not None and self.download.complete:
+            modem.boot(self.download.images[-1], window)
+            self._attach_arm_mailbox()
+            self.download = None
+            self.reloads += 1
+            if self.pending is not None:
+                modem.cpu.mem_write(MAILBOX, window)
+        else:
+            modem.cpu.mem_write(MAILBOX, window)
         if self.pending is not None:
             self.commands.append((modem.ticks, self.pending))
             self.pending = None
@@ -278,7 +337,7 @@ def reset(vm, boot, exceptions, raw, app, board_config, step, monitor_input, sta
             cpu.mem_write(address, boot[offset:offset + width].ljust(width, b"\xff"))
 
     def complete(cpu, access, address, width, value, data):
-        # Complete CPCR synchronously. Only SMC1 has a descriptor model.
+        # Complete CPCR synchronously. The optional SAR handles writes separately.
         command = int.from_bytes(cpu.mem_read(address, width), "big")
         if command & 1:
             if width != 2 or command not in (0x8001, 0x851, 0x41, 0x641, 0x341, 0x91, 0x691,
@@ -396,6 +455,6 @@ def startup(vm, entry, boot, exceptions, payload, board_config, board_selector, 
             if window[0] != 3:
                 raise RuntimeError(f"expected PPC activation, saw {window[0]:#x}")
             modem.cpu.mem_write(MAILBOX, window)
-            modem.host_link = HostLink(exceptions, modem, console)
+            modem.host_link = HostLink(exceptions, modem, console, upload)
     return HostStartup(pc, exceptions.calls, tuple(commands), tuple(ids),
                        int.from_bytes(boot[4:8], "big"), board_config, ticks, console, upload, modem)

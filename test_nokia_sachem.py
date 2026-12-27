@@ -56,6 +56,58 @@ class RuntimeRamTests(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, "trellis enable"):
             RuntimePath(supervisor, "tx", framing, True)
 
+    def test_runtime_rx_cell_status_tracks_delineation(self):
+        from types import SimpleNamespace
+        from atm import CELL, DELTA, CellSource, Delineator
+        from gdmt_data import Buffer, Framing
+        from tools.nokia.modem_dsp import Sachem
+        from tools.nokia.training_runtime import RuntimePath
+
+        dsp = Sachem()
+        for reg, value in {0x60c: 8, 0x902: 0x0411, 0x920: 0x3000, 0xe02: 64, 0xe04: 0x200, 0xc00: 0x1123}.items():
+            dsp.write(reg, value)
+        supervisor = SimpleNamespace(programs={"rx": (0,) * 17 + (0xC944,)},
+                                     maps={"rx": (0x2107, 0xFC00)})
+        framing = Framing(3, Buffer(overhead=False), Buffer((16,), parity=4, depth=8))
+        path = RuntimePath(supervisor, "rx", framing, False, dsp)
+        rx, source = Delineator(), CellSource()
+        cells = {("interleaved", 0): rx}
+        path.rx_superframe_done(cells)
+        dsp.write(0xc00, 0x7123)  # Guest writes cannot force receive lock.
+        self.assertEqual(dsp.read(0xc00), 0x1123)
+        rx.push(source.take(CELL * (DELTA + 1)))
+        path.rx_superframe_done(cells)
+        self.assertEqual(dsp.read(0xc00), 0x3123)
+        rx.lose_alignment()
+        path.rx_superframe_done(cells)
+        self.assertEqual(dsp.read(0xc00), 0x1123)
+
+    def test_runtime_cell_counters_are_interval_deltas(self):
+        from types import SimpleNamespace
+        from unittest.mock import Mock, call
+        from atm import CELL, DELTA, CellSource, Delineator
+        from performance import SUPERFRAME_MS
+        from tools.nokia.modem_dsp import Sachem
+        from tools.nokia.training_runtime import RuntimeStatistics
+
+        dsp = Sachem()
+        for reg, value in zip((0x51e, 0x520, 0x522), (0x3248, 0x7fff, 0x3a)):
+            dsp.write(reg, value)
+        boot = SimpleNamespace(modem=SimpleNamespace(dsp=dsp), showtime_at=0,
+                               statistics_irq=Mock(), statistics_samples=[0])
+        stats = RuntimeStatistics(SimpleNamespace(irq=None), SUPERFRAME_MS, boot)
+        stats.start()
+        rx, source = Delineator(), CellSource()
+        cells = {("interleaved", 0): rx}
+        rx.push(source.take(CELL * (DELTA + 2)))
+        stats.superframe(cells)
+        stats.superframe(cells)  # No cells arrived since the last PM interrupt.
+        rx.push(source.take(CELL * 5))
+        stats.superframe(cells)
+        self.assertEqual(boot.statistics_irq.call_args_list,
+                         [call(), call(0, rx_cells=(0, 2)), call(0, rx_cells=(0, 0)),
+                          call(0, rx_cells=(0, 5))])
+
 
 class TrainingClockTests(unittest.TestCase):
     def setUp(self):
@@ -115,6 +167,83 @@ class TrainingClockTests(unittest.TestCase):
 
 
 class SachemTests(unittest.TestCase):
+    @unittest.skipUnless(HAVE_UC, "requires Unicorn")
+    def test_sar_reset_discards_partial_pdu_without_resetting_descriptors(self):
+        from unittest.mock import Mock
+        import aal5
+        from tools.nokia.sar import ACTIVE, VC, Sar
+
+        vm = Mock()
+        memory = {ACTIVE: b"\x01", VC: b"\x01\x00\x00\x23"}
+        vm.mem_read.side_effect = lambda addr, size: memory[addr]
+        sar = Sar(vm)
+        sar.tx[0], sar.rx[0] = 5, 6
+        first, *_ = aal5.segment(b"old" * 32, 35)
+        sar.up(b"".join(first))  # First cell of an unfinished PDU.
+        self.assertEqual(len(sar.reassembly), 1)
+        sar.line_reset()
+        self.assertEqual((sar.tx[0], sar.rx[0]), (5, 6))
+        for header, payload in aal5.segment(b"new link", 35):
+            sar.up(header + payload)
+        self.assertEqual(list(sar.incoming), [(0, (0, 35), b"new link")])
+
+    @unittest.skipUnless(HAVE_UC, "requires Unicorn")
+    def test_sar_counts_bad_pdu_without_poisoning_other_circuits(self):
+        from unittest.mock import Mock
+        import aal5
+        from tools.nokia.sar import ACTIVE, VC, Sar
+
+        vm = Mock()
+        memory = {ACTIVE: b"\x01", VC: b"\x01\x00\x00\x23",
+                  VC + 4: b"\x01\x00\x00\x64"}
+        vm.mem_read.side_effect = lambda addr, size: memory.get(addr, bytes(size))
+        sar = Sar(vm)
+        good = [header + data for header, data in aal5.segment(b"first" * 100, 100)]
+        bad = [header + data for header, data in aal5.segment(b"corrupt" * 100, 35)]
+        bad[0] = bad[0][:5] + bytes((bad[0][5] ^ 1,)) + bad[0][6:]
+        from itertools import zip_longest
+        for a, b in zip_longest(bad, good):
+            if a:
+                sar.up(a)
+            if b:
+                sar.up(b)
+        self.assertEqual(list(sar.incoming), [(1, (0, 100), b"first" * 100)])
+        self.assertEqual((sar.aal5_errors, sar.dropped), (1, 1))
+        for header, data in aal5.segment(b"recovered", 35):
+            sar.up(header + data)
+        self.assertEqual(list(sar.incoming), [(1, (0, 100), b"first" * 100),
+                                             (0, (0, 35), b"recovered")])
+        sar.line_reset()
+        self.assertEqual(list(sar.incoming), [])
+        for header, data in aal5.segment(b"fresh link", 35):
+            sar.up(header + data)
+        self.assertEqual(list(sar.incoming), [(0, (0, 35), b"fresh link")])
+        self.assertEqual((sar.aal5_errors, sar.dropped), (1, 1))
+
+    def test_rom_download_rejects_bad_bytes_and_partial_commit(self):
+        from tools.nokia.host_upload import RomDownload
+
+        def window(command, offset=0, data=b""):
+            raw = bytearray(512)
+            raw[0] = command
+            pack_into("<IH", raw, 8, offset, len(data))
+            raw[14:14+len(data)] = data
+            return raw
+
+        download = RomDownload((b"boot", b"modem"), slot=2)
+        with self.assertRaisesRegex(ValueError, "bytes differ"):
+            download.command(window(0x12, 0, b"boX"))
+        self.assertEqual(download.command(window(0x12, 0, b"bo"))[1:4], b"\x65\x00\x01")
+        with self.assertRaisesRegex(ValueError, "unexpected upload command"):
+            download.command(window(0x14))
+        download.command(window(0x12, 2, b"ot"))
+        self.assertEqual(download.command(window(0x14))[1:4], b"\x80\x00\x00")
+        self.assertFalse(download.complete)
+        download.command(window(0x12, 0, b"modem"))
+        download.command(window(0x14))
+        self.assertTrue(download.complete)
+        self.assertEqual(download.images, [b"boot", b"modem"])
+
     def test_descriptor(self):
         first, second = modem_images(bytes(pair()))
         self.assertEqual([(r.file_offset, r.host_address, len(r.data)) for r in (first, second)],

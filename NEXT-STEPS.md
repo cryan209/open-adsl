@@ -59,8 +59,14 @@ or each other. None is a physical-hardware test.
 - **Nokia M1122 / M11x2** ([tools/nokia/README.md](tools/nokia/README.md),
   [NOKIA-M-SERIES.md](docs/NOKIA-M-SERIES.md)): the 2230 slot 1 ARM image
   negotiates G.hs with the bench ATU-C and runs G.dmt training through its
-  own bit loading and R-B&G reply. More of the training schedule is moving
-  from bench stand-ins to the firmware's own timers and interrupts.
+  own bit loading and R-B&G reply. Original R01/R04 firmware now runs both
+  the PowerPC router and ARM modem: ATM/AAL5, PPPoA and NAPT, with native
+  DSL statistics. The routed WAN regressions verify two carrier outages
+  and three fresh WAN addresses (347,944 payload bytes total); a distinct
+  PPP-only termination renews its WAN address without retraining or
+  rebooting. Real copper and independent peer testing are still open.
+  More of the training schedule is moving from bench stand-ins to the
+  firmware's own timers and interrupts.
 - **D-Link DSL-502T (TI AR7)** ([DLINK-DSL-502T.md](docs/DLINK-DSL-502T.md)):
   the firmware runs from cold reset to link-up with error-free ATM cells
   ([tools/ar7/README.md](tools/ar7/README.md)), and adapts its rate to

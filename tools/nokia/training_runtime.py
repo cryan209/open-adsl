@@ -8,6 +8,8 @@ class RuntimePath:
     def __init__(self, supervisor, side, framing, coded, dsp=None):
         read = dsp.word if dsp else supervisor.irq.rd
         rx = side == "rx"
+        self.dsp = dsp
+        self.statistics = None
         if dsp:
             # Controller +0x158/+0x24a0 contain four register descriptors.
             inter = 0x900 if rx else 0xa00
@@ -54,6 +56,16 @@ class RuntimePath:
     def sync_bins(self, table, gain):
         return {k: z * gain for k, z in self.signs.items() if table[k - 1].gain}
 
+    def rx_superframe_done(self, cells):
+        if self.dsp:
+            def locked(name):
+                states = [d.state for (buffer, _), d in cells.items() if buffer == name]
+                return bool(states) and all(state == "SYNC" for state in states)
+
+            self.dsp.set_rx_cell_sync(fast=locked("fast"), interleaved=locked("interleaved"))
+        if self.statistics:
+            self.statistics.superframe(cells)
+
 
 class RuntimeStatistics:
     """Independent 2230 statistics IRQ probe.
@@ -70,6 +82,7 @@ class RuntimeStatistics:
         self.sync_count = 0
         self.sample_syncs = []
         self.pending_errors = 0
+        self.last_cells = (0, 0)
         self.started = False
         self._eoc = None
         read = boot.modem.dsp.word if boot else irq.rd
@@ -99,7 +112,7 @@ class RuntimeStatistics:
 
         self.started = True
 
-    def superframe(self):
+    def superframe(self, cells=None):
         """Clock the inferred PM interval at RX sync, including erased frames."""
         from performance import SUPERFRAME_MS
 
@@ -111,7 +124,13 @@ class RuntimeStatistics:
         # Home counts one hardware second per accepted SACHEM PM callback.
         # R04's physical divider remains unknown.
         if self.elapsed_ms >= self.period_ms:
-            self.sample(self.pending_errors)
+            rx_cells = (0, 0)
+            if self.boot and cells is not None:
+                totals = tuple(sum(d.delineated for (buffer, _), d in cells.items() if buffer == name)
+                               for name in ("fast", "interleaved"))
+                rx_cells = tuple(min(now - last, 0xffff) for now, last in zip(totals, self.last_cells))
+                self.last_cells = totals
+            self.sample(self.pending_errors, rx_cells=rx_cells)
             self.sample_syncs.append(self.sync_count)
             self.pending_errors = 0
             self.elapsed_ms -= self.period_ms
@@ -134,9 +153,9 @@ class RuntimeStatistics:
             if n._call(0x31c58, self._eoc, opcode, 0):
                 raise RuntimeError("Nokia EOC CRC command failed")
 
-    def sample(self, count):
+    def sample(self, count, *, rx_cells=(0, 0)):
         if self.boot:
-            self.boot.statistics_irq(count)
+            self.boot.statistics_irq(count, rx_cells=rx_cells)
             self.samples.append(self.boot.statistics_samples[-1])
             return
         # Supply a measured count for this interval, never a prebuilt IB byte.

@@ -94,6 +94,11 @@ class TrainingSachem:
         if self.rx_run == SEGUE:
             self.pilot.supervisor.segue()
 
+    @property
+    def line_reset(self):
+        link = self.boot_medley.modem.host_link if self.boot_medley else None
+        return link is not None and not link.arm_running
+
     def tick(self, segue):
         if self.online:
             if self.boot_medley:

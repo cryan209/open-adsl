@@ -308,9 +308,9 @@ assumption the PPC keeps retrying without consuming the reply. The
 64-superframe test checks that polling continues in showtime and that
 the PPC reads both `0x13` and `0x12`. Latch semantics, relative clocks,
 and the full meanings of the status codes still need verification.
-Packet transfer uses the simulated line and AAL5 bench. PPC network
-Ethernet is tested separately below. Forwarding between the PPC and
-the DSL data path remains unverified.
+The separate [routed WAN bench](#routed-wan-bench-atmaal5) attaches the
+PPC's ATM descriptor rings to the AAL5 line path; the mailbox is still only
+the host-to-modem control path.
 
 ### Host serial console
 
@@ -371,6 +371,157 @@ The test checks a native ARP reply and 20 ICMP replies across ring wrap,
 including payloads, IP and ICMP checksums and guest completion counts.
 The model assumes clean frames already selected for this port. PHY
 timing, filtering, error events and fragmented DMA remain unmodeled.
+
+### Original web interface
+
+With the same archived R01 loader and R04 update, start the browser relay:
+
+```sh
+python -m tools.nokia.webui "$ROM" "$BOOT" --port 8080
+```
+
+Wait for the printed URL, then open **http://127.0.0.1:8080/**. When the
+firmware prompts, enter **`admin` with an empty password**. This is a fresh,
+volatile lab configuration, not a claim about credentials on physical units.
+The R04 HTTP task waits before opening port 80, so startup takes longer than
+an ARP or ping test. The welcome page, login, cookies, graphics and CGI pages
+are served by the original guest. The relay only forwards HTTP on loopback;
+Ethernet frames remain inside the emulator. Changes are lost when it exits.
+
+Without `--train`, **Statistics → DSL** shows the firmware's idle line state.
+To connect it to the G.dmt bench, use:
+
+```sh
+python -m tools.nokia.webui "$ROM" "$BOOT" --train --port 8113
+```
+
+Wait for training and the printed URL (typically a couple of minutes). While
+serving a request, the same simulator advances both DMT directions, the ARM
+modem, and the PowerPC host; a healthy line pauses between requests. The
+main page reads **upstream 512, downstream 7616 kbit/s** and the DSL page
+reports **OPER / FULL** through the native driver and mailbox, not a rendered
+copy of the bench result. If the PPC resets the modem, the relay continues
+serving the same PPC and clocks the upload and retraining even when the browser
+is idle. Add `--demo-retrain` with `--train` for a one-time downstream outage
+125 superframes into the first SHOWTIME. In this mode the first epoch keeps
+running between requests so the outage occurs without repeated refreshes.
+The budget is 2,048 superframes per training epoch. The relay does not
+bridge Ethernet packets to the WAN. Set `NOKIA_WEBUI_RETRAIN=1` when running
+`test_nokia_webui` with the archived ROM fixtures to exercise this recovery.
+
+On the original startup probe the PowerPC wrote the IMMR register during
+application boot, which incorrectly cleared the chip's read-only part/mask
+number in the emulator. The guest SAR initializer at `0x254b0` rejected that
+revision and its ATM task spun at `0x24d28`, starving the status CGI. The shim
+now preserves the low half of IMMR: with the existing `0x2101`/CPM `0x67`
+profile, the guest loads its own SAR patch and the driver continues polling.
+These are simulated board settings, not a dump of an individual M1122's
+configuration or evidence of physical WAN interoperability.
+
+```sh
+NOKIA_ROM_DIR="$(dirname "$ROM")" NOKIA_WEBUI_LIVE=1 python -m unittest -v test_nokia_webui
+```
+
+### Routed WAN bench (ATM/AAL5)
+
+```sh
+NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_wan
+```
+
+The bench boots the original R01 loader and R04 router with a volatile
+configuration. The WAN tests exercise different PVCs:
+
+- **Static IP on `0/35 ip-llc`:** a LAN client's ICMP request reaches a reply
+  peer at the ATU-C and returns to the client. The test verifies that the guest
+  reclaims both ATM descriptors.
+- **PPPoA on `0/100 ppp-vc`:** the guest negotiates LCP, sends its lab-only PAP
+  credentials, and gets `203.0.113.10` through IPCP. R04 requires an explicit
+  `ip address 0.0.0.0 0.0.0.0` on the PVC to request automatic addressing;
+  omitting `ip address` leaves it unconfigured. With `ip napt`, two LAN
+  clients send UDP from the same source port to the same peer. The peer sees
+  the negotiated address and two distinct source ports, then replies in
+  reverse order. The test checks both clients receive their own reply at the
+  original port, with valid IP and UDP checksums. Twenty-one rounds spaced
+  250 modem ticks apart exercise recycling of both 16-entry ATM rings.
+  The bulk variant sends 24 pairs of 1,400-byte, independently generated
+  payloads (67,200 bytes upstream, 67,488 downstream including echo
+  prefixes). Each LAN reply is compared byte-for-byte; no external
+  network or traffic generator is required. Two cold runs passed on 2026-12-27, including
+  a verified native DSP kernel run with zero reported AAL5 errors.
+
+  The repeated-retrain stress test keeps both clients transmitting until
+  two scripted downstream outages (420 superframes into SHOWTIME, each
+  240 superframes long). The native PPC reloads the modem ARM twice and
+  renegotiates PPPoA with a new ATU-C peer each time. Its assigned WAN
+  addresses change from 203.0.113.10 to .11 to .12. On December 27 the
+  native kernel test completed 19, 19 and 24 exact two-client round
+  trips respectively: 124 UDP datagrams each way (173,600 bytes up,
+  174,344 bytes down including echo prefixes). There were no AAL5
+  errors or SAR drops before loss or in the final clean epoch. The
+  test uses unique data for each epoch and checks the actual translated
+  IP, ports, checksums and payloads. It asserts the same PPC instance
+  and exactly two native ARM reloads. In-flight packets at carrier
+  loss are not guaranteed delivered. This is simulation, not copper.
+
+  ```sh
+  NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_wan.NokiaWanTests.test_pppoa_napt_bulk_across_two_retrains
+  ```
+
+  A separate PPP-only fault test leaves the G.dmt receiver in SHOWTIME
+  and the ATM VCC up. After four exact two-client bulk rounds the ATU-C
+  peer sends LCP Terminate-Request (RFC 1661 §5.5). The original router
+  sends the matching Terminate-Ack and starts LCP again on its own;
+  PAP/IPCP negotiate 203.0.113.77 rather than 203.0.113.10. Both clients
+  reuse their source ports with distinct epoch-tagged, 1,400-byte
+  payloads. In two cold runs, all eight two-client rounds passed:
+  22,400 bytes up, 22,496 down, zero AAL5 errors or SAR drops. The
+  guest acknowledgment was 13 modeled RTOS ticks after the request;
+  fresh LCP/IPCP was open after 1,051 ticks (about 1.05 seconds of
+  simulated time); first exact replies for both clients after 1,176
+  ticks. The test asserts no carrier loss, SET.CLOSE, or modem reset,
+  and retains the same ARM and PPC instances. It does not claim this
+  delay as a measurement on real copper.
+
+  ```sh
+  NOKIA_ROM_DIR="$(dirname "$ROM")" python -m unittest -v test_nokia_wan.NokiaWanTests.test_pppoa_napt_session_restart_without_carrier_loss
+  ```
+
+`tools/nokia/sar.py` models the queue interface of the ATM microcode R04
+loads. The guest kicks TX through CPCR; the model segments the owned
+descriptors into AAL5 cells and reassembles cells from the DSL receiver into
+the RX descriptors. CPM source 21 and the completion ring notify the guest
+in both directions. AAL5 reassembly failures are counted in both
+`aal5_errors` and `dropped`, even when no complete PDU reaches the guest.
+Those counters persist after channel close or retrain. Retraining discards
+partial PDUs and wire queues. The ATU-C peers only exchange cells over the simulated
+line; no host network sockets or external authentication services are used.
+
+At each downstream superframe, SACHEM `0xc00` bits 14 (fast) and 13
+(interleaved) reflect the receive ATM delineators. The PM interrupt also
+carries the interval's delineated-cell counts, including idles, at `0x540c`
+(fast) and `0x5408` (interleaved). The ARM uses both sources to detect loss
+of cell delineation and publishes its own defect bitmap. Missing inputs
+made R04 report an interleaved defect (`0x08`) on an intact line and send
+`SET.CLOSE` after five consecutive defect polls.
+
+In the downstream-outage regression, the receive delineator loses lock,
+the native host sends `SET.CLOSE`, and the ARM clears SACHEM `0x32` at
+`0x25e98`. The host then disables the SAR and pulses the active-low reset
+on Port C (`0x02200976`, mask `0x0080`). The line epoch stops at reset.
+The PPC keeps running and uploads both images over the mailbox, using the
+same modeled ROM acknowledgments as cold boot. The ARM starts again from
+the uploaded image's reset vector and receives a fresh activation command
+from the PPC. The reset also discards wire-side SAR cells and partial AAL5
+packets without changing the PPC's descriptor ownership. The PPPoA recovery
+bench supplies a fresh G.hs/G.dmt epoch on the same router, negotiates a new
+PPP session, and checks UDP round trips through NAPT for both LAN clients.
+The PPC is not rebooted and keeps its volatile configuration. A separate
+`ip-llc` probe also passed a routed ICMP round trip after the same retrain.
+The WAN test harness starts the second epoch explicitly. The trained HTTP
+relay handles the same modem reset automatically without the WAN peer.
+
+Runtime PVC changes, OAM channels, UTOPIA pin timing, and hardware shaping
+are unmodeled. The loopback-only web relay does not attach the WAN bench.
 
 ### Booted G.hs receiver through simulated showtime
 
